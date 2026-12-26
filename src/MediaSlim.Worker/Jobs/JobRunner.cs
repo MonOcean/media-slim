@@ -11,8 +11,9 @@ using MediaSlim.Worker.Util;
 namespace MediaSlim.Worker.Jobs;
 
 /// <summary>
-/// The conversion state machine. A task is processed by a single worker; every file goes
-/// through F0..F8 in order and only F8 (after re-verification) ever deletes a source.
+/// The conversion state machine. One scheduler owns a task (job-level file lock); it may
+/// process up to <see cref="JobRecord.Concurrency"/> files concurrently. Every file still
+/// goes through F0..F8 in order and only F8 (after re-verification) ever deletes a source.
 /// </summary>
 public sealed class JobRunner
 {
@@ -50,7 +51,7 @@ public sealed class JobRunner
             QualityPolicySnapshotJson = MediaSlimJson.ToJson(QualityPolicy.CreateSnapshot()),
             Status = JobStatus.Draft,
             CreatedAtUtcTicks = DateTime.UtcNow.Ticks,
-            Concurrency = Math.Max(1, concurrency),
+            Concurrency = Math.Clamp(concurrency, 1, 16),
         };
         _store.CreateJob(job);
         WorkerLog.Info(_paths, $"job {job.Id} created: root={fullRoot} mode={mode} cleanup={cleanupMode} baseline={preset.Baseline} adaptive={preset.Adaptive}");
@@ -257,6 +258,7 @@ public sealed class JobRunner
             Adaptive = job.Preset.Adaptive,
             Baseline = job.Preset.Baseline,
             BaselineLabel = job.Mode == MediaMode.Image ? "WebP quality" : "HEVC CRF",
+            Concurrency = job.Concurrency,
             TierSummary = tierSummary,
             SkippedByReason = skippedByReason,
             ToolVersions = versions,
@@ -317,6 +319,24 @@ public sealed class JobRunner
         if (job.Status == JobStatus.Draft)
             throw new InvalidOperationException("job is a draft: preflight must pass before running");
 
+        // Only one scheduler process may own a task. Individual files inside it may run
+        // concurrently; a second run-job / resume on the same job fails fast instead of
+        // racing F5/F6/F8 for the same items.
+        ExclusiveFileLock jobLock;
+        try
+        {
+            jobLock = ExclusiveFileLock.Acquire(_paths.LocksDir, "job:" + jobId, TimeSpan.FromMilliseconds(300));
+        }
+        catch (TimeoutException ex)
+        {
+            throw new InvalidOperationException($"该任务已有另一个 worker 正在运行，不能重复启动：{jobId}", ex);
+        }
+        using var jobLockScope = jobLock;
+        job = _store.GetJob(jobId)!;
+        if (JobStateRules.IsTerminalJobStatus(job.Status)) return BuildOutcome(job);
+        if (job.Status == JobStatus.Draft)
+            throw new InvalidOperationException("job is a draft: preflight must pass before running");
+
         var recovery = new RecoveryService(_store, _paths);
         var report = recovery.RecoverJob(jobId);
         if (report.AnyAction)
@@ -349,99 +369,111 @@ public sealed class JobRunner
             throw new InvalidOperationException($"job status {job.Status} is not runnable");
         }
 
-        while (true)
+        var maxWorkers = Math.Clamp(job.Concurrency, 1, 16);
+        var activeConversions = new Dictionary<long, Task>();
+        var activeCleanups = new Dictionary<long, Task>();
+        try
         {
-            if (ct.IsCancellationRequested) _store.SetCancelRequested(jobId, true);
-            job = _store.GetJob(jobId)!;
-            if (job.CancelRequested)
+            while (true)
             {
-                FinalizeCancelled(jobId);
-                return BuildOutcome(_store.GetJob(jobId)!);
-            }
-            if (job.PauseRequested) break;
+                if (ct.IsCancellationRequested) _store.SetCancelRequested(jobId, true);
+                job = _store.GetJob(jobId)!;
+                RetireCompleted(activeConversions);
+                RetireCompleted(activeCleanups);
+                if (job.CancelRequested || job.PauseRequested) break;
 
-            var items = _store.GetFileItems(jobId);
+                var items = _store.GetFileItems(jobId);
 
-            // Resolve any leftover in-flight commit/cleanup before choosing new work.
-            if (items.Any(i => i.State is FileState.Encoding or FileState.Verifying or FileState.Committing or FileState.Cleaning or FileState.CleanupPending))
-            {
-                // Only the states that require recovery / cleanup are handled below. Encoding
-                // or Verifying means a previous worker died; recovery requeued those already.
-                var journaled = items.Any(i => i.State is FileState.Committing or FileState.Cleaning);
-                if (journaled)
+                // No active task owns these states (a task ended unexpectedly). Safe to requeue.
+                var orphans = items.Where(i => i.State is FileState.Encoding or FileState.Verifying &&
+                                                !activeConversions.ContainsKey(i.Id)).ToList();
+                if (orphans.Count > 0)
                 {
-                    recovery.RecoverJob(jobId);
-                    try { _features.SyncAllDerived(_store.GetJob(jobId)!); }
-                    catch (Exception ex) { WorkerLog.Warn(_paths, $"feature sync after recovery failed: {ex.Message}"); }
-                    continue;
-                }
-                var transient = items.Where(i => i.State is FileState.Encoding or FileState.Verifying).ToList();
-                if (transient.Count > 0)
-                {
-                    foreach (var t in transient)
+                    foreach (var orphan in orphans)
                     {
-                        t.State = FileState.Queued; // no F5 rename was done; safe to retry
-                        t.ErrorCode = null;
-                        Save(t);
+                        orphan.State = FileState.Queued;
+                        orphan.ErrorCode = null;
+                        Save(orphan);
                     }
                     continue;
                 }
-            }
 
-            var next = items.Where(i => i.State == FileState.Queued).OrderBy(i => i.Id).FirstOrDefault();
-            if (next is not null)
-            {
-                if (job.Status != JobStatus.Running)
-                {
-                    job.Status = JobStatus.Running;
-                    _store.UpdateJob(job);
-                }
-                try
-                {
-                    await ProcessQueuedFileAsync(job, next, ct).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException) { throw; }
-                catch (Exception ex)
-                {
-                    WorkerLog.Error(_paths, $"job {jobId} file {next.RelativePath} unexpected error: {ex}");
-                    var current = _store.GetFileItem(next.Id);
-                    if (current is not null && current.State is FileState.Queued or FileState.Encoding or FileState.Verifying)
-                    {
-                        current.State = FileState.Failed;
-                        current.ErrorCode = ErrorCodes.EncodeFailed;
-                        current.ErrorMessage = $"unexpected worker error; source retained: {Truncate(ex.Message, 500)}";
-                        Save(current);
-                    }
-                }
-                continue;
-            }
+                var conversionDrained = activeConversions.Count == 0 &&
+                    items.All(i => i.State is not (FileState.Queued or FileState.Encoding or FileState.Verifying or FileState.Committing));
 
-            items = _store.GetFileItems(jobId);
-            var pendingCleanup = items.Where(i => i.State == FileState.CleanupPending).OrderBy(i => i.Id).FirstOrDefault();
-            if (pendingCleanup is not null)
-            {
                 if (job.CleanupMode == CleanupMode.KeepSource)
                 {
-                    pendingCleanup.State = FileState.Committed;
-                    Save(pendingCleanup);
+                    var wrongPending = items.Where(i => i.State == FileState.CleanupPending).ToList();
+                    if (wrongPending.Count > 0)
+                    {
+                        foreach (var w in wrongPending) { w.State = FileState.Committed; Save(w); }
+                        continue;
+                    }
+                }
+                else
+                {
+                    var cleanupAllowed = job.CleanupMode == CleanupMode.OnCommit || conversionDrained;
+                    var pendingCleanup = items
+                        .Where(i => i.State == FileState.CleanupPending && !activeCleanups.ContainsKey(i.Id))
+                        .OrderBy(i => i.Id).ToList();
+                    if (cleanupAllowed && pendingCleanup.Count > 0)
+                    {
+                        if (conversionDrained && job.Status != JobStatus.Cleaning)
+                        {
+                            job.Status = JobStatus.Cleaning;
+                            _store.UpdateJob(job);
+                        }
+                        foreach (var pending in pendingCleanup)
+                        {
+                            if (activeCleanups.Count >= maxWorkers) break;
+                            activeCleanups[pending.Id] = Task.Run(() => CleanupSafeAsync(job, pending));
+                        }
+                    }
+                }
+
+                if (activeConversions.Count < maxWorkers)
+                {
+                    var queued = items
+                        .Where(i => i.State == FileState.Queued &&
+                                    !activeConversions.ContainsKey(i.Id) && !activeCleanups.ContainsKey(i.Id))
+                        .OrderBy(i => i.Id).ToList();
+                    if (queued.Count > 0 && job.Status != JobStatus.Running)
+                    {
+                        job.Status = JobStatus.Running;
+                        _store.UpdateJob(job);
+                    }
+                    foreach (var next in queued)
+                    {
+                        if (activeConversions.Count >= maxWorkers) break;
+                        activeConversions[next.Id] = Task.Run(() => ProcessQueuedFileSafeAsync(job, next));
+                    }
+                }
+
+                if (activeConversions.Count > 0 || activeCleanups.Count > 0)
+                {
+                    // Wake on completion, or soon enough to observe pause/cancel flags.
+                    var running = activeConversions.Values.Concat(activeCleanups.Values).Cast<Task>().ToList();
+                    await Task.WhenAny(Task.WhenAny(running), Task.Delay(75)).ConfigureAwait(false);
                     continue;
                 }
-                // AFTER_CONVERSION: cleanup only after the conversion queue is empty. ON_COMMIT
-                // cleanup is already queued and may run while later conversions wait.
-                if (job.CleanupMode == CleanupMode.OnCommit && job.Status != JobStatus.Cleaning)
-                {
-                    // Keep main status RUNNING while conversion queue still has work.
-                }
-                else if (job.Status != JobStatus.Cleaning)
-                {
-                    job.Status = JobStatus.Cleaning;
-                    _store.UpdateJob(job);
-                }
-                await CleanupAsync(job, pendingCleanup, ct).ConfigureAwait(false);
-                continue;
+
+                // No active tasks and no new task launched: every queue is drained or stuck in
+                // an unresolved state, which the terminal check below will report.
+                break;
             }
 
-            break;
+            // Pause/cancel/exception may break the scheduling loop while file tasks are in flight.
+            // Always wait for them to reach their safe boundary before persisting the final state.
+            var unfinished = activeConversions.Values.Concat(activeCleanups.Values).Cast<Task>().ToArray();
+            if (unfinished.Length > 0) await Task.WhenAll(unfinished).ConfigureAwait(false);
+        }
+        finally
+        {
+            var leftovers = activeConversions.Values.Concat(activeCleanups.Values).Cast<Task>().ToArray();
+            if (leftovers.Length > 0)
+            {
+                try { await Task.WhenAll(leftovers).ConfigureAwait(false); } catch { }
+            }
         }
 
         job = _store.GetJob(jobId)!;
@@ -472,6 +504,75 @@ public sealed class JobRunner
         await ReportWriter.WriteAsync(_paths, _store, job).ConfigureAwait(false);
         WorkerLog.Info(_paths, $"job {jobId} finished: {job.Status}; converted={finalItems.Count(i => JobStateRules.IsConvertedSuccess(i.State))} cleaned={finalItems.Count(i => i.State == FileState.Cleaned)} failed={finalItems.Count(i => i.State == FileState.Failed)}");
         return BuildOutcome(_store.GetJob(jobId)!);
+    }
+
+    private static void RetireCompleted(Dictionary<long, Task> active)
+    {
+        foreach (var pair in active.Where(kv => kv.Value.IsCompleted).ToList())
+        {
+            active.Remove(pair.Key);
+            try { pair.Value.GetAwaiter().GetResult(); } catch { /* the safe wrappers already logged */ }
+        }
+    }
+
+    /// <summary>Task.Run entry for a claimed conversion file. Never lets an exception leak unobserved.</summary>
+    private async Task ProcessQueuedFileSafeAsync(JobRecord job, FileRecord item)
+    {
+        try
+        {
+            // Cancellation uses the persisted job flags at the scheduler boundary; an in-flight
+            // file always reaches its safe boundary instead of being aborted mid-rename.
+            await ProcessQueuedFileAsync(job, item, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            WorkerLog.Error(_paths, $"job {job.Id} file {item.RelativePath} unexpected error: {ex}");
+            try
+            {
+                var current = _store.GetFileItem(item.Id);
+                if (current is not null && current.State is FileState.Queued or FileState.Encoding or FileState.Verifying)
+                {
+                    current.State = FileState.Failed;
+                    current.ErrorCode = ErrorCodes.EncodeFailed;
+                    current.ErrorMessage = $"unexpected worker error; source retained: {Truncate(ex.Message, 500)}";
+                    Save(current);
+                }
+            }
+            catch (Exception inner)
+            {
+                WorkerLog.Error(_paths, $"job {job.Id} could not persist failure for {item.RelativePath}: {inner.Message}");
+            }
+        }
+    }
+
+    /// <summary>Task.Run entry for a cleanup queue item. Never lets an exception leak unobserved.</summary>
+    private async Task CleanupSafeAsync(JobRecord job, FileRecord item)
+    {
+        try
+        {
+            await CleanupAsync(job, item, CancellationToken.None).ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            WorkerLog.Error(_paths, $"job {job.Id} cleanup {item.RelativePath} unexpected error: {ex}");
+            try
+            {
+                var current = _store.GetFileItem(item.Id);
+                if (current is not null && current.State == FileState.CleanupPending)
+                {
+                    current.State = FileState.CleanupFailed;
+                    current.ErrorCode = ErrorCodes.CleanupFailed;
+                    current.ErrorMessage = $"unexpected cleanup error; source retained: {Truncate(ex.Message, 400)}";
+                    Save(current);
+                }
+                // If state was already Cleaning, its persisted journal lets recovery decide
+                // forward/rollback; the terminal check below will not silently declare success.
+            }
+            catch (Exception inner)
+            {
+                WorkerLog.Error(_paths, $"job {job.Id} could not persist cleanup failure for {item.RelativePath}: {inner.Message}");
+            }
+        }
     }
 
     private RunOutcome BuildOutcome(JobRecord job, bool paused = false, bool needsAttention = false)

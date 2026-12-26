@@ -48,6 +48,8 @@ public sealed class MainViewModel : ObservableObject
     private CleanupMode _cleanup = CleanupMode.AfterConversion;
     private string _presetName = "recommended";
     private int _baseline = QualityPolicy.DefaultImageQuality;
+    private int _concurrency = 2;
+    private int _parallelJobs = 2;
     private bool _adaptive = true;
     private bool _extract = true;
     private bool _settingFromPreset;
@@ -80,6 +82,7 @@ public sealed class MainViewModel : ObservableObject
     private JobRow? _selectedHistoryJob;
     private string _historySummary = "";
     private bool _exitPrepared;
+    private readonly List<string> _batchJobIds = [];
 
     public MainViewModel()
     {
@@ -107,6 +110,7 @@ public sealed class MainViewModel : ObservableObject
         ViewSelectedJobCommand = new RelayCommand(ViewSelectedJob, () => SelectedHistoryJob is not null);
         ResumeSelectedJobCommand = new AsyncRelayCommand(ResumeSelectedJobAsync);
         RetryCleanupSelectedCommand = new AsyncRelayCommand(RetryCleanupSelectedAsync);
+        RunPendingJobsCommand = new AsyncRelayCommand(RunPendingJobsAsync);
         OpenReportCommand = new RelayCommand(OpenReportDirectory);
         OpenLogsCommand = new RelayCommand(OpenLogsDirectory);
         CheckToolsCommand = new AsyncRelayCommand(CheckToolsAsync);
@@ -139,6 +143,7 @@ public sealed class MainViewModel : ObservableObject
     public ICommand ViewSelectedJobCommand { get; }
     public ICommand ResumeSelectedJobCommand { get; }
     public ICommand RetryCleanupSelectedCommand { get; }
+    public ICommand RunPendingJobsCommand { get; }
     public ICommand OpenReportCommand { get; }
     public ICommand OpenLogsCommand { get; }
     public ICommand CheckToolsCommand { get; }
@@ -262,6 +267,23 @@ public sealed class MainViewModel : ObservableObject
 
     public string BaselineLabel => _imageMode ? "WebP quality（0–100，越高画质越高）" : "HEVC CRF（0–51，越低画质越高）";
 
+    /// <summary>Files processed concurrently inside one task (1–16).</summary>
+    public int Concurrency
+    {
+        get => _concurrency;
+        set
+        {
+            if (SetProperty(ref _concurrency, Math.Clamp(value, 1, 16))) InvalidatePreparation();
+        }
+    }
+
+    /// <summary>How many independent jobs run at once when using the batch parallel action.</summary>
+    public int ParallelJobs
+    {
+        get => _parallelJobs;
+        set => SetProperty(ref _parallelJobs, Math.Clamp(value, 1, 16));
+    }
+
     public bool Adaptive
     {
         get => _adaptive;
@@ -370,7 +392,8 @@ public sealed class MainViewModel : ObservableObject
             {
                 "prepare", RootPath, "--mode", _imageMode ? "image" : "video", "--cleanup", CleanupCode,
                 "--preset", _presetName, "--baseline", _baseline.ToString(CultureInfo.InvariantCulture),
-                "--adaptive", _adaptive ? "true" : "false", "--extract", _extract ? "true" : "false", "--json",
+                "--adaptive", _adaptive ? "true" : "false", "--extract", _extract ? "true" : "false",
+                "--concurrency", _concurrency.ToString(CultureInfo.InvariantCulture), "--json",
             };
             var r = await _worker.RunAsync(args);
             if (string.IsNullOrWhiteSpace(r.StdOut))
@@ -845,7 +868,7 @@ public sealed class MainViewModel : ObservableObject
     {
         try
         {
-            var r = await _worker.RunAsync(["tools"]);
+            var r = await _worker.RunAsync(["tools", "--self-test"]);
             ToolStatus = (r.StdOut + (string.IsNullOrWhiteSpace(r.StdErr) ? "" : "\n" + r.StdErr)).Trim();
         }
         catch (Exception ex)
@@ -862,6 +885,10 @@ public sealed class MainViewModel : ObservableObject
         _settingFromPreset = false;
         Adaptive = true;
         Extract = true;
+        _concurrency = 2;
+        OnPropertyChanged(nameof(Concurrency));
+        _parallelJobs = 2;
+        OnPropertyChanged(nameof(ParallelJobs));
         _cleanup = CleanupMode.AfterConversion;
         OnPropertyChanged(nameof(CleanupAfter));
         OnPropertyChanged(nameof(CleanupOnCommit));
@@ -870,6 +897,86 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(CleanupDescription));
         InvalidatePreparation();
         FooterStatus = "已恢复推荐默认值（只影响之后新建的任务；不会修改已有任务的参数快照）。";
+    }
+
+    /// <summary>
+    /// Multi-task parallelism from the GUI: run every READY task and every paused task through
+    /// the worker's run-jobs command. Each job keeps its own F0-F8 state machine and job lock;
+    /// the worker caps how many jobs run at once and each job uses its own file concurrency.
+    /// </summary>
+    private async Task RunPendingJobsAsync()
+    {
+        var candidates = _store.ListJobs()
+            .Where(j => j.Status == JobStatus.Ready ||
+                        ((j.Status is JobStatus.Running or JobStatus.Cleaning) && j.PauseRequested))
+            .OrderBy(j => j.CreatedAtUtcTicks)
+            .ToList();
+        if (candidates.Count == 0)
+        {
+            FooterStatus = "没有待开始或已暂停的任务。可先对多个目录点击“扫描并预检”（不要点开始），它们会保持“待开始”并在历史中保留，然后回到这里并行运行。";
+            return;
+        }
+        var ids = candidates.Select(j => j.Id).ToList();
+        var parallel = Math.Clamp(_parallelJobs, 1, 16);
+        _batchJobIds.Clear();
+        _batchJobIds.AddRange(ids);
+        FooterStatus = $"正在并行运行 {ids.Count} 个任务（最多 {parallel} 个同时）；每个任务的 F0–F8 安全规则与清理复核不变…";
+        try
+        {
+            var args = new List<string> { "run-jobs" };
+            args.AddRange(ids);
+            args.Add("--parallel");
+            args.Add(parallel.ToString(CultureInfo.InvariantCulture));
+            args.Add("--json");
+            var r = await _worker.RunAsync(args);
+            if (string.IsNullOrWhiteSpace(r.StdOut))
+            {
+                FooterStatus = $"并行批次未返回结果（exit {r.ExitCode}）：{r.StdErr.Trim()}";
+                return;
+            }
+            using var doc = JsonDocument.Parse(r.StdOut);
+            if (doc.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                FooterStatus = "无法解析并行批次结果。";
+                return;
+            }
+            int completed = 0, partial = 0, failed = 0, errors = 0, cancelled = 0;
+            var lines = new List<string>();
+            foreach (var e in doc.RootElement.EnumerateArray())
+            {
+                var id = e.TryGetProperty("jobId", out var idProp) ? idProp.GetString() ?? "?" : "?";
+                if (e.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.String)
+                {
+                    errors++;
+                    lines.Add($"{id}: {err.GetString()}");
+                    continue;
+                }
+                if (!e.TryGetProperty("outcome", out var o) || o.ValueKind != JsonValueKind.Object) { errors++; continue; }
+                var status = o.TryGetProperty("status", out var sp) ? sp.GetString() : null;
+                switch (status)
+                {
+                    case "COMPLETED": completed++; break;
+                    case "PARTIAL": partial++; break;
+                    case "FAILED": failed++; break;
+                    case "CANCELLED": cancelled++; break;
+                    default: errors++; break;
+                }
+                lines.Add($"{id}: {status}");
+            }
+            FooterStatus = $"并行批次结束：{completed} 完成，{partial} 部分完成，{failed} 失败，{cancelled} 取消，{errors} 错误。" +
+                           (lines.Count > 0 ? " " + string.Join("；", lines.Take(6)) : "") +
+                           " 详情请刷新历史后选中任务查看结果。";
+            SelectedTabIndex = 4;
+        }
+        catch (Exception ex)
+        {
+            FooterStatus = "并行运行失败：" + ex.Message;
+        }
+        finally
+        {
+            _batchJobIds.Clear();
+            RefreshJobs();
+        }
     }
 
     // ------------------------------------------------------------------ feature / duplicate UI
@@ -990,11 +1097,20 @@ public sealed class MainViewModel : ObservableObject
         _exitPrepared = true;
         try
         {
-            if (CurrentJobId is null) return;
-            var job = _store.GetJob(CurrentJobId);
-            if (job is null || JobStateRules.IsTerminalJobStatus(job.Status)) return;
-            await _worker.RunAsync(["pause", CurrentJobId]);
-            FooterStatus = "已请求安全暂停：worker 会在当前文件的安全边界停下并保留未完成任务，可在历史中 resume。";
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            if (CurrentJobId is not null) ids.Add(CurrentJobId);
+            foreach (var batchId in _batchJobIds) ids.Add(batchId);
+            if (ids.Count == 0) return;
+            var pauseRequested = false;
+            foreach (var id in ids)
+            {
+                var job = _store.GetJob(id);
+                if (job is null || JobStateRules.IsTerminalJobStatus(job.Status)) continue;
+                await _worker.RunAsync(["pause", id]);
+                pauseRequested = true;
+            }
+            if (pauseRequested)
+                FooterStatus = "已请求安全暂停：worker 会在各自文件的安全边界停下并保留未完成任务，可在历史中 resume。";
         }
         catch
         {
@@ -1015,6 +1131,7 @@ public sealed class MainViewModel : ObservableObject
             sb.AppendLine($"待清理预计可释放：{FormatBytes(p.EstimatedCleanupBytes)}（估算；清理成功后才计入实际释放）");
         sb.AppendLine($"预计空间峰值：{FormatBytes(p.PeakRequiredBytes)} · 可用：{(p.AvailableFreeBytes is null ? "未知" : FormatBytes(p.AvailableFreeBytes.Value))} · 差额：{FormatBytes(p.SpaceShortfallBytes)}（估算）");
         sb.AppendLine($"基线：{p.Baseline}（{p.BaselineLabel}）· 质量自适应：{(p.Adaptive ? "开启" : "关闭")} · 开始按钮：{p.StartButtonText}");
+        sb.AppendLine($"单任务文件并发：{p.Concurrency}（可在 1–16 间调整；多个任务可在“历史与设置”页并行运行）");
         foreach (var t in p.TierSummary)
             sb.AppendLine($"  {t.Tier}：{t.Count} 个，有效参数 {t.MinEffective}..{t.MaxEffective}");
         if (p.SkippedByReason.Count > 0)

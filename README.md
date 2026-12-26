@@ -2,7 +2,7 @@
 
 MediaSlim 是一个 **Windows 桌面原地媒体压缩工具**：选定一个根目录和图片或视频模式后，在源目录内递归扫描，生成同目录的 WebP / HEVC MP4 输出，逐文件校验，**只有转换成功的文件才按所选清理策略删除源文件**；失败、跳过、低收益和元数据校验不通过的文件全部保留。
 
-本仓库按 [PROJECT_PLAN.md](PROJECT_PLAN.md)（v0.7）实现的首个可运行版本 `0.1.0`。它是本地桌面工具：不需要账号、服务器、激活或网络服务。
+本仓库按 [PROJECT_PLAN.md](PROJECT_PLAN.md)（v0.7）实现的版本 `0.2.0`。它是本地桌面工具：不需要账号、服务器、激活或网络服务。0.2.0 修复了 Windows 部署验收发现的 GUI / 打包 / 工具链问题，并加入**单任务文件并发**与**多任务并行**（见 [CHANGELOG.md](CHANGELOG.md)）。
 
 > **安全底线**：默认策略会删除转换成功文件的源文件。删除源文件之前必须依次通过 F4 输出校验、F5 文件替换、F6 成功状态落库，并由 F8 再次确认。删除后程序无法恢复文件，也不依赖回收站或群晖 `#recycle`。
 
@@ -15,6 +15,7 @@ MediaSlim 是一个 **Windows 桌面原地媒体压缩工具**：选定一个根
 - 硬元数据门槛：图片使用 ExifTool 逐字段对比 EXIF/GPS/XMP/ICC 等；视频使用 ffprobe 对比结构、音轨、字幕、章节、旋转、HDR 和容器标签。缺失或改写即失败，原件保留。
 - 源质量自适应（`quality-policy-v1`，默认开启）：图片 `very_low ≥ 93` / `low ≥ 90`，视频 `very_low ≤ 18` / `low ≤ 20`；只提高画质，不降低用户基线，不放大不锐化。低收益门槛不因此放宽。
 - F0–F8 单文件时序、清理队列、暂停 / 取消 / 继续、持久化 journal 与崩溃恢复。
+- 单任务文件并发 `--concurrency N`（1–16，默认 2）与多任务并行 `run-jobs <jobId>... --parallel N`；WPF 历史页可并行运行所有“待开始 / 已暂停”任务。每个任务仍有独立 job 锁和完整 F0–F8 复核。
 - 每任务 JSON + CSV 报告（manifest）、本地日志、工具版本、参数与质量档位快照。
 - 每选定目录一份 `file-fp.db`：完整 MD5、64-bit DCT pHash、视频场景代表帧 pHash、缩略图可选；父子库复用、增量、血缘回写。
 - 只读重复分析：完全重复（MD5 + 大小）、图片相似候选（Hamming ≤ 8）、视频相似候选（时长 ±10%，至少 3/5 帧）；导出 JSON / CSV；**不提供删除重复项入口**。
@@ -50,20 +51,21 @@ MediaSlim 是一个 **Windows 桌面原地媒体压缩工具**：选定一个根
 **已实现并有自动化覆盖（2026-12-27）**
 
 - Core：质量策略 v1、路径 / 命名 / 清理目标规则、状态机、元数据对比器、空间估算。
-- Worker CLI：`tools / scan / prepare / convert / run-job / pause / cancel / resume / retry-cleanup / recover / report / extract / duplicates / jobs / status / show / items`。
+- Worker CLI：`tools / scan / prepare / convert / run-job / run-jobs / pause / cancel / resume / retry-cleanup / recover / report / extract / duplicates / jobs / status / show / items`。
 - SQLite 任务库（WAL，FULL 同步）与 `file-fp.db`（rollback journal `DELETE`，单写者，busy timeout）。
 - 图片：cwebp 全链路；元数据、质量自适应、源特征 F1b、低收益、冲突、三种清理策略。
 - 视频：1080p H.264 同名视频完整链路（`.orig`、HEVC/hvc1、faststart、元数据、旋转、清理）；HDR10 HEVC 合成样本链路（10-bit、HDR 元数据、HDR 例外）。
 - 恢复：F5 intent / F5 renamed / CLEANING intent（目标在 / 不在）/ Encoding 崩溃重排 / COMMITTING 无 journal 的 `COMMIT_UNKNOWN`。
 - 特征：MD5 / DCT pHash / 视频代表帧 pHash、增量新增/变更/缺失、父子库复用、lineage 回填、`cleaned` 状态、完全重复 + 图片/视频相似候选、只读与导出。
-- WPF 界面、托盘与 Windows 通知调用已实现；**在 macOS 上用 `EnableWindowsTargeting` 编译通过，尚未在真实 Windows 桌面运行验收**。
+- WPF 界面、托盘与 Windows 通知调用已实现；Windows 端部署验收（2026-12-27）确认自包含发布版能启动并显示主界面、Worker 的图片 / HDR10 视频转换成功。本轮已合入其发现的 `ProgressBar` OneWay 绑定修复、发布脚本修复，并在 CI 增加真实发布目录的 Windows GUI 启动冒烟测试与 `WindowsBase.dll` 10.x 校验。
+- 工具链能力自检：`prepare` 预检和 `tools --self-test` 会实际验证 cwebp 保留 EXIF/XMP、ffmpeg 能编码并解码 10-bit HDR10 HEVC，而不是只看版本号 / `libx265` 字符串。
 
 **尚未完成 / 明确限制（不慌报）**
 
 - 尚未构建或验证安装包；提供了 Inno Setup 脚本与打包脚本（见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#打包)），需在 Windows 上执行。
-- 视频硬件编码未启用：没有经过校准的等效恒定质量设置，按计划回退 `libx265`（medium；high 预设为 slow）。默认并发为串行单 worker。
+- 视频硬件编码未启用：没有经过校准的等效恒定质量设置，按计划回退 `libx265`（medium；high 预设为 slow）。并发已实现但建议在 SMB 上保持低值（1–4）；本版本默认 2。
 - VFR、多视频流、附件 / 数据流、非 `mov_text` 字幕会明确 `SKIPPED`；只对兼容 codec 做无损音频复制（AAC/MP3/ALAC/AC3/EAC3）。这些都是“安全跳过”，不是转换成功。
-- `盘符 → UNC` 规范化、Windows 真机上的长路径 / SMB 断线 / 文件占用 / 托盘 / 通知 / 安装包尚未真实验收。
+- `盘符 → UNC` 规范化、Windows 真机上的长路径 / SMB 断线 / 文件占用 / 托盘 / 通知 / 安装包尚未完整验收；SMB 断开重试与文件占用归为 `SKIPPED` 的专门处理仍未实现。
 - 用 `quality-policy-v1` 的阈值仍是计划初始经验值，尚未用 50–100 个真实相机 / 手机样本完成迭代 0 标定。
 - 自动化测试使用合成样本（ffmpeg testsrc / sine）；真实设备元数据容器限制仍需样本验收。
 
@@ -73,8 +75,8 @@ MediaSlim 是一个 **Windows 桌面原地媒体压缩工具**：选定一个根
 
 - .NET SDK 10（WPF 目标 `net10.0-windows`，需 Windows 10/11 x64）。
 - 外部工具（需在运行时可用）：
-  - `ffmpeg`（视频转码需要包含 `libx265`；`ffprobe` 同目录）
-  - `cwebp`（libwebp）
+  - `ffmpeg`（需包含 `libx265` 并能处理 10-bit HEVC；`ffprobe` 同目录）。固定验证版本见 [toolchain.lock.json](toolchain.lock.json)（Gyan.dev 9.1 essentials_build，含 SHA-256）。
+  - `cwebp`（libwebp）。**Windows 必须用 no-WIC 构建**（固定为 `libwebp-1.6.0-windows-x64-no-wic.zip`）；默认 WIC 构建会只保留 ICC 并丢弃 EXIF/XMP，触发 F4 元数据失败。`toolchain.lock.json` 记录来源与 SHA-256，预检自检会拒绝 WIC 构建。
   - `ExifTool`（Windows 用 `exiftool.exe`；Unix 可用 Perl 脚本 + `perl`）
 - 找不到工具时，worker 的 `prepare` 预检会阻止开始并说明缺少什么。
 
@@ -105,13 +107,13 @@ macOS 本地开发脚本会优先使用仓库下 `.tools/` 中已下载的 SDK �
 ./scripts/test.sh            # 自动导出本地 .tools 路径并运行全部测试
 ```
 
-本次实现环境：macOS arm64、.NET SDK 10.0.405、ffmpeg/ffprobe 7.0、webp 1.2.4、ExifTool 13.44；**89 个测试全部通过**（覆盖见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#测试)）。
+本次实现环境：macOS arm64、.NET SDK 10.0.405、ffmpeg/ffprobe 7.0、webp 1.2.4、ExifTool 13.44；**97 个测试全部通过**（覆盖见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#测试)）。Windows CI 使用 `toolchain.lock.json` 指定的 no-WIC / 已验证构建执行发布目录 GUI 启动冒烟；发布脚本见 [scripts/package-windows.ps1](scripts/package-windows.ps1) 与 [scripts/smoke-windows.ps1](scripts/smoke-windows.ps1)。
 
 ### CLI 示例
 
 ```bash
-# 查看工具与版本
-dotnet run --project src/MediaSlim.Worker -- tools
+# 查看工具与版本，并做真实能力自检（cwebp 元数据往返 + ffmpeg 10-bit HEVC 编解码）
+dotnet run --project src/MediaSlim.Worker -- tools --self-test
 
 # 只读扫描：显示候选/跳过原因、源质量档位和有效参数
 dotnet run --project src/MediaSlim.Worker -- scan "D:\\Photos" --mode image --json
@@ -122,6 +124,12 @@ dotnet run --project src/MediaSlim.Worker -- run-job <jobId>
 
 # 一条命令创建 + 预检 + 执行；预检不通过返回 4 且不开始
 dotnet run --project src/MediaSlim.Worker -- convert "D:\\Photos" --mode image --cleanup keep
+
+# 单任务文件并发（1–16，默认 2）
+dotnet run --project src/MediaSlim.Worker -- convert "D:\\Photos" --mode image --concurrency 4
+
+# 多任务并行：每个 job 有自己的 JobStore / JobRunner / job 锁；--parallel 只是同时在跑的任务数
+dotnet run --project src/MediaSlim.Worker -- run-jobs <jobId1> <jobId2> <jobId3> --parallel 2 --json
 
 # 安全暂停 / 继续 / 取消；PARTIAL 任务可重试清理（不重编码）
 dotnet run --project src/MediaSlim.Worker -- pause <jobId>
@@ -137,13 +145,13 @@ dotnet run --project src/MediaSlim.Worker -- extract "D:\\Photos" --mode both
 dotnet run --project src/MediaSlim.Worker -- duplicates "D:\\Photos" --threshold 8 --out report/
 ```
 
-常用选项：`--preset recommended|high|smaller|custom`、`--baseline N`（图片可写 `--quality`，视频可写 `--crf`）、`--adaptive true|false`、`--extract true|false`、`--cleanup after|oncommit|keep`、`--json`、`--data-dir DIR`。
+常用选项：`--preset recommended|high|smaller|custom`、`--baseline N`（图片可写 `--quality`，视频可写 `--crf`）、`--adaptive true|false`、`--extract true|false`、`--cleanup after|oncommit|keep`、`--concurrency N`、`--parallel N`、`--json`、`--data-dir DIR`。`run-jobs` 会清除所列任务之前的 PauseRequested，等价于逐个显式 resume；每个 job 的 `concurrency` 使用其创建时冻结的值。
 
 退出码：`0` 完成；`1` 部分完成 / 失败；`2` 用法错误；`3` 已取消或被预检阻止；`4` 预检失败；`5` 运行错误。`prepare` / `convert` 的预检 JSON 中也包含逐文件的候选、档位与有效参数。
 
 ### WPF 启动
 
-Windows 上构建后运行 `src\MediaSlim.App\bin\Debug\net10.0-windows\MediaSlim.exe`。界面通过独立 `MediaSlim.Worker` 进程执行扫描/转换/清理；UI 只读任务库显示状态，用 `pause / cancel / resume / retry-cleanup` 命令控制。托盘菜单可打开窗口或彻底退出；彻底退出会提示并把未完成任务安全暂停、持久化。
+Windows 上构建后运行 `src\MediaSlim.App\bin\Debug\net10.0-windows\MediaSlim.exe`。界面通过独立 `MediaSlim.Worker` 进程执行扫描/转换/清理；UI 只读任务库显示状态，用 `pause / cancel / resume / retry-cleanup` 命令控制。新建任务页可设置单任务文件并发；先对多个目录“扫描并预检”（不要点开始，任务保持“待开始”），再在“历史与设置”页设置多任务并行数并点击“并行运行待开始 / 已暂停任务”。托盘菜单可打开窗口或彻底退出；彻底退出会提示并把未完成任务安全暂停、持久化。
 
 ## 质量自适应（quality-policy-v1）
 
@@ -175,6 +183,8 @@ tests/MediaSlim.Tests/   xUnit：策略边界、元数据、状态机、存储�
 docs/                    架构与质量策略等说明
 scripts/                 测试、构建与 Windows 打包辅助脚本
 installer/               Inno Setup 安装脚本（未在本机执行）
+toolchain.lock.json      固定验证过的 Windows 工具来源 / 版本 / SHA-256
+CHANGELOG.md             版本变更与本次 Windows 验收修复记录
 .github/workflows/       Linux 测试 + Windows 构建 CI
 PROJECT_PLAN.md          原始产品规划与验收清单（规格来源）
 ```

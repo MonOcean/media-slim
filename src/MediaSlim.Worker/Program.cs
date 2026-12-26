@@ -79,6 +79,7 @@ internal static class Cli
           scan <root> --mode image|video [--preset recommended|high|smaller] [--baseline N] [--adaptive true|false] [--json]
           prepare <root> --mode image|video [--cleanup after|oncommit|keep] [选项] [--json]
           run-job <jobId> [--json]
+          run-jobs <jobId>... [--parallel N] [--json]   多个任务并行（各自 F0–F8 安全链路不变）
           convert <root> --mode image|video [--cleanup after|oncommit|keep] [选项] [--json]
           resume <jobId> | pause <jobId> | cancel <jobId> | retry-cleanup <jobId>
           jobs [--json] | status <jobId> [--json] | show <jobId> [--json] | items <jobId> [--json]
@@ -93,6 +94,8 @@ internal static class Cli
           --extract true|false      转换时顺带提取源文件特征（默认开启）
           --preset recommended|high|smaller
           --cleanup after|oncommit|keep   after=转换结束后统一清理(默认), keep=只转换并保留源文件
+          --concurrency N           单任务内并发处理文件数（1–16，CLI/UI 默认 2）
+          --parallel N              run-jobs 同时运行的任务数（1–16，默认 2）
           --data-dir <dir>           本地任务库/日志/报告目录（默认 %LOCALAPPDATA%\MediaSlim）
           --json                    机器可读输出
 
@@ -119,10 +122,10 @@ internal static class Cli
             switch (command)
             {
                 case "version":
-                    Console.WriteLine("MediaSlim 0.1.0 (quality-policy-v1)");
+                    Console.WriteLine("MediaSlim 0.2.0 (quality-policy-v1)");
                     return 0;
                 case "tools":
-                    return await ToolsAsync(tools, cli.Flag("json"));
+                    return await ToolsAsync(tools, cli.Flag("json"), cli.Flag("self-test"));
                 case "scan":
                     return await ScanAsync(cli, rest, store);
                 case "prepare":
@@ -131,6 +134,8 @@ internal static class Cli
                     return await ConvertAsync(runner, store, cli, rest);
                 case "run-job":
                     return await RunJobAsync(runner, store, paths, cli, rest);
+                case "run-jobs":
+                    return await RunJobsAsync(paths, tools, cli, rest);
                 case "resume":
                     return await ResumeAsync(runner, store, cli, rest);
                 case "pause":
@@ -198,24 +203,36 @@ internal static class Cli
         if (rest.Count == 0) throw new UsageException($"{command} 需要 jobId。");
     }
 
-    private static async Task<int> ToolsAsync(Toolchain tools, bool json)
+    private static async Task<int> ToolsAsync(Toolchain tools, bool json, bool selfTest)
     {
         var versions = await tools.DescribeVersionsAsync();
+        var failures = new List<string>();
+        if (selfTest && tools.IsComplete)
+        {
+            failures.AddRange(await tools.ValidateAsync(MediaMode.Image));
+            failures.AddRange(await tools.ValidateAsync(MediaMode.Video));
+            failures = failures.Distinct().ToList();
+        }
         if (json)
         {
             Console.WriteLine(MediaSlimJson.ToJson(new
             {
                 detected = new { ffmpeg = tools.Ffmpeg?.ToString(), ffprobe = tools.Ffprobe?.ToString(), cwebp = tools.Cwebp?.ToString(), exiftool = tools.Exiftool?.ToString() },
-                versions,
+                versions, selfTest = selfTest ? new { passed = failures.Count == 0, failures } : null,
             }, indented: true));
-            return tools.IsComplete ? 0 : 4;
+            return tools.IsComplete && failures.Count == 0 ? 0 : 4;
         }
         Console.WriteLine($"ffmpeg:   {tools.Ffmpeg?.FileName ?? "未找到"}  | {versions.GetValueOrDefault("ffmpeg", "")}");
         Console.WriteLine($"ffprobe:  {tools.Ffprobe?.FileName ?? "未找到"}  | {versions.GetValueOrDefault("ffprobe", "")}");
         Console.WriteLine($"cwebp:    {tools.Cwebp?.FileName ?? "未找到"}  | {versions.GetValueOrDefault("cwebp", "")}");
         Console.WriteLine($"exiftool: {tools.Exiftool?.FileName ?? "未找到"}  | {versions.GetValueOrDefault("exiftool", "")}");
+        if (selfTest)
+        {
+            if (failures.Count == 0) Console.WriteLine("能力自检通过：cwebp 保留 EXIF/XMP，ffmpeg 10-bit HDR HEVC 编码/解码正常。");
+            else foreach (var failure in failures) Console.WriteLine("能力自检失败: " + failure);
+        }
         Console.WriteLine(tools.IsComplete ? "工具齐全。" : "有工具缺失；可设置 MEDIASLIM_TOOL_DIR 或具体 MEDIASLIM_* 环境变量。");
-        return tools.IsComplete ? 0 : 4;
+        return tools.IsComplete && failures.Count == 0 ? 0 : 4;
     }
 
     private static (QualityPresetSnapshot Preset, MediaMode Mode, CleanupMode Cleanup) ReadJobOptions(CliArgs cli, List<string> rest)
@@ -300,8 +317,16 @@ internal static class Cli
     private static JobRecord CreateAndScan(JobRunner runner, CliArgs cli, List<string> rest)
     {
         var (preset, mode, cleanup) = ReadJobOptions(cli, rest);
-        var job = runner.CreateJob(rest[0], mode, cleanup, preset);
+        var concurrency = ReadConcurrency(cli);
+        var job = runner.CreateJob(rest[0], mode, cleanup, preset, concurrency);
         return job;
+    }
+
+    private static int ReadConcurrency(CliArgs cli)
+    {
+        var concurrency = cli.Int("concurrency") ?? cli.Int("workers") ?? 2;
+        if (concurrency is < 1 or > 16) throw new UsageException("--concurrency 必须是 1..16。");
+        return concurrency;
     }
 
     private static async Task<int> PrepareAsync(JobRunner runner, JobStore store, CliArgs cli, List<string> rest)
@@ -315,6 +340,7 @@ internal static class Cli
             Console.WriteLine(MediaSlimJson.ToJson(new
             {
                 jobId = job.Id, status = job.Status, preflight,
+                concurrency = job.Concurrency,
                 items = store.GetFileItems(job.Id).Select(i => new
                 {
                     i.Id, i.RelativePath, state = JobStateRules.FileStateLabel(i.State), i.ErrorCode, i.ErrorMessage,
@@ -384,6 +410,95 @@ internal static class Cli
         finally
         {
             if (cancelRegistration) Console.CancelKeyPress -= handler;
+        }
+    }
+
+    /// <summary>
+    /// Multi-task parallelism: each job gets its own JobStore/JobRunner and an independent
+    /// job-file lock; a semaphore limits how many jobs run at once. Files inside a job can
+    /// additionally run concurrently via that job's concurrency setting.
+    /// </summary>
+    private static async Task<int> RunJobsAsync(AppPaths paths, Toolchain tools, CliArgs cli, List<string> rest)
+    {
+        if (rest.Count == 0) throw new UsageException("run-jobs 需要至少一个 jobId。");
+        var ids = rest.Distinct(StringComparer.Ordinal).ToList();
+        var parallel = cli.Int("parallel") ?? cli.Int("jobs") ?? 2;
+        if (parallel is < 1 or > 16) throw new UsageException("--parallel 必须是 1..16。");
+
+        using (var prep = new JobStore(paths.JobsDbPath))
+        {
+            foreach (var id in ids)
+            {
+                if (prep.GetJob(id) is null) throw new UsageException($"job not found: {id}");
+                // Asking run-jobs to run a job is an explicit resume: clear a previous
+                // PauseRequested flag, just like the single-job resume command does.
+                prep.SetPauseRequested(id, false);
+            }
+        }
+
+        ConsoleCancelEventHandler handler = (_, e) =>
+        {
+            e.Cancel = true;
+            try
+            {
+                using var cancelStore = new JobStore(paths.JobsDbPath);
+                foreach (var id in ids) cancelStore.SetCancelRequested(id, true);
+                Console.Error.WriteLine("\n已请求取消全部运行中的任务：等待各自文件到安全边界…");
+            }
+            catch { }
+        };
+        Console.CancelKeyPress += handler;
+        using var gate = new SemaphoreSlim(parallel, parallel);
+        try
+        {
+            var tasks = ids.Select(async id =>
+            {
+                await gate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    using var store = new JobStore(paths.JobsDbPath);
+                    var runner = new JobRunner(paths, store, tools);
+                    try
+                    {
+                        var outcome = await runner.RunAsync(id).ConfigureAwait(false);
+                        return new BatchOutcome(id, outcome, null);
+                    }
+                    catch (Exception ex)
+                    {
+                        return new BatchOutcome(id, null, ex.Message);
+                    }
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            }).ToList();
+            var results = await Task.WhenAll(tasks).ConfigureAwait(false);
+            if (cli.Flag("json"))
+            {
+                Console.WriteLine(MediaSlimJson.ToJson(results, indented: true));
+            }
+            else
+            {
+                foreach (var result in results)
+                {
+                    if (result.Error is not null)
+                    {
+                        Console.WriteLine($"{result.JobId}: 错误 — {result.Error}");
+                        continue;
+                    }
+                    var o = result.Outcome!;
+                    Console.WriteLine($"{result.JobId}: {JobStateRules.JobStatusLabel(o.Status)} | 成功 {o.Converted} 清理 {o.Cleaned} 失败 {o.Failed} 跳过 {o.Skipped} 释放 {FormatBytes(o.ReleasedBytes)}");
+                }
+            }
+            if (results.Any(r => r.Error is not null)) return 5;
+            if (results.Any(r => r.Outcome!.Status is JobStatus.Partial or JobStatus.Failed)) return 1;
+            if (results.Any(r => r.Outcome!.Status == JobStatus.Cancelled)) return 3;
+            return 0;
+        }
+        finally
+        {
+            Console.CancelKeyPress -= handler;
         }
     }
 
@@ -662,7 +777,8 @@ internal static class Cli
         Console.WriteLine($"预计空间峰值 {FormatBytes(r.PeakRequiredBytes)}；可用 {(r.AvailableFreeBytes is null ? "未知" : FormatBytes(r.AvailableFreeBytes.Value))}；差额 {FormatBytes(r.SpaceShortfallBytes)}（估算）");
         if (r.TierSummary.Count > 0)
         {
-            Console.WriteLine($"基线 {r.Baseline}（{r.BaselineLabel}）| 质量自适应 {(r.Adaptive ? "开启" : "关闭")}");
+        Console.WriteLine($"基线 {r.Baseline}（{r.BaselineLabel}）| 质量自适应 {(r.Adaptive ? "开启" : "关闭")}");
+        Console.WriteLine($"单任务文件并发：{r.Concurrency}");
             foreach (var t in r.TierSummary)
                 Console.WriteLine($"  {t.Tier}: {t.Count} 个，有效参数 {t.MinEffective}..{t.MaxEffective}");
         }
@@ -697,3 +813,5 @@ internal sealed class UsageException : Exception
 {
     public UsageException(string message) : base(message) { }
 }
+
+internal sealed record BatchOutcome(string JobId, RunOutcome? Outcome, string? Error);

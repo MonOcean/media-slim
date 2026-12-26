@@ -79,7 +79,9 @@ public sealed partial class FingerprintService
         FeatureDbLease lease;
         try
         {
-            lease = OpenForWriteLease(rootPath, TimeSpan.FromSeconds(3));
+            // F1b is optional: under concurrent file workers, wait a little longer for the
+            // per-root writer lock instead of immediately recording FEATURE_FAILED.
+            lease = OpenForWriteLease(rootPath, TimeSpan.FromSeconds(15));
         }
         catch (Exception ex)
         {
@@ -198,7 +200,7 @@ public sealed partial class FingerprintService
     {
         var dbPath = DbPathForRoot(job.RootPath);
         if (!File.Exists(dbPath)) return;
-        using var lease = OpenForWriteLease(job.RootPath, TimeSpan.FromSeconds(3));
+        using var lease = OpenForWriteLease(job.RootPath, TimeSpan.FromSeconds(15));
         var store = lease.Store;
         var targetPath = item.BackupPath ?? item.OriginalPath;
         var rows = store.GetActiveRowsAtPath(item.OriginalPath)
@@ -230,7 +232,7 @@ public sealed partial class FingerprintService
     {
         var dbPath = DbPathForRoot(job.RootPath);
         if (!File.Exists(dbPath)) return;
-        using var lease = OpenForWriteLease(job.RootPath, TimeSpan.FromSeconds(3));
+        using var lease = OpenForWriteLease(job.RootPath, TimeSpan.FromSeconds(15));
         var store = lease.Store;
         var rows = store.GetActiveRowsAtPath(item.CleanupTargetPath)
             .Where(r => r.ContentMd5 == item.SourceDigest).ToList();

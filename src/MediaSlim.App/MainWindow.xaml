@@ -86,6 +86,11 @@
                             <TextBox Width="70" Text="{Binding Baseline, UpdateSourceTrigger=PropertyChanged}" />
                             <TextBlock Text="{Binding BaselineLabel}" VerticalAlignment="Center" Margin="8,0,0,0" />
                         </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                            <TextBlock Text="单任务文件并发：" VerticalAlignment="Center" />
+                            <TextBox Width="50" Text="{Binding Concurrency, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Text="1–16（默认 2；SMB 建议保持低并发）" VerticalAlignment="Center" Margin="8,0,0,0" />
+                        </StackPanel>
                         <CheckBox IsChecked="{Binding Adaptive, Mode=TwoWay}"
                                   Content="源质量自适应（默认开启）：低质量原档使用更高的画质下限，只调整图片 quality / 视频 CRF，不放大、不锐化" />
                         <TextBlock Text="{Binding AdaptiveWarning}" Foreground="#FFC2410C" TextWrapping="Wrap" Margin="22,2,0,4" />
@@ -113,7 +118,7 @@
                     <TextBlock Style="{StaticResource Heading}" Text="任务进度" />
                     <TextBlock Text="{Binding RunningHeadline}" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,6" />
                     <TextBlock Text="{Binding StageText}" Margin="0,0,0,8" />
-                    <ProgressBar Height="24" Minimum="0" Maximum="100" Value="{Binding ProgressPercent}" />
+                    <ProgressBar Height="24" Minimum="0" Maximum="100" Value="{Binding ProgressPercent, Mode=OneWay}" />
                     <TextBlock Text="{Binding CurrentFileText}" Margin="0,8,0,4" TextWrapping="Wrap" />
                     <TextBlock Text="{Binding CountsLine}" TextWrapping="Wrap" Margin="0,0,0,10" />
                     <StackPanel Orientation="Horizontal">
@@ -204,13 +209,20 @@
                         <RowDefinition Height="Auto" />
                         <RowDefinition Height="Auto" />
                     </Grid.RowDefinitions>
-                    <StackPanel Grid.Row="0" Orientation="Horizontal">
-                        <Button Content="刷新历史" Command="{Binding RefreshJobsCommand}" />
-                        <Button Content="查看所选结果" Command="{Binding ViewSelectedJobCommand}" />
-                        <Button Content="继续所选任务（resume）" Command="{Binding ResumeSelectedJobCommand}" />
-                        <Button Content="重试所选清理（仅 PARTIAL）" Command="{Binding RetryCleanupSelectedCommand}" />
+                    <StackPanel Grid.Row="0">
+                        <StackPanel Orientation="Horizontal">
+                            <Button Content="刷新历史" Command="{Binding RefreshJobsCommand}" />
+                            <Button Content="查看所选结果" Command="{Binding ViewSelectedJobCommand}" />
+                            <Button Content="继续所选任务（resume）" Command="{Binding ResumeSelectedJobCommand}" />
+                            <Button Content="重试所选清理（仅 PARTIAL）" Command="{Binding RetryCleanupSelectedCommand}" />
+                        </StackPanel>
+                        <StackPanel Orientation="Horizontal" Margin="0,2,0,4">
+                            <TextBlock Text="多任务并行数：" VerticalAlignment="Center" />
+                            <TextBox Width="50" Text="{Binding ParallelJobs, UpdateSourceTrigger=PropertyChanged}" />
+                            <Button Content="并行运行待开始 / 已暂停任务" Command="{Binding RunPendingJobsCommand}" Margin="12,0,8,0" />
+                            <TextBlock Text="{Binding HistorySummary}" VerticalAlignment="Center" />
+                        </StackPanel>
                     </StackPanel>
-                    <TextBlock Grid.Row="0" Text="{Binding HistorySummary}" HorizontalAlignment="Right" VerticalAlignment="Center" />
                     <DataGrid Grid.Row="1" ItemsSource="{Binding Jobs}" SelectedItem="{Binding SelectedHistoryJob, Mode=TwoWay}"
                               AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" CanUserAddRows="False"
                               CanUserDeleteRows="False">
@@ -228,7 +240,7 @@
                              Height="105" Margin="0,8,0,6" />
                     <StackPanel Grid.Row="3">
                         <StackPanel Orientation="Horizontal">
-                            <Button Content="检查工具版本" Command="{Binding CheckToolsCommand}" />
+                            <Button Content="检查工具版本与能力" Command="{Binding CheckToolsCommand}" />
                             <Button Content="打开日志目录" Command="{Binding OpenLogsCommand}" />
                             <Button Content="恢复推荐默认值" Command="{Binding ResetDefaultsCommand}" />
                             <Button Content="彻底退出" Command="{Binding ExitCommand}" />

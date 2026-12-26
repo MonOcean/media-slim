@@ -12,6 +12,7 @@
 6. 不覆盖已有目标 / `.orig`，不自动加序号；临时输出只能叫 `.mediaslim.<uuid>.tmp`，永不成为正式输出。
 7. 跳过 / 失败 / 取消时不删除源；实际释放字节只在 F8 成功落账后计且只计一次。崩溃恢复不能自动开始新的 F8。
 8. 特征库只读分析不得建库 / 补算 / 改媒体；同 lineage 的源 / 输出配对与待对账行必须排除。
+9. 并发不改变单文件安全条件：每个文件仍独占 F0–F8；调度器只能从持久化队列选取，并发批次也必须等待在途任务到安全边界后才判定暂停/取消/终态。同一 job 只能有一个调度器（job 文件锁）。不要绕过 job 锁或用“共享一个 SqliteConnection”并发访问；`JobStore` 依赖每线程连接 + WAL/busy_timeout。
 
 ## 代码地图
 
@@ -22,6 +23,7 @@
 - `src/MediaSlim.Worker/Jobs/JobRunner.cs`：F0–F8、暂停 / 取消 / 重试清理。
 - `src/MediaSlim.Worker/Jobs/RecoveryService.cs`：journal 对账（F5 / F8 / 临时文件）。
 - `src/MediaSlim.Worker/Features/*`：MD5、pHash、特征库、父子库复用、重复分析。
+- `src/MediaSlim.Worker/Tools/ToolSelfTests.cs`：预检的真实能力自检（cwebp EXIF/XMP、ffmpeg 10-bit HDR HEVC）；`scripts/smoke-windows.ps1`：Windows 发布目录 GUI 启动冒烟。
 - `src/MediaSlim.App/ViewModels/MainViewModel.cs`：WPF 交互与 worker 进程调用。
 - `tests/MediaSlim.Tests`：纯逻辑 + 真实工具集成（合成媒体）测试。
 
@@ -32,6 +34,8 @@ dotnet build MediaSlim.slnx
 dotnet test tests/MediaSlim.Tests/MediaSlim.Tests.csproj
 ./scripts/test.sh          # 自动导出 macOS 本地 .tools 路径
 ```
+
+并发入口：`--concurrency N`（单任务文件并发，默认 2，1–16）、`run-jobs <id>... --parallel N`（多任务并行）。`CONCURRENCY` 使用 job 持久化值；不要让它与同一 job 的第二调度器并行。
 
 工具环境变量：`MEDIASLIM_FFMPEG`、`MEDIASLIM_FFPROBE`、`MEDIASLIM_CWEBP`、`MEDIASLIM_EXIFTOOL`、`MEDIASLIM_PERL`、`MEDIASLIM_TOOL_DIR`、`MEDIASLIM_DATA_DIR`。CI 使用 Ubuntu + `ffmpeg webp libimage-exiftool-perl`。
 
@@ -46,4 +50,4 @@ dotnet test tests/MediaSlim.Tests/MediaSlim.Tests.csproj
 
 ## 已知未完成（不要无依据声称已完成）
 
-Windows 真机 WPF / 托盘 / 通知 / SMB / 长路径验收、安装包构建、硬件编码校准、真实样本质量阈值标定、并发 > 1、盘符→UNC 规范化。
+Windows 真机托盘 / 通知 / SMB / 长路径 / 文件占用验收、安装包构建验收、硬件编码校准、真实样本质量阈值标定、盘符→UNC 规范化、视频关键帧缩略图。

@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Collections.Concurrent;
 using MediaSlim.Core;
 using Microsoft.Data.Sqlite;
 
@@ -10,7 +11,13 @@ namespace MediaSlim.Data;
 /// </summary>
 public sealed class JobStore : IDisposable
 {
-    private readonly SqliteConnection _connection;
+    // One connection per thread: concurrent file workers share a JobStore but never
+    // interleave commands on the same SqliteConnection. SQLite WAL + busy_timeout serialize writes.
+    private readonly SqliteConnectionStringBuilder _connectionString;
+    private readonly bool _readOnly;
+    private readonly ThreadLocal<SqliteConnection> _threadConnection;
+    private readonly ConcurrentBag<SqliteConnection> _allConnections = new();
+    private bool _disposed;
 
     private const string JobColumns =
         "id,root_path,mode,cleanup_mode,preset_json,quality_policy_version,quality_policy_snapshot_json," +
@@ -34,35 +41,43 @@ public sealed class JobStore : IDisposable
     {
         DatabasePath = databasePath;
         var full = Path.GetFullPath(databasePath);
-        if (readOnly)
-        {
-            _connection = new SqliteConnection(new SqliteConnectionStringBuilder
-            {
-                DataSource = full,
-                Mode = SqliteOpenMode.ReadOnly,
-                ForeignKeys = true,
-                DefaultTimeout = 5,
-                Pooling = false,
-            }.ToString());
-            _connection.Open();
-            Execute("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;");
-            return;
-        }
-        Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-        _connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        _readOnly = readOnly;
+        if (!readOnly) Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+        _connectionString = new SqliteConnectionStringBuilder
         {
             DataSource = full,
-            Mode = SqliteOpenMode.ReadWriteCreate,
+            Mode = readOnly ? SqliteOpenMode.ReadOnly : SqliteOpenMode.ReadWriteCreate,
             ForeignKeys = true,
             DefaultTimeout = 5,
             Pooling = false,
-        }.ToString());
-        _connection.Open();
+        };
+        _threadConnection = new ThreadLocal<SqliteConnection>(CreateConnection);
+        // Open the calling thread's connection immediately so schema setup below works.
+        var _ = Connection;
+        if (readOnly)
+        {
+            Execute("PRAGMA busy_timeout=5000; PRAGMA query_only=ON;");
+            return;
+        }
         Execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;");
         EnsureSchema();
     }
 
-    public SqliteConnection Connection => _connection;
+    private SqliteConnection CreateConnection()
+    {
+        if (_disposed) throw new ObjectDisposedException(nameof(JobStore));
+        var connection = new SqliteConnection(_connectionString.ToString());
+        connection.Open();
+        _allConnections.Add(connection);
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = _readOnly
+            ? "PRAGMA busy_timeout=5000; PRAGMA query_only=ON;"
+            : "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;";
+        cmd.ExecuteNonQuery();
+        return connection;
+    }
+
+    public SqliteConnection Connection => _threadConnection.Value ?? throw new ObjectDisposedException(nameof(JobStore));
 
     private void EnsureSchema()
     {
@@ -176,7 +191,7 @@ public sealed class JobStore : IDisposable
 
     private SqliteCommand Command(string sql, params (string Name, object? Value)[] args)
     {
-        var cmd = _connection.CreateCommand();
+        var cmd = Connection.CreateCommand();
         cmd.CommandText = sql;
         foreach (var (name, value) in args)
             cmd.Parameters.AddWithValue(name, value ?? DBNull.Value);
@@ -317,7 +332,7 @@ public sealed class JobStore : IDisposable
 
     public void AddFileItems(IEnumerable<FileRecord> items)
     {
-        using var tx = _connection.BeginTransaction();
+        using var tx = Connection.BeginTransaction();
         foreach (var item in items)
         {
             using var cmd = Command("""
@@ -553,7 +568,7 @@ public sealed class JobStore : IDisposable
     /// <summary>F6: persist COMMITTED and the metadata check, then remove the in-flight journal in one transaction.</summary>
     public void CommitSuccess(FileRecord item, MetadataCheckRecord? check)
     {
-        using var tx = _connection.BeginTransaction();
+        using var tx = Connection.BeginTransaction();
         item.UpdatedAtUtcTicks = DateTime.UtcNow.Ticks;
         using (var cmd = Command("""
                     UPDATE file_items SET state=@state, source_digest=@sd, metadata_baseline_json=@mb,
@@ -657,5 +672,14 @@ public sealed class JobStore : IDisposable
         Execute("INSERT INTO settings(key,value) VALUES(@k,@v) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             ("@k", key), ("@v", value));
 
-    public void Dispose() => _connection.Dispose();
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        try { _threadConnection.Dispose(); } catch { }
+        foreach (var connection in _allConnections)
+        {
+            try { connection.Dispose(); } catch { }
+        }
+    }
 }

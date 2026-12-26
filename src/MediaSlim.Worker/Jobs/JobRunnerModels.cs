@@ -32,6 +32,7 @@ public sealed record PreflightResult
     public bool Adaptive { get; init; }
     public int Baseline { get; init; }
     public string BaselineLabel { get; init; } = "";
+    public int Concurrency { get; init; } = 1;
     public List<TierSummary> TierSummary { get; init; } = [];
     public Dictionary<string, int> SkippedByReason { get; init; } = new();
     public Dictionary<string, string> ToolVersions { get; init; } = new();

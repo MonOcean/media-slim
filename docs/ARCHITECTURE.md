@@ -31,7 +31,7 @@ App (WPF) ──(只读 JobStore + WorkerClient)──> MediaSlim.Worker (CLI)
 jobs.db             任务库
 reports/<jobId>/    manifest.json、manifest.csv
 logs/worker-*.log   本地日志
-locks/              file-fp.db 单写者锁（按数据库绝对路径的 SHA-256）
+locks/              file-fp.db 单写者锁（按数据库绝对路径的 SHA-256）+ 每个任务的调度器锁
 settings.json       保留（供后续默认设置使用）
 ```
 
@@ -72,6 +72,18 @@ settings.json       保留（供后续默认设置使用）
 - 取消：未开始的 `QUEUED` 行置 `Cancelled`（`CANCELLED`）；F6 已成功的文件保持实际状态；`CleanupPending` 不再执行 / 不自动删，报告中保留为待清理且源文件仍在。取消任务的终态恒为 `CANCELLED`，不提供清理重试。
 - `retry-cleanup` 只允许未取消的 `PARTIAL` 且非 `KEEP_SOURCE` 任务；只把 `CLEANUP_FAILED` 改回 `CLEANUP_PENDING`，不重编码，重新走 F8 全部复核。
 
+## 并发与多任务并行（0.2.0）
+
+- **单任务文件并发**：`jobs.concurrency`（`--concurrency N`，1–16，CLI/UI 默认 2）控制一个任务内同时运行的转换 / 清理文件数。创建任务时冻结，随 `preset_json` / job 行持久化；预检 JSON/摘要显示该值。
+- **Job 级互斥**：`RunAsync` 在 `locks/` 取得 `job:<jobId>` 的跨进程独占文件锁；同一 job 第二个 worker 立刻报“已有另一个 worker 正在运行”。不同 job 的锁互相独立。
+- **JobStore 线程安全**：一个 `JobStore` 在每个线程使用独立 `SqliteConnection`（`ThreadLocal`）；所有连接统一 `busy_timeout=5000`、`foreign_keys=ON`、`synchronous=FULL`，数据库为 WAL。文件级并发 worker 不会在同一连接上交错命令；SQLite 自身串行化短写事务。
+- **调度**：单调度循环维护 active 集合，最多并行 `concurrency` 个转换、`concurrency` 个清理；每次唤醒（75ms 或任务完成）重新检查 pause/cancel 标志。每个文件仍独占自己的 F0–F8 状态；同一文件不会被调度两次。
+- **清理时点**：`AFTER_CONVERSION` 仅当没有 queued / in-flight 转换且没有未决 Encoding/Verifying/Committing 时开放 F8；`ON_COMMIT` 在 F6 成功置 `CLEANUP_PENDING` 后即可与后续转换并行。当前没有 queued/in-flight 转换且仍有清理时主状态进入 `CLEANING`。
+- **暂停 / 取消 / 退出**：调度器停止启动新转换和新 F8，然后等待已启动任务到安全边界并退出返回值（paused / cancelled）。取消后不再调度；未开始的 QUEUED 变 `CANCELLED`，在途项写实际结果；`CleanupPending` 不再执行（源文件保留）。正常结束和异常退出都会在 `finally` 中等待所有在途任务到安全边界。
+- **多任务并行**：`run-jobs <jobId>... --parallel N` 为每个 job 建独立 `JobStore`/`JobRunner`（各自 job 锁），用信号量限制同时运行的任务数；会先清除所列任务的 PauseRequested（显式 resume 语义）。Ctrl-C 对所有 job 写取消标志；输出 JSON 数组（`jobId / outcome / error`）。GUI 历史页的“并行运行待开始 / 已暂停任务”调用同一命令。
+- **测试**：`ConcurrencyIntegrationTests` 覆盖 8 文件 `concurrency=4` × AfterConversion/OnCommit、并发下暂停/恢复、两个 job 用独立 store 并行、同一 job 锁拒绝；`RegressionGuardTests` 防回归 ProgressBar OneWay 绑定、发布脚本不再合并 Worker 运行时、toolchain 固定哈希。
+- 安全条件不因并发而放宽：F4 元数据/参数/收益、F5 摘要/冲突 snapshot、F6 单事务、F8 重新验证与 journal 均逐文件执行；F5 才发现目标冲突仍按规划记 `FAILED` 并保留原件（不覆盖）。
+
 ## 崩溃恢复
 
 `RecoveryService.RecoverJob` 在 `resume` / `run` 之前调用；`recover` CLI 只对账不继续。
@@ -97,13 +109,13 @@ settings.json       保留（供后续默认设置使用）
 - `image_fingerprint.low_information`、`video_keyframe.low_information`：纯色 / 极低信息量标记；相似分析排除这些候选。
 - `video_keyframe.thumb` 预留（当前为 NULL，不存全尺寸帧；计划允许可选 96×54 小图）。
 
-JDBC 设置：`PRAGMA journal_mode=DELETE; synchronous=FULL; busy_timeout=5000`。写入通过 `locks/<sha256(dbPath)>.lock` 的跨进程独占文件锁；同一 `file-fp.db` 单写者。`fingerprint`/`video_keyframe` 的写入按文件短事务；独立提取 run 有 `feature_run` 记录。
+SQLite 设置：`PRAGMA journal_mode=DELETE; synchronous=FULL; busy_timeout=5000`。写入通过 `locks/<sha256(dbPath)>.lock` 的跨进程独占文件锁；同一 `file-fp.db` 单写者。`fingerprint`/`video_keyframe` 的写入按文件短事务；独立提取 run 有 `feature_run` 记录。
 
 算法：`mediaslim-phash-dct-v1`（32×32 灰度，正交 DCT 取低频 8×8，按中位数生成 64-bit）；`mediaslim-keyframe-v1`（ffmpeg scene > 0.3 取最多 5 帧 + `lavfi.scene_score`；不足 3 帧回退均匀采样 10/30/50/70/90%；排除纯色 / 低方差帧）。缩略图仅预留。
 
 ## 测试
 
-`tests/MediaSlim.Tests` 使用 xUnit，当前 **89 个测试**全部通过。测试只在系统临时目录中创建合成样本，不读取个人媒体。
+`tests/MediaSlim.Tests` 使用 xUnit，当前 **97 个测试**全部通过。测试只在系统临时目录中创建合成样本，不读取个人媒体。
 
 - 纯逻辑：质量策略边界 / 自适应 / 低收益、路径命名 / 清理目标 / UNC 边界、状态机终态、ExifTool JSON 对比、视频元数据对比、空间估算。
 - 存储：JobStore 事务 / journal / counts / lineage lookup；FingerprintStore rollback journal、read-only、快照 supersede / missing / cleaned、覆盖率、pHash 稳定性。
@@ -119,6 +131,8 @@ JDBC 设置：`PRAGMA journal_mode=DELETE; synchronous=FULL; busy_timeout=5000`�
   - HDR10 HEVC 合成源：HDR 例外候选、10-bit yuv420p10le、颜色 / mastering display / content light level 保留（若 CI 的 ffmpeg 无 10-bit x265 会自动跳过）。
   - 特征：增量新增 / 变更 / missing、重复分析只读、父库→子库 SQL 复用、完全重复 + 图像 / 视频相似候选 + 同 lineage 排除。
   - 扫描：魔数优先 + 扩展名不符标记 suspicious、临时 / 指纹库排除、sidecar 链接 / 待人工确认。
+  - 并发：8 个文件 / `concurrency=4` 的 AfterConversion 与 OnCommit、并发暂停/恢复、两 job 独立 store 并行、同 job 锁拒绝。
+  - 回归守卫：ProgressBar OneWay 绑定、打包脚本不含 Worker publish 合并、`toolchain.lock.json` 固定 no-WIC cwebp / 已验证 ffmpeg 哈希。
 
 在本地运行：
 
@@ -126,24 +140,24 @@ JDBC 设置：`PRAGMA journal_mode=DELETE; synchronous=FULL; busy_timeout=5000`�
 ./scripts/test.sh
 ```
 
-CI：`.github/workflows/ci.yml` 在 Ubuntu 安装 `ffmpeg webp libimage-exiftool-perl` 后运行测试，在 `windows-latest` 构建完整解决方案（WPF）。真实 Windows UI 运行验收仍需人工完成。
+CI：`.github/workflows/ci.yml` 在 Ubuntu 安装 `ffmpeg webp libimage-exiftool-perl` 后运行测试；在 `windows-latest` 构建完整解决方案（WPF）、发布干净的自包含 App，并运行 `scripts/smoke-windows.ps1`（校验 `WindowsBase.dll` 为 10.x、启动真实发布目录并等待主窗口出现）。托盘 / 通知 / SMB 等更细的 Windows 真机体验仍需人工补充验收。
 
 ## 打包
 
 `scripts/package-windows.ps1` 会：
 
-1. `dotnet publish` App 与 Worker 为 `win-x64` 自包含输出到 `publish/app`、`publish/worker`；
-2. 把 Worker 文件复制到 App 目录（GUI 默认从同目录寻找 `MediaSlim.Worker.exe`）；
-3. 若仓库根目录 `tools/` 有 `ffmpeg.exe / ffprobe.exe / cwebp.exe / exiftool.exe`（及其依赖），复制到 `publish/app/tools`；
-4. 若 PATH 有 `iscc.exe`，编译 `installer/MediaSlim.iss` 生成 `MediaSlim-Setup-0.1.0.exe`（当前用户安装、`PrivilegesRequired=lowest`、无管理员）。
+1. **只** `dotnet publish` App（`MediaSlim.App.csproj`，`win-x64`，self-contained）到 `publish/app`。App 的 `ProjectReference` 已带入匹配的 `MediaSlim.Worker.exe/dll/deps/runtimeconfig`，**绝不再发布独立 Worker 自包含树并覆盖到 App** —— 那会把 WPF 的 `WindowsBase.dll`（10.x）换成 .NET 运行时提供的 4.x 版本并导致启动失败；
+2. 断言 `publish/app/MediaSlim.Worker.exe` 存在，并验证 `WindowsBase.dll` AssemblyVersion 主版本为 10；
+3. 若仓库根目录 `tools/` 有 ffmpeg/ffprobe/cwebp/ExifTool（及依赖），复制到 `publish/app/tools`，然后运行打包内 Worker 的 `tools --self-test`（必须通过；拒绝 WIC cwebp 及损坏的 ffmpeg 解码器）；
+4. 运行 `scripts/smoke-windows.ps1` 启动最终发布目录等待主窗口（可用 `-SkipSmoke` 跳过；发布 CI 会执行）；
+5. 若 PATH 有 `iscc.exe`，编译 `installer/MediaSlim.iss` 生成 `MediaSlim-Setup-0.2.0.exe`（当前用户安装、`PrivilegesRequired=lowest`、无管理员）；`-SkipInstaller` 可跳过。
 
-**该脚本和 Inno 脚本尚未在真实 Windows 上执行验收**，安装包名称按规划为 `MediaSlim-Setup-x.y.z.exe`。对外分发前还必须完成 `THIRD_PARTY.md` 的许可证审查（尤其 ffmpeg / x265 的 GPL 与 HEVC 专利问题）。
+**脚本 / Inno 的完整安装包流程尚未在本次实现环境构建**；Windows 端 QA 已人工用“只发布 App + 附带工具”的干净布局启动成功，其发现已纳入脚本和 CI 冒烟。工具版本与 SHA-256 固定在 [toolchain.lock.json](../toolchain.lock.json)（ffmpeg 9.1 essentials_build、libwebp 1.6.0 **no-WIC**）；对外分发前必须完成 `THIRD_PARTY.md` 的许可证审查。
 
 ## 与规划的已知差距
 
 - 硬件编码：默认 `libx265`（未带校准的硬件等效恒定质量设置时按规划回退）；没有自动探测硬件后使用未校准参数。
-- 默认并发是单个 worker 的串行队列；`jobs.concurrency` 字段保留但未并行调度。
 - 未做盘符到 UNC 的规范化；保留了用户输入的绝对路径（仍支持 UNC 输入、长路径 / Unicode 由 .NET + Windows 处理）。
-- 未做安装包构建 / 真机 SMB / 托盘验收 / 真实样本校准。
+- 未完整做安装包构建验证 / SMB 断线重试 / 文件占用 `SKIPPED` 细分 / 托盘通知真机验收 / 真实样本校准。
 - `video_keyframe.thumb` 未写入；可选。
 - 没有 H.264 兼容版、自动清理重复项、自动更新、崩溃上报（均为计划后置项）。

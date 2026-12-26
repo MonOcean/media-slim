@@ -101,6 +101,9 @@ public sealed class Toolchain
                 missing.Add($"无法运行 ffmpeg: {ex.Message}");
             }
         }
+        // Version/feature-list checks are not enough: run tiny real capability probes.
+        if (missing.Count == 0)
+            missing.AddRange(await ToolSelfTests.RunAsync(this, mode).ConfigureAwait(false));
         return missing;
     }
 
