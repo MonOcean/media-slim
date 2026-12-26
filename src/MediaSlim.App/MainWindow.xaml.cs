@@ -26,6 +26,8 @@ public partial class MainWindow : Window
 
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
+        if (!string.IsNullOrWhiteSpace(_viewModel.DataDirectoryNotice))
+            MessageBox.Show(this, _viewModel.DataDirectoryNotice, "MediaSlim 数据目录", MessageBoxButton.OK, MessageBoxImage.Warning);
         try { await _viewModel.InitializeAsync(); }
         catch (Exception ex)
         {

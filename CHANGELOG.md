@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.2.2 — 2026-12-27
+
+Startup robustness for unwritable data directories.
+
+### Fixed
+
+- **Startup crash when `%LOCALAPPDATA%\MediaSlim` cannot be created or written**: default data directory resolution now tries fallbacks in order — `%APPDATA%\MediaSlim`, `<app>\MediaSlimData`, `%TEMP%\MediaSlim` — and starts with the first writable location. The GUI shows a warning with the actual data directory and the reason; the tools panel displays the data directory too; CLI prints a warning to stderr. If `%TEMP%` is used, the notice warns it may be cleaned by Windows.
+- **No silent crash on startup**: removed `StartupUri`; `App.OnStartup` creates the main window inside a try/catch, shows a clear error dialog when initialization fails (including all-fallback failure listing attempted paths), and exits with code 1 instead of terminating with an unhandled exception. A dispatcher-level unhandled-exception guard shows a final message and exits gracefully.
+- Explicit `MEDIASLIM_DATA_DIR` / `--data-dir` values are never silently replaced; an unusable override now throws an actionable `DataDirectoryException` naming the path, exception and the override variable.
+- Windows smoke now points `MEDIASLIM_DATA_DIR` at a regular file to verify an explicit bad data directory produces an actionable dialog and a graceful exit code 1 (not an unhandled crash).
+- Tests: 102 total (+4): AppPaths fallback when a file blocks the data path, fallback on Unix permission denial, all-candidates-failed error listing, explicit override is not silently replaced.
+
 ## 0.2.1 — 2026-12-27
 
 Windows preflight permission review follow-up.

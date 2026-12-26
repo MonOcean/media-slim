@@ -2,7 +2,7 @@
 
 这是仓库的开发者入口。面向使用者的说明见 [README](../README.md)；内部安全规则与状态机见 [ARCHITECTURE](ARCHITECTURE.md)、[QUALITY_POLICY_V1](QUALITY_POLICY_V1.md) 与 [AGENTS](../AGENTS.md)。
 
-当前版本：**v0.2.1**（2026-12-27）。本文件记录实现状态、开发环境、测试与发布流程。用户遇到使用问题时请先看 [故障排查](TROUBLESHOOTING.md)。
+当前版本：**v0.2.2**（2026-12-27）。本文件记录实现状态、开发环境、测试与发布流程。用户遇到使用问题时请先看 [故障排查](TROUBLESHOOTING.md)。
 
 ## 实现状态（2026-12-27）
 
@@ -16,9 +16,10 @@
 - 恢复：F5 intent / F5 renamed / CLEANING intent（目标在 / 不在）/ Encoding 崩溃重排 / COMMITTING 无 journal 的 `COMMIT_UNKNOWN`。
 - 特征：MD5 / DCT pHash / 视频代表帧 pHash、增量新增/变更/缺失、父子库复用、lineage 回填、`cleaned` 状态、完全重复 + 图片/视频相似候选、只读与导出。
 - 单任务文件并发 `--concurrency N`（默认 2，1–16）与多任务并行 `run-jobs <jobId>... --parallel N`；WPF 历史页可并行运行“待开始 / 已暂停”任务。每个任务仍有独立 job 锁与完整 F0–F8 复核。
+- 数据目录：默认 `%LOCALAPPDATA%\MediaSlim` 不可写时自动回退到可写的用户/临时位置并提示；全部失败时由启动错误对话框说明原因，不再闪退。
 - WPF 界面、托盘与 Windows 通知调用；Windows 端部署验收（2026-12-27）确认自包含发布版能启动并显示主界面、Worker 的图片 / HDR10 视频转换成功。
 - 工具链能力自检：`prepare` 预检和 `tools --self-test` 会实际验证 cwebp 保留 EXIF/XMP、ffmpeg 能编码并解码 10-bit HDR10 HEVC，而不是只看版本号 / `libx265` 字符串。
-- Windows CI 会发布干净的自包含 App、校验 `WindowsBase.dll` 为 10.x，并启动真实发布目录做 GUI 启动冒烟；release 工作流会构建 Inno 安装包与 portable ZIP（v0.2.0、v0.2.1 已成功上传）。
+- Windows CI 会发布干净的自包含 App、校验 `WindowsBase.dll` 为 10.x，并启动真实发布目录做 GUI 启动冒烟；release 工作流会构建 Inno 安装包与 portable ZIP（v0.2.0、v0.2.2 已成功上传）。
 
 ## 已知限制
 
@@ -81,7 +82,7 @@ WPF 可以在非 Windows 上交叉编译（项目已设置 `EnableWindowsTargeti
 ./scripts/test.sh            # macOS 本地：自动导出 .tools 路径并运行全部测试
 ```
 
-macOS 本地开发脚本会优先使用仓库下 `.tools/` 中已下载的 SDK 与工具；Linux/Ubuntu 安装 `ffmpeg webp libimage-exiftool-perl` 后直接 `dotnet test` 即可。测试在缺少工具时会跳过集成测试（CI 安装了工具，所以会实际运行）。当前本地测试共 **98 个**，Windows CI 另做发布目录 GUI 冒烟；测试覆盖见 [ARCHITECTURE](ARCHITECTURE.md#测试)。
+macOS 本地开发脚本会优先使用仓库下 `.tools/` 中已下载的 SDK 与工具；Linux/Ubuntu 安装 `ffmpeg webp libimage-exiftool-perl` 后直接 `dotnet test` 即可。测试在缺少工具时会跳过集成测试（CI 安装了工具，所以会实际运行）。当前本地测试共 **102 个**，Windows CI 另做发布目录 GUI 冒烟；测试覆盖见 [ARCHITECTURE](ARCHITECTURE.md#测试)。
 
 Windows 上从源码运行：`src\MediaSlim.App\bin\Debug\net10.0-windows\MediaSlim.exe`。
 
@@ -97,7 +98,7 @@ Windows 上从源码运行：`src\MediaSlim.App\bin\Debug\net10.0-windows\MediaS
 6. 若 `iscc.exe` 可用，用 Inno Setup 生成 `installer/Output/MediaSlim-Setup-<version>.exe`；
 7. 把 `publish/app` 压缩为 portable ZIP，并上传两个资产到 GitHub Release。
 
-版本号需要同时更新：`src/MediaSlim.App/MediaSlim.App.csproj` 的 `<Version>`、`MediaSlim.Worker/Program.cs` 的 `version` 输出、`scripts/package-windows.ps1` 与 `installer/MediaSlim.iss` 的默认版本，并更新 [CHANGELOG](../CHANGELOG.md)。发布工作流首次构建 v0.2.0 / v0.2.1 均通过。
+版本号需要同时更新：`src/MediaSlim.App/MediaSlim.App.csproj` 的 `<Version>`、`MediaSlim.Worker/Program.cs` 的 `version` 输出、`scripts/package-windows.ps1` 与 `installer/MediaSlim.iss` 的默认版本，并更新 [CHANGELOG](../CHANGELOG.md)。发布工作流首次构建 v0.2.0 / v0.2.2 均通过。
 
 ## 开发规则
 

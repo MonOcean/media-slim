@@ -69,3 +69,56 @@ try {
         }
     }
 }
+
+# Startup-failure smoke: point MEDIASLIM_DATA_DIR at a regular file. An explicit
+# data directory must not be silently replaced; the app must show an actionable
+# dialog and exit with code 1 instead of terminating with an unhandled exception.
+$badDir = Join-Path ([IO.Path]::GetTempPath()) ("mediaslim-bad-data-" + [Guid]::NewGuid().ToString("N"))
+$previousDataDir = $env:MEDIASLIM_DATA_DIR
+$p2 = $null
+try {
+    Set-Content -LiteralPath $badDir -Value "not a directory" -Encoding ascii
+    $env:MEDIASLIM_DATA_DIR = $badDir
+    $p2 = Start-Process -FilePath $exe -PassThru -WorkingDirectory $app
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $seenDialog = $false
+    while ((Get-Date) -lt $deadline) {
+        if ($p2.HasExited) { throw "MediaSlim exited without showing a data-directory error dialog (exit code $($p2.ExitCode))." }
+        $p2.Refresh()
+        if ($p2.MainWindowHandle -ne [IntPtr]::Zero) { $seenDialog = $true; break }
+        Start-Sleep -Milliseconds 300
+    }
+    if (-not $seenDialog) { throw "MediaSlim did not show a data-directory error dialog within $TimeoutSeconds seconds." }
+    Write-Host "Data-directory error dialog appeared: title='$($p2.MainWindowTitle)'"
+
+    Add-Type -AssemblyName UIAutomationClient
+    Add-Type -AssemblyName UIAutomationTypes
+    $dialogRoot = [System.Windows.Automation.AutomationElement]::FromHandle($p2.MainWindowHandle)
+    $textCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Text)
+    $textNodes = $dialogRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCondition)
+    $dialogText = (@($textNodes) | ForEach-Object { $_.Current.Name }) -join "`n"
+    if ($dialogText -notmatch '数据目录' -or $dialogText -notmatch 'MEDIASLIM_DATA_DIR') {
+        throw "Data-directory error dialog did not contain the expected message: $dialogText"
+    }
+    $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Button)
+    $okButton = $dialogRoot.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
+    if ($null -eq $okButton) { throw "Data-directory error dialog has no dismiss button." }
+    $invokePattern = $okButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $invokePattern.Invoke()
+    if (-not $p2.WaitForExit(15000)) { throw "MediaSlim did not exit after dismissing the data-directory error dialog." }
+    if ($p2.ExitCode -ne 1) { throw "MediaSlim exited with code $($p2.ExitCode) after a data-directory error; expected 1." }
+    Write-Host "Invalid data-directory smoke passed: dialog shown, process exited gracefully with code 1."
+} finally {
+    $env:MEDIASLIM_DATA_DIR = $previousDataDir
+    if ($null -ne $p2) {
+        try { $p2.Refresh() } catch { }
+        if (-not $p2.HasExited) {
+            try { Stop-Process -Id $p2.Id -Force -ErrorAction SilentlyContinue } catch { }
+        }
+    }
+    Remove-Item -LiteralPath $badDir -Force -ErrorAction SilentlyContinue
+}

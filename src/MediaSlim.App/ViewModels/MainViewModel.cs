@@ -124,6 +124,11 @@ public sealed class MainViewModel : ObservableObject
     public event Action<string>? NotificationRequested;
     public event Action? ExitRequested;
 
+    public string DataDirectory => _paths.DataDir;
+
+    /// <summary>Non-null when the default data directory could not be used and a fallback is active.</summary>
+    public string? DataDirectoryNotice => _paths.FallbackNotice;
+
     public ObservableCollection<JobRow> Jobs { get; } = [];
     public ObservableCollection<FileRow> ResultFiles { get; } = [];
     public ObservableCollection<string> ExactRows { get; } = [];
@@ -866,14 +871,15 @@ public sealed class MainViewModel : ObservableObject
 
     private async Task CheckToolsAsync()
     {
+        var dataDirLine = $"\n\n数据目录：{_paths.DataDir}" + (_paths.IsFallback ? "（备用目录）" : "");
         try
         {
             var r = await _worker.RunAsync(["tools", "--self-test"]);
-            ToolStatus = (r.StdOut + (string.IsNullOrWhiteSpace(r.StdErr) ? "" : "\n" + r.StdErr)).Trim();
+            ToolStatus = (r.StdOut + (string.IsNullOrWhiteSpace(r.StdErr) ? "" : "\n" + r.StdErr)).Trim() + dataDirLine;
         }
         catch (Exception ex)
         {
-            ToolStatus = "无法运行 worker / 工具检查：" + ex.Message;
+            ToolStatus = "无法运行 worker / 工具检查：" + ex.Message + dataDirLine;
         }
     }
 

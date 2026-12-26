@@ -13,7 +13,7 @@ English: MediaSlim is a local Windows 10/11 desktop utility that converts images
 
 ## 下载与安装
 
-- **安装包**：从 [最新 Release](https://github.com/MonOcean/media-slim/releases/latest) 下载 `MediaSlim-Setup-<版本>.exe`（当前 [v0.2.1](https://github.com/MonOcean/media-slim/releases/tag/v0.2.1)）。双击安装即可，会为当前用户安装，不需要管理员权限，并创建开始菜单快捷方式。
+- **安装包**：从 [最新 Release](https://github.com/MonOcean/media-slim/releases/latest) 下载 `MediaSlim-Setup-<版本>.exe`（当前 [v0.2.2](https://github.com/MonOcean/media-slim/releases/tag/v0.2.2)）。双击安装即可，会为当前用户安装，不需要管理员权限，并创建开始菜单快捷方式。
 - **便携包**：下载 `MediaSlim-<版本>-win-x64-portable.zip`，解压到任意文件夹后双击 `MediaSlim.exe`。不需要安装 .NET，也不需要配置 ffmpeg / cwebp / ExifTool。
 
 要求：**Windows 10 / 11，x64**。安装包和便携包都包含 .NET 10 运行时以及固定版本的 ffmpeg、ffprobe、no-WIC cwebp、ExifTool。
@@ -113,13 +113,14 @@ English: MediaSlim is a local Windows 10/11 desktop utility that converts images
 - **有些文件没被处理**：查看结果页的跳过原因。常见是低收益（省得不够）、目标已存在、隐藏 / 系统文件、已是高效编码，或元数据 / 容器特性无法安全保留。跳过和失败都不会删除原件。
 - **关闭窗口后任务还在跑？** 这是设计：关闭窗口会最小化到托盘；要从托盘“退出”。
 - **清理后还能找回源文件吗？** 不能，MediaSlim 不经过回收站。第一次请用“仅转换，保留源文件”或先备份。
+- **启动时提示无法写入 `%LOCALAPPDATA%\MediaSlim`**：会先尝试其他可写位置并弹窗告知实际数据目录；全部失败时显示错误对话框而不是闪退。也可用 `MEDIASLIM_DATA_DIR` 指定固定目录。详见[数据目录排查](docs/TROUBLESHOOTING.md#启动时无法创建数据目录)。
 
 更多问题（磁盘 / 报告位置、SMB 权限、日志与反馈模板）见 [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md)。
 
 ## 隐私与安全
 
 - 完全本地运行：没有账号、遥测、云上传、网络服务或自动更新。
-- 任务库、日志、报告位于本地 `%LOCALAPPDATA%\MediaSlim`（可用 `MEDIASLIM_DATA_DIR` 或 `--data-dir` 改变）。
+- 任务库、日志、报告位于本地 `%LOCALAPPDATA%\MediaSlim`（可用 `MEDIASLIM_DATA_DIR` 或 `--data-dir` 改变）。如果默认数据目录不可写，会自动回退到其他可写位置并明确告知。
 - 写入媒体目录的内容仅包括：最终输出、`.mediaslim.<uuid>.tmp` 临时输出、同名视频的 `.orig` 备份、`file-fp.db` 与 SQLite sidecar；预检还会创建一个 `.mediaslim.probe.<uuid>.tmp` 并在复核后删除。
 - 报告包含源文件 / 输出文件的本地路径、摘要和校验字段，可能含可识别信息；分享报告前请检查。
 - 默认清理策略删除的源文件无法恢复。请先阅读上面的[清理策略](#清理策略必读)，并保留自己的备份。

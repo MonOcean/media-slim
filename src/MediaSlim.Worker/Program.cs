@@ -115,13 +115,15 @@ internal static class Cli
         try
         {
             var paths = AppPaths.Resolve(cli.One("data-dir"));
+            if (paths.FallbackNotice is not null)
+                Console.Error.WriteLine("警告：" + paths.FallbackNotice.Replace("\n", " "));
             using var store = new JobStore(paths.JobsDbPath);
             var tools = Toolchain.Discover();
             var runner = new JobRunner(paths, store, tools);
             switch (command)
             {
                 case "version":
-                    Console.WriteLine("MediaSlim 0.2.1 (quality-policy-v1)");
+                    Console.WriteLine("MediaSlim 0.2.2 (quality-policy-v1)");
                     return 0;
                 case "tools":
                     return await ToolsAsync(tools, cli.Flag("json"), cli.Flag("self-test"));

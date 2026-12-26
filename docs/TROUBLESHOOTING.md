@@ -1,6 +1,22 @@
 # 故障排查
 
-先确认使用的是最新版：[GitHub Releases](https://github.com/MonOcean/media-slim/releases)。v0.2.1 的预检错误会给出**失败阶段、完整路径、异常类型、HRESULT / Win32 错误码**。
+先确认使用的是最新版：[GitHub Releases](https://github.com/MonOcean/media-slim/releases)。v0.2.2 的预检错误会给出**失败阶段、完整路径、异常类型、HRESULT / Win32 错误码**。
+
+## 启动时无法创建数据目录
+
+数据目录默认是 `%LOCALAPPDATA%\MediaSlim`。从 v0.2.2 起，如果这个目录不能创建或写入，MediaSlim 会按下列顺序尝试备用位置，并在启动后弹窗告诉你实际使用的是哪一个目录：
+
+1. `%LOCALAPPDATA%\MediaSlim`（默认）
+2. `%APPDATA%\MediaSlim`
+3. `<MediaSlim.exe 所在目录>\MediaSlimData`
+4. `%TEMP%\MediaSlim`
+
+- 窗口会显示失败原因（例如 `UnauthorizedAccessException: Access to the path ... is denied`）。这是**数据目录**问题，不是源媒体目录的预检问题。
+- 如果退到 `%TEMP%`，窗口会提醒该目录可能被 Windows 清理；请尽快设置一个固定的可写数据目录。
+- 设置环境变量 `MEDIASLIM_DATA_DIR`（或命令行 `--data-dir`）可以指定固定数据目录，例如 `D:\MediaSlimData`。显式指定的目录不可写时**不会静默替换**，而是报告该路径和原因。
+- 如果所有候选都失败，程序会显示一个错误对话框，列出尝试过的路径和错误后退出——不会再直接闪退。请检查当前用户对 `%LOCALAPPDATA%` 的权限、受控文件夹访问 / 安全软件，或直接设置 `MEDIASLIM_DATA_DIR`。
+- 沙箱 / 受限环境里若 `%LOCALAPPDATA%\MediaSlim` 是之前由其他用户或管理员创建的只读目录，请让当前用户取得“修改”权限，或改用上述环境变量指向新的可写目录。
+- 在“历史与设置”页的工具检查结果下方也会显示当前数据目录。
 
 ## Windows 预检“无法写入”
 

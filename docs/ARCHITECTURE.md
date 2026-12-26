@@ -37,6 +37,8 @@ settings.json       保留（供后续默认设置使用）
 
 媒体目录只允许出现：最终输出、`.mediaslim.<uuid>.tmp` 临时输出、`.orig` 备份、`file-fp.db` 及 SQLite sidecar。任务库、日志、报告不写媒体目录。
 
+默认数据目录是 `%LOCALAPPDATA%\MediaSlim`。若它无法创建/写入，`AppPaths.Resolve` 会依次尝试 `%APPDATA%\MediaSlim`、`<App 目录>\MediaSlimData`、`%TEMP%\MediaSlim`，并记录 `IsFallback` / `FallbackFrom` / `FallbackReason`；GUI 显示带实际路径的提示，工具面板也显示数据目录。显式 `MEDIASLIM_DATA_DIR` / `--data-dir` 不会静默替换，失败时报 `DataDirectoryException`。全部候选失败时 `App.OnStartup` 显示错误对话框并退出，而不是未处理异常闪退。
+
 ## 任务库（JobStore）
 
 表（`MediaSlim.Data/JobStore.cs`）：
@@ -115,7 +117,7 @@ SQLite 设置：`PRAGMA journal_mode=DELETE; synchronous=FULL; busy_timeout=5000
 
 ## 测试
 
-`tests/MediaSlim.Tests` 使用 xUnit，当前 **98 个测试**全部通过。测试只在系统临时目录中创建合成样本，不读取个人媒体。
+`tests/MediaSlim.Tests` 使用 xUnit，当前 **102 个测试**全部通过。测试只在系统临时目录中创建合成样本，不读取个人媒体。
 
 - 纯逻辑：质量策略边界 / 自适应 / 低收益、路径命名 / 清理目标 / UNC 边界、状态机终态、ExifTool JSON 对比、视频元数据对比、空间估算。
 - 存储：JobStore 事务 / journal / counts / lineage lookup；FingerprintStore rollback journal、read-only、快照 supersede / missing / cleaned、覆盖率、pHash 稳定性。
@@ -134,6 +136,7 @@ SQLite 设置：`PRAGMA journal_mode=DELETE; synchronous=FULL; busy_timeout=5000
   - 并发：8 个文件 / `concurrency=4` 的 AfterConversion 与 OnCommit、并发暂停/恢复、两 job 独立 store 并行、同 job 锁拒绝。
   - 回归守卫：ProgressBar OneWay 绑定、打包脚本不含 Worker publish 合并、`toolchain.lock.json` 固定 no-WIC cwebp / 已验证 ffmpeg 哈希。
   - 预检权限：Unix 上把源根目录改为不可写后，预检失败信息包含阶段 / 完整路径 / HRESULT / 权限提示，任务回到 DRAFT 而不是停在 PREFLIGHTING。
+  - 数据目录：文件占住默认数据路径时自动回退可写目录并生成提示；Unix 不可写候选回退；全部候选失败时列出路径并提示 `MEDIASLIM_DATA_DIR`；显式覆盖路径失败不会静默替换。
 
 在本地运行：
 
@@ -151,9 +154,9 @@ CI：`.github/workflows/ci.yml` 在 Ubuntu 安装 `ffmpeg webp libimage-exiftool
 2. 断言 `publish/app/MediaSlim.Worker.exe` 存在，并验证 `WindowsBase.dll` AssemblyVersion 主版本为 10；
 3. 若仓库根目录 `tools/` 有 ffmpeg/ffprobe/cwebp/ExifTool（及依赖），复制到 `publish/app/tools`，然后运行打包内 Worker 的 `tools --self-test`（必须通过；拒绝 WIC cwebp 及损坏的 ffmpeg 解码器）；
 4. 运行 `scripts/smoke-windows.ps1` 启动最终发布目录等待主窗口（可用 `-SkipSmoke` 跳过；发布 CI 会执行）；
-5. 若 PATH 有 `iscc.exe`，编译 `installer/MediaSlim.iss` 生成 `MediaSlim-Setup-0.2.1.exe`（当前用户安装、`PrivilegesRequired=lowest`、无管理员）；`-SkipInstaller` 可跳过。
+5. 若 PATH 有 `iscc.exe`，编译 `installer/MediaSlim.iss` 生成 `MediaSlim-Setup-0.2.2.exe`（当前用户安装、`PrivilegesRequired=lowest`、无管理员）；`-SkipInstaller` 可跳过。
 
-**v0.2.1 Release 由该工作流在 `windows-latest` 上构建**（工具自检、GUI 冒烟、Inno Setup、portable ZIP 上传），并上传 `MediaSlim-Setup-0.2.1.exe` 与 `MediaSlim-0.2.1-win-x64-portable.zip`。v0.2.0 时 Windows 端 QA 已人工用“只发布 App + 附带工具”的干净布局启动成功，其发现已纳入脚本和 CI 冒烟。工具版本与 SHA-256 固定在 [toolchain.lock.json](../toolchain.lock.json)（ffmpeg 9.1 essentials_build、libwebp 1.6.0 **no-WIC**）；对外分发前必须完成 `THIRD_PARTY.md` 的许可证审查。
+**v0.2.2 Release 由该工作流在 `windows-latest` 上构建**（工具自检、GUI 冒烟、Inno Setup、portable ZIP 上传），并上传 `MediaSlim-Setup-0.2.2.exe` 与 `MediaSlim-0.2.2-win-x64-portable.zip`。v0.2.0 时 Windows 端 QA 已人工用“只发布 App + 附带工具”的干净布局启动成功，其发现已纳入脚本和 CI 冒烟。工具版本与 SHA-256 固定在 [toolchain.lock.json](../toolchain.lock.json)（ffmpeg 9.1 essentials_build、libwebp 1.6.0 **no-WIC**）；对外分发前必须完成 `THIRD_PARTY.md` 的许可证审查。
 
 **发布**：`.github/workflows/release.yml` 在推送 `v*` 标签时于 `windows-latest` 上运行。`scripts/prepare-release-tools.ps1` 下载并校验固定工具 → 安装 Inno Setup 6 → 调 `package-windows.ps1`（Build App + tool self-test + GUI smoke + ISCC）→ 生成 portable ZIP → 上传两个 Release 资产。发布工作流不复用本地开发工具目录。安装包与便携包未做 Authenticode 签名；SmartScreen 可能提示，详见 README。
 
