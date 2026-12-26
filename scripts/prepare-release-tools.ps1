@@ -71,5 +71,5 @@ $exiftoolExe = Get-ChildItem $exiftoolOut -Recurse -Filter "exiftool.exe" | Sele
 if ($null -eq $exiftoolExe) { throw "exiftool.exe not found in extracted ExifTool zip" }
 Copy-Item -Path (Join-Path $exiftoolExe.DirectoryName "*") -Destination $ToolsDir -Recurse -Force
 
-Write-Host "Pinned tools prepared in $ToolsDir:"
+Write-Host "Pinned tools prepared in ${ToolsDir}:"
 Get-ChildItem $ToolsDir | Select-Object Name, Length | Format-Table -AutoSize
