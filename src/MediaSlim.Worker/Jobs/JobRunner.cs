@@ -319,7 +319,12 @@ public sealed class JobRunner
 
         var recovery = new RecoveryService(_store, _paths);
         var report = recovery.RecoverJob(jobId);
-        if (report.AnyAction) WorkerLog.Info(_paths, $"job {jobId} recovery: {report.Summary}");
+        if (report.AnyAction)
+        {
+            WorkerLog.Info(_paths, $"job {jobId} recovery: {report.Summary}");
+            try { _features.SyncAllDerived(_store.GetJob(jobId)!); }
+            catch (Exception ex) { WorkerLog.Warn(_paths, $"feature sync after recovery failed: {ex.Message}"); }
+        }
         job = _store.GetJob(jobId)!;
         if (job.CancelRequested)
         {
@@ -366,6 +371,8 @@ public sealed class JobRunner
                 if (journaled)
                 {
                     recovery.RecoverJob(jobId);
+                    try { _features.SyncAllDerived(_store.GetJob(jobId)!); }
+                    catch (Exception ex) { WorkerLog.Warn(_paths, $"feature sync after recovery failed: {ex.Message}"); }
                     continue;
                 }
                 var transient = items.Where(i => i.State is FileState.Encoding or FileState.Verifying).ToList();
@@ -589,6 +596,9 @@ public sealed class JobRunner
             MarkFailed(item, ErrorCodes.EncodeFailed, $"无法在源目录创建临时输出；原件保留: {Truncate(ex.Message, 300)}");
             return;
         }
+        // Persist the temp path so crash recovery can delete an orphan after Encoding/Verifying.
+        SetExtra(item, "tempPath", tempPath);
+        Save(item);
 
         // F3 — encode into the temporary file only.
         var effective = item.EffectiveQuality!;
@@ -879,6 +889,7 @@ public sealed class JobRunner
         journal.State = JournalRecord.F5Renamed;
         journal.UpdatedAtUtcTicks = DateTime.UtcNow.Ticks;
         _store.UpsertJournal(journal);
+        SetExtra(item, "tempPath", null);
         item.State = FileState.Committing;
         Save(item);
 
