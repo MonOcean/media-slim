@@ -31,18 +31,50 @@ public static class ToolSelfTests
             await CheckCwebpMetadataAsync(tools, failures).ConfigureAwait(false);
         else
             await CheckFfmpegHdrDecodeAsync(tools, failures).ConfigureAwait(false);
-        // Small race is harmless: both results are deterministic for the same tool paths.
-        Cache[key] = failures;
+        // Only cache success: a transient temp/SMB/AV problem should be retryable in the same
+        // worker process instead of sticking a failed preflight forever.
+        if (failures.Count == 0) Cache[key] = failures;
         return failures;
+    }
+
+    private static string? TryCreateWorkDir(out string error)
+    {
+        var candidateDirs = new List<string>();
+        try { candidateDirs.Add(Path.Combine(Path.GetTempPath(), "mediaslim-toolcheck-" + Guid.NewGuid().ToString("N"))); }
+        catch { /* GetTempPath may fail in an unusual environment; other candidates still try */ }
+        var envDataDir = Environment.GetEnvironmentVariable("MEDIASLIM_DATA_DIR");
+        if (!string.IsNullOrWhiteSpace(envDataDir))
+            candidateDirs.Add(Path.Combine(envDataDir, "selftest", Guid.NewGuid().ToString("N")));
+        var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+            candidateDirs.Add(Path.Combine(localAppData, "MediaSlim", "selftest", Guid.NewGuid().ToString("N")));
+        var tried = new List<string>();
+        foreach (var dir in candidateDirs)
+        {
+            try
+            {
+                Directory.CreateDirectory(dir);
+                error = "";
+                return dir;
+            }
+            catch (Exception ex)
+            {
+                tried.Add($"{dir}（{ex.GetType().Name}: {ex.Message}）");
+            }
+        }
+        error = "工具能力自检无法创建临时目录（这不是源目录写权限问题）：" + string.Join("；", tried) +
+                "。请检查系统 TEMP / %LOCALAPPDATA% 是否可写，或设置 MEDIASLIM_DATA_DIR 指向可写目录后重试。";
+        return null;
     }
 
     private static async Task CheckCwebpMetadataAsync(Toolchain tools, List<string> failures)
     {
         if (tools.Ffmpeg is null || tools.Cwebp is null || tools.Exiftool is null) return;
-        var dir = Path.Combine(Path.GetTempPath(), "mediaslim-toolcheck-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
+        string? dir = null;
         try
         {
+            dir = TryCreateWorkDir(out var dirError);
+            if (dir is null) { failures.Add(dirError); return; }
             var source = Path.Combine(dir, "source.jpg");
             var output = Path.Combine(dir, "output.webp");
             var generated = await ProcessRunner.RunAsync(tools.Ffmpeg,
@@ -85,21 +117,22 @@ public static class ToolSelfTests
         }
         catch (Exception ex)
         {
-            failures.Add("cwebp 元数据自检异常：" + ex.Message);
+            failures.Add($"cwebp 元数据自检异常（临时目录 {dir}，这不是源目录权限问题）：{ex.Message}");
         }
         finally
         {
-            try { Directory.Delete(dir, recursive: true); } catch { }
+            if (dir is not null) { try { Directory.Delete(dir, recursive: true); } catch { } }
         }
     }
 
     private static async Task CheckFfmpegHdrDecodeAsync(Toolchain tools, List<string> failures)
     {
         if (tools.Ffmpeg is null) return;
-        var dir = Path.Combine(Path.GetTempPath(), "mediaslim-toolcheck-" + Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(dir);
+        string? dir = null;
         try
         {
+            dir = TryCreateWorkDir(out var dirError);
+            if (dir is null) { failures.Add(dirError); return; }
             var sample = Path.Combine(dir, "hdr10_10bit.mp4");
             var generated = await ProcessRunner.RunAsync(tools.Ffmpeg,
                 ["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10",
@@ -124,11 +157,11 @@ public static class ToolSelfTests
         }
         catch (Exception ex)
         {
-            failures.Add("ffmpeg HDR10 解码自检异常：" + ex.Message);
+            failures.Add($"ffmpeg HDR10 解码自检异常（临时目录 {dir}，这不是源目录权限问题）：{ex.Message}");
         }
         finally
         {
-            try { Directory.Delete(dir, recursive: true); } catch { }
+            if (dir is not null) { try { Directory.Delete(dir, recursive: true); } catch { } }
         }
     }
 }

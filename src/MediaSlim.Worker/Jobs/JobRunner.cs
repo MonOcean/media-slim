@@ -145,33 +145,32 @@ public sealed class JobRunner
 
         var reasons = new List<string>();
         var warnings = new List<string>();
-        var missingTools = (await _tools.ValidateAsync(job.Mode).ConfigureAwait(false)).ToList();
+        List<string> missingTools;
+        try
+        {
+            missingTools = (await _tools.ValidateAsync(job.Mode).ConfigureAwait(false)).ToList();
+        }
+        catch (OperationCanceledException)
+        {
+            job.Status = JobStatus.Draft;
+            _store.UpdateJob(job);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // Tool self-tests use system temp; an unexpected failure there must not leave the
+            // job stuck in PREFLIGHTING. Report it as a preflight reason and keep diagnosing.
+            missingTools = [$"工具能力自检异常：{ex.GetType().Name}: {ex.Message}"];
+            WorkerLog.Error(_paths, $"job {jobId} tool validation threw: {ex}");
+        }
         reasons.AddRange(missingTools);
 
         // Non-destructive write/delete probe of the selected root.
-        var probeSucceeded = false;
-        var probeMessage = "";
-        var probePath = Path.Combine(job.RootPath, $".mediaslim.probe.{Guid.NewGuid()}.tmp");
-        try
-        {
-            await using (var fs = new FileStream(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-            {
-                await fs.WriteAsync(new byte[] { 0x4D, 0x53 }, ct).ConfigureAwait(false);
-                await fs.FlushAsync(ct).ConfigureAwait(false);
-            }
-            File.Delete(probePath);
-            probeSucceeded = !File.Exists(probePath);
-            probeMessage = probeSucceeded ? "root write/delete probe succeeded" : "probe file still exists after delete";
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OperationCanceledException)
-        {
-            probeMessage = $"root write/delete probe failed: {ex.Message}";
-            if (ex is OperationCanceledException) throw;
-            try { if (File.Exists(probePath)) File.Delete(probePath); } catch { }
-        }
+        var (probeSucceeded, probeMessage) = await ProbeRootAsync(job.RootPath, ct).ConfigureAwait(false);
         if (!probeSucceeded)
         {
             reasons.Add(probeMessage);
+            WorkerLog.Warn(_paths, $"job {jobId} root probe failed: {probeMessage}");
         }
         else
         {
@@ -194,6 +193,10 @@ public sealed class JobRunner
 
         items = _store.GetFileItems(jobId);
         var candidates = items.Where(i => i.State == FileState.Queued).ToList();
+        var readOnlyCandidates = candidates.Count(c => IsReadOnlyFile(c.OriginalPath));
+        if (readOnlyCandidates > 0)
+            warnings.Add($"有 {readOnlyCandidates} 个候选源文件带“只读”属性：F8 删除会失败并记为 CLEANUP_FAILED（原件仍保留）。" +
+                         "请先清除这些文件的只读属性，或改用“仅转换，保留源文件”策略。");
         var estimateItems = new List<SpaceEstimateItem>();
         foreach (var c in candidates)
         {
@@ -275,6 +278,93 @@ public sealed class JobRunner
         return result;
     }
 
+    /// <summary>
+    /// Root write/delete capability probe. It reports the exact stage and path so "cannot
+    /// write" can be distinguished from create-denied vs create-OK-but-delete-denied,
+    /// transient AV/sync/SMB sharing violations (bounded retry) and verification leftovers.
+    /// </summary>
+    private async Task<(bool Succeeded, string Message)> ProbeRootAsync(string root, CancellationToken ct)
+    {
+        var probePath = Path.Combine(root, $".mediaslim.probe.{Guid.NewGuid():N}.tmp");
+        var stage = "创建";
+        Exception? failure = null;
+        try
+        {
+            await using (var fs = new FileStream(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                stage = "写入";
+                await fs.WriteAsync(new byte[] { 0x4D, 0x53 }, ct).ConfigureAwait(false);
+                await fs.FlushAsync(ct).ConfigureAwait(false);
+            }
+
+            stage = "删除/验证";
+            const int attempts = 4;
+            for (var attempt = 0; attempt < attempts; attempt++)
+            {
+                try
+                {
+                    if (File.Exists(probePath)) File.Delete(probePath);
+                    if (!File.Exists(probePath))
+                    {
+                        failure = null;
+                        break;
+                    }
+                    failure = new IOException("probe file still exists after delete");
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    failure = ex;
+                }
+
+                if (attempt < attempts - 1)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    await Task.Delay(TimeSpan.FromMilliseconds(150 * (1 << attempt)), ct).ConfigureAwait(false);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            TryDeleteProbeFile(probePath);
+            throw;
+        }
+        catch (Exception ex)
+        {
+            failure = ex;
+        }
+
+        if (failure is null && !File.Exists(probePath))
+            return (true, "根目录写/删探针通过（创建 → 写入 → 删除 → 复核）");
+        if (failure is null)
+            failure = new IOException("probe file still exists on verification");
+
+        TryDeleteProbeFile(probePath); // best effort; may fail for delete-denied or locked files
+        var leftover = File.Exists(probePath) ? $"；探针文件仍存在，请手动检查/删除：{probePath}" : "";
+        var code = failure.HResult & 0xFFFF;
+        var detail = $"{failure.GetType().Name} (HRESULT 0x{failure.HResult:X8}, Win32 {code}): {failure.Message}";
+        var hint = stage.StartsWith("删除", StringComparison.Ordinal)
+            ? "创建/写入可以成功但删除失败：通常是 SMB/NTFS 缺少“删除”或“修改”权限，或刚创建的文件被 Defender/搜索索引/OneDrive/同步软件短暂占用；请给当前用户授予该源目录的“修改”权限并重试"
+            : "当前用户需要对该源目录有“创建文件/写入”权限（不需要管理员权限）；请确认目录不是只读、不是受保护的系统目录/Program Files，且未被 Windows Defender 受控文件夹访问或安全软件拦截";
+        return (false,
+            $"根目录写/删探针失败（{stage}阶段，{probePath}）：{detail}。{hint}。" +
+            $"如果该目录是 SMB/UNC，请确认 Windows 用户有共享/NTFS 的“修改”权限；也可查看 logs/worker-*.log 与 Windows 安全中心的“受控文件夹访问”记录。{leftover}");
+    }
+
+    private static void TryDeleteProbeFile(string probePath)
+    {
+        for (var i = 0; i < 3; i++)
+        {
+            try
+            {
+                if (File.Exists(probePath)) File.Delete(probePath);
+                if (!File.Exists(probePath)) return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            catch { return; }
+            try { Thread.Sleep(80); } catch { }
+        }
+    }
+
     private static (string Code, string Message)? CheckConflict(FileRecord item)
     {
         if (item.BackupPath is not null)
@@ -307,6 +397,18 @@ public sealed class JobRunner
         }
         catch { }
         return null;
+    }
+
+    private static bool IsReadOnlyFile(string path)
+    {
+        try
+        {
+            return File.Exists(path) && (File.GetAttributes(path) & FileAttributes.ReadOnly) != 0;
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     // ---------------------------------------------------------------- run loop
@@ -1118,7 +1220,8 @@ public sealed class JobRunner
         {
             item.State = FileState.CleanupFailed;
             item.ErrorCode = ErrorCodes.CleanupFailed;
-            item.ErrorMessage = $"删除源文件失败；原件保留，输出仍在: {Truncate(ex.Message, 300)}";
+            var readOnlyHint = IsReadOnlyFile(item.CleanupTargetPath) ? "（目标带只读属性，需先清除）" : "";
+            item.ErrorMessage = $"删除源文件失败{readOnlyHint}；原件保留，输出仍在: {Truncate(ex.Message, 300)}";
             Save(item);
             _store.DeleteJournal(item.Id);
             return;

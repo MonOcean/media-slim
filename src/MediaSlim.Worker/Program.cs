@@ -112,17 +112,16 @@ internal static class Cli
         }
         var command = cli.Positional[0].ToLowerInvariant();
         var rest = cli.Positional.Skip(1).ToList();
-        var paths = AppPaths.Resolve(cli.One("data-dir"));
-        using var store = new JobStore(paths.JobsDbPath);
-        var tools = Toolchain.Discover();
-        var runner = new JobRunner(paths, store, tools);
-
         try
         {
+            var paths = AppPaths.Resolve(cli.One("data-dir"));
+            using var store = new JobStore(paths.JobsDbPath);
+            var tools = Toolchain.Discover();
+            var runner = new JobRunner(paths, store, tools);
             switch (command)
             {
                 case "version":
-                    Console.WriteLine("MediaSlim 0.2.0 (quality-policy-v1)");
+                    Console.WriteLine("MediaSlim 0.2.1 (quality-policy-v1)");
                     return 0;
                 case "tools":
                     return await ToolsAsync(tools, cli.Flag("json"), cli.Flag("self-test"));

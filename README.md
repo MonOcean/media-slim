@@ -2,20 +2,34 @@
 
 MediaSlim 是一个 **Windows 桌面原地媒体压缩工具**：选定一个根目录和图片或视频模式后，在源目录内递归扫描，生成同目录的 WebP / HEVC MP4 输出，逐文件校验，**只有转换成功的文件才按所选清理策略删除源文件**；失败、跳过、低收益和元数据校验不通过的文件全部保留。
 
-本仓库按 [PROJECT_PLAN.md](PROJECT_PLAN.md)（v0.7）实现的版本 `0.2.0`。它是本地桌面工具：不需要账号、服务器、激活或网络服务。0.2.0 修复了 Windows 部署验收发现的 GUI / 打包 / 工具链问题，并加入**单任务文件并发**与**多任务并行**（见 [CHANGELOG.md](CHANGELOG.md)）。
+本仓库按 [PROJECT_PLAN.md](PROJECT_PLAN.md)（v0.7）实现的当前版本是 `0.2.1`。它是本地桌面工具：不需要账号、服务器、激活或网络服务。0.2.0 修复了 Windows 部署验收发现的 GUI / 打包 / 工具链问题，并加入**单任务文件并发**与**多任务并行**；0.2.1 改进了 Windows 预检的权限诊断/重试与自检临时目录回退（见 [CHANGELOG.md](CHANGELOG.md)）。
 
 > **安全底线**：默认策略会删除转换成功文件的源文件。删除源文件之前必须依次通过 F4 输出校验、F5 文件替换、F6 成功状态落库，并由 F8 再次确认。删除后程序无法恢复文件，也不依赖回收站或群晖 `#recycle`。
 
 ## 下载与安装（Windows 10/11 x64）
 
-在 [GitHub Release v0.2.0](https://github.com/MonOcean/media-slim/releases/tag/v0.2.0) 下载（标签 `v*` 由 [release.yml](.github/workflows/release.yml) 构建）：
+在 [GitHub Release v0.2.1](https://github.com/MonOcean/media-slim/releases/tag/v0.2.1) 下载（标签 `v*` 由 [release.yml](.github/workflows/release.yml) 构建）：
 
-- **`MediaSlim-Setup-0.2.0.exe`** — Inno Setup 安装程序，当前用户安装（`{localappdata}\Programs\MediaSlim`），不需要管理员权限；带开始菜单快捷方式。安装前脚本会校验 `WindowsBase.dll`、运行工具能力自检，并启动一次真实 GUI 冒烟。
-- **`MediaSlim-0.2.0-win-x64-portable.zip`** — 便携包，解压后双击 `MediaSlim.exe` 即可；已包含 .NET 10 WPF 运行时、`MediaSlim.Worker.exe` 以及固定版本的 `ffmpeg.exe / ffprobe.exe / cwebp.exe / exiftool.exe`。不需要安装 .NET 或配置 PATH。
+- **`MediaSlim-Setup-0.2.1.exe`** — Inno Setup 安装程序，当前用户安装（`{localappdata}\Programs\MediaSlim`），不需要管理员权限；带开始菜单快捷方式。安装前脚本会校验 `WindowsBase.dll`、运行工具能力自检，并启动一次真实 GUI 冒烟。
+- **`MediaSlim-0.2.1-win-x64-portable.zip`** — 便携包，解压后双击 `MediaSlim.exe` 即可；已包含 .NET 10 WPF 运行时、`MediaSlim.Worker.exe` 以及固定版本的 `ffmpeg.exe / ffprobe.exe / cwebp.exe / exiftool.exe`。不需要安装 .NET 或配置 PATH。
 
 发布工作流在 `windows-latest` 上下载并按 [toolchain.lock.json](toolchain.lock.json) 校验工具 SHA-256（ffmpeg **9.1 essentials_build**、libwebp **1.6.0 64-bit no-WIC**、ExifTool **13.71**），只发布 App 自包含目录（由 ProjectReference 带入匹配的 Worker），执行 `tools --self-test`、`smoke-windows.ps1`，最后用 Inno Setup 编译安装程序并上传 Release。
 
 > **代码签名**：当前发布产物 **未做 Authenticode 签名**，Windows 10/11 首次下载运行可能弹出 Microsoft Defender SmartScreen 提示（需“更多信息 → 仍要运行”）。要对陌生用户做到零提示的“点击即用”，需要购买/使用受信任的代码签名证书并在发布工作流中加入 `signtool`；签名不影响功能与安全逻辑，只影响系统信任提示。
+
+### Windows 预检“无法写入”排查
+
+预检会在所选源目录创建一个 `.mediaslim.probe.<uuid>.tmp`，依次 **创建 → 写入 → 删除 → 复核**；失败不会开始转换，任务回到 DRAFT，并给出**阶段、完整路径、异常类型、HRESULT / Win32 错误码**及处理提示。该探针是必要的：F5 临时输出替换、`.orig` 重命名和 F8 清理都需要对源目录有创建/写入/删除权限。
+
+- **创建 / 写入阶段失败**：当前 Windows 用户缺少源目录的创建/写入权限；确认目录不是只读、不是 `C:\Windows` / `Program Files` 等受保护目录。即使能在资源管理器里读文件，也不代表能在该目录创建文件。无需管理员权限，关键是给**当前登录用户**授权。
+- **删除 / 验证阶段失败**：能创建但不能删除——通常是 NTFS / SMB 缺少“删除”或“修改(Modify)”权限，或刚创建的临时文件被 Defender、Windows Search、OneDrive / Dropbox / 同步盘 / SMB 服务端杀毒短暂占用。探针会自动重试约 1 秒；仍失败时请给当前用户“修改”权限或稍后重试。群晖等 SMB 要同时检查共享权限与文件 ACL，且建议用 UNC 路径。
+- **Windows Defender 受控文件夹访问**：它可能在 Documents / Pictures / Desktop 等目录拦截未签名程序（即使资源管理器能写）。请在 Windows 安全中心 → 病毒和威胁防护 → 勒索软件防护 → 允许应用通过受控文件夹访问 中允许 `MediaSlim.Worker.exe`；企业 DLP / AppLocker / 安全软件也会造成同样现象。第三方同步盘的“仅在线”占位文件可能被当作 reparse point 跳过。
+- **错误里出现 `%TEMP%\mediaslim-toolcheck-…` 或“临时目录 … 不是源目录权限问题”**：这是工具能力自检所需的系统临时目录不可写，不是源目录权限。自检会依次尝试 `%TEMP%`、`MEDIASLIM_DATA_DIR`、`%LOCALAPPDATA%\MediaSlim\selftest`；可设置可写的 `MEDIASLIM_DATA_DIR` 或清理 TEMP 后重试。自检的短暂失败不再被进程内永久缓存。
+- **预检通过后某个子目录文件报 `ENCODE_FAILED / 无法在源目录创建临时输出`**：根目录探针只覆盖根目录，运行时才发现某个子目录 ACL / 占用问题；该文件失败并保留原件，其他文件继续。请检查该子目录权限。
+- **只读源文件**：预检会给出警告计数（F8 无法删除只读文件，会成为 `CLEANUP_FAILED` 并保留原件）；先清除只读属性，或用“仅转换，保留源文件”。
+- **不要以管理员身份运行**去读映射的网络盘：提升进程看不到普通会话的映射盘；请直接用 UNC 路径。获取更多信息可看 `logs/worker-*.log`、Windows 安全中心的保护历史、`icacls "<源目录>"`；复现时请保留预检阻断的完整原因（含路径与错误码，可脱敏）。
+
+参考实现：`JobRunner.ProbeRootAsync`（`src/MediaSlim.Worker/Jobs/JobRunner.cs`）与 `ToolSelfTests.TryCreateWorkDir`。
 
 ## 功能概览
 
@@ -118,7 +132,7 @@ macOS 本地开发脚本会优先使用仓库下 `.tools/` 中已下载的 SDK �
 ./scripts/test.sh            # 自动导出本地 .tools 路径并运行全部测试
 ```
 
-本次实现环境：macOS arm64、.NET SDK 10.0.405、ffmpeg/ffprobe 7.0、webp 1.2.4、ExifTool 13.44；**97 个测试全部通过**（覆盖见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#测试)）。Windows CI 使用 `toolchain.lock.json` 指定的 no-WIC / 已验证构建执行发布目录 GUI 启动冒烟；发布脚本见 [scripts/package-windows.ps1](scripts/package-windows.ps1) 与 [scripts/smoke-windows.ps1](scripts/smoke-windows.ps1)。
+本次实现环境：macOS arm64、.NET SDK 10.0.405、ffmpeg/ffprobe 7.0、webp 1.2.4、ExifTool 13.44；**98 个测试全部通过**（覆盖见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#测试)）。Windows CI 使用 `toolchain.lock.json` 指定的 no-WIC / 已验证构建执行发布目录 GUI 启动冒烟；发布脚本见 [scripts/package-windows.ps1](scripts/package-windows.ps1) 与 [scripts/smoke-windows.ps1](scripts/smoke-windows.ps1)。
 
 ### CLI 示例
 

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.1 — 2026-12-27
+
+Windows preflight permission review follow-up.
+
+### Fixed
+
+- **Permission diagnostics in preflight**: the root write/delete probe now reports the exact stage (create / write / delete-verify), full probe path, exception type, HRESULT and Win32 code, plus actionable guidance. A create-denied problem is no longer conflated with "created fine but delete/SMB sharing denied".
+- **Transient sharing violations**: delete/verify is retried with bounded backoff (4 attempts, ~1 s) to ride out Defender / search indexer / sync / SMB short locks; cleanup of a failed probe is best-effort and reports leftovers.
+- **Preflight no longer sticks in PREFLIGHTING**: unexpected exceptions from tool capability self-tests are caught as preflight reasons; cancellation resets to DRAFT.
+- **Tool self-test temp directory resilience**: directory creation is inside the error boundary and falls back `%TEMP%` → `MEDIASLIM_DATA_DIR` → `%LOCALAPPDATA%\MediaSlim\selftest`. Failures explicitly say they are temp-dir problems, not source-dir permission. Only successful self-tests are cached.
+- **ReadOnly source files** are counted in preflight warnings; F8 delete failures name the read-only attribute explicitly (original kept).
+- CLI startup (AppPaths / JobStore / tool discovery) is now inside the top-level error handler.
+
+### Tests
+
+- 98 total (was 97): added an unwritable-root preflight regression (stage/path/HRESULT/hint, DRAFT status). Review finding + report: see README “Windows 预检“无法写入”排查”.
+
 ## 0.2.0 — 2026-12-27
 
 Windows deployment QA follow-up and second-version throughput work.

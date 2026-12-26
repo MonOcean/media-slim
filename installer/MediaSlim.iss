@@ -1,8 +1,8 @@
-; MediaSlim Inno Setup script. Build with: iscc /DVersion=0.2.0 installer\MediaSlim.iss
+; MediaSlim Inno Setup script. Build with: iscc /DVersion=0.2.1 installer\MediaSlim.iss
 ; Not executed in the development environment used for this repository.
 
 #ifndef Version
-  #define Version "0.2.0"
+  #define Version "0.2.1"
 #endif
 
 #define MyAppName "MediaSlim"
@@ -24,7 +24,7 @@ Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\MediaSlim.exe
-; No automatic startup, no automatic updates in 0.2.0.
+; No automatic startup, no automatic updates in 0.2.1.
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
