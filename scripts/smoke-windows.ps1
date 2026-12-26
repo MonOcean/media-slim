@@ -94,27 +94,22 @@ try {
         throw "Unexpected dialog title '$($p2.MainWindowTitle)'; expected the MediaSlim startup-failure dialog."
     }
 
-    Add-Type -AssemblyName UIAutomationClient
-    Add-Type -AssemblyName UIAutomationTypes
-    $dialogRoot = [System.Windows.Automation.AutomationElement]::FromHandle($p2.MainWindowHandle)
-    $textCondition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Text)
-    $textNodes = $dialogRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCondition)
-    $dialogText = (@($textNodes) | ForEach-Object { $_.Current.Name }) -join "`n"
-    if ([string]::IsNullOrWhiteSpace($dialogText)) {
-        Write-Warning "UI Automation returned no text for the native message box; checking the title and dismiss button only."
+    # UIAutomation cannot see the text/buttons of this native Win32 MessageBox on the hosted
+    # runner. Verify our unique startup-failure title and dismiss it via WM_COMMAND/IDOK.
+    if (-not ('MediaSlimSmokeNative' -as [type])) {
+        Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class MediaSlimSmokeNative
+{
+    [DllImport("user32.dll", SetLastError = true)]
+    public static extern bool PostMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+}
+'@
     }
-    elseif ($dialogText -notmatch '数据目录' -or $dialogText -notmatch 'MEDIASLIM_DATA_DIR') {
-        throw "Data-directory error dialog did not contain the expected message: $dialogText"
+    if (-not [MediaSlimSmokeNative]::PostMessage($p2.MainWindowHandle, 0x0111, [IntPtr]1, [IntPtr]::Zero)) {
+        throw "Could not dismiss the startup-failure dialog by WM_COMMAND/IDOK."
     }
-    $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
-        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-        [System.Windows.Automation.ControlType]::Button)
-    $okButton = $dialogRoot.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $buttonCondition)
-    if ($null -eq $okButton) { throw "Data-directory error dialog has no dismiss button." }
-    $invokePattern = $okButton.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-    $invokePattern.Invoke()
     if (-not $p2.WaitForExit(15000)) { throw "MediaSlim did not exit after dismissing the data-directory error dialog." }
     if ($p2.ExitCode -ne 1) { throw "MediaSlim exited with code $($p2.ExitCode) after a data-directory error; expected 1." }
     Write-Host "Invalid data-directory smoke passed: dialog shown, process exited gracefully with code 1."
