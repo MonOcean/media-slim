@@ -176,7 +176,8 @@ public sealed record VideoStreamInfo
     public bool IsDolbyVision { get; init; }
     public IReadOnlyDictionary<string, string> Tags { get; init; } = new Dictionary<string, string>();
 
-    public bool IsHdr => ColorTransfer is "smpte2084" or "arib-std-b67";
+    public bool IsHdr => ColorTransfer is "smpte2084" or "arib-std-b67"
+                        || HasMasteringDisplayMetadata || HasContentLightLevel;
 }
 
 public sealed record AudioStreamInfo

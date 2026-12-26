@@ -451,7 +451,9 @@ public class PipelineIntegrationTests
         var preflight = MediaSlimJson.FromJson<PreflightResult>(job.PreflightJson)!;
         Assert.True(preflight.Passed, string.Join("; ", preflight.Reasons));
         var before = Assert.Single(area.Store.GetFileItems(job.Id));
-        Assert.True(before.State == FileState.Queued);
+        Assert.True(before.State == FileState.Queued,
+            $"HDR source was not queued: state={before.State} code={before.ErrorCode} message={before.ErrorMessage} " +
+            $"quality={before.SourceQualityJson}");
         Assert.Equal(30, before.EffectiveQuality!.Effective);
         Assert.Equal(SourceQualityTier.VeryLow, before.SourceQuality!.Tier);
 
