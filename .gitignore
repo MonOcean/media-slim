@@ -4,6 +4,9 @@
 .venv/
 artifacts/
 publish/
+release/
+tools/
+installer/Output/
 
 # .NET build output
 bin/

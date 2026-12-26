@@ -154,6 +154,8 @@ CI：`.github/workflows/ci.yml` 在 Ubuntu 安装 `ffmpeg webp libimage-exiftool
 
 **脚本 / Inno 的完整安装包流程尚未在本次实现环境构建**；Windows 端 QA 已人工用“只发布 App + 附带工具”的干净布局启动成功，其发现已纳入脚本和 CI 冒烟。工具版本与 SHA-256 固定在 [toolchain.lock.json](../toolchain.lock.json)（ffmpeg 9.1 essentials_build、libwebp 1.6.0 **no-WIC**）；对外分发前必须完成 `THIRD_PARTY.md` 的许可证审查。
 
+**发布**：`.github/workflows/release.yml` 在推送 `v*` 标签时于 `windows-latest` 上运行。`scripts/prepare-release-tools.ps1` 下载并校验固定工具 → 安装 Inno Setup 6 → 调 `package-windows.ps1`（Build App + tool self-test + GUI smoke + ISCC）→ 生成 portable ZIP → 上传两个 Release 资产。发布工作流不复用本地开发工具目录。安装包与便携包未做 Authenticode 签名；SmartScreen 可能提示，详见 README。
+
 ## 与规划的已知差距
 
 - 硬件编码：默认 `libx265`（未带校准的硬件等效恒定质量设置时按规划回退）；没有自动探测硬件后使用未校准参数。

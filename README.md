@@ -6,6 +6,17 @@ MediaSlim 是一个 **Windows 桌面原地媒体压缩工具**：选定一个根
 
 > **安全底线**：默认策略会删除转换成功文件的源文件。删除源文件之前必须依次通过 F4 输出校验、F5 文件替换、F6 成功状态落库，并由 F8 再次确认。删除后程序无法恢复文件，也不依赖回收站或群晖 `#recycle`。
 
+## 下载与安装（Windows 10/11 x64）
+
+在 GitHub Releases（标签 `v*` 由 [release.yml](.github/workflows/release.yml) 构建）下载：
+
+- **`MediaSlim-Setup-0.2.0.exe`** — Inno Setup 安装程序，当前用户安装（`{localappdata}\Programs\MediaSlim`），不需要管理员权限；带开始菜单快捷方式。安装前脚本会校验 `WindowsBase.dll`、运行工具能力自检，并启动一次真实 GUI 冒烟。
+- **`MediaSlim-0.2.0-win-x64-portable.zip`** — 便携包，解压后双击 `MediaSlim.exe` 即可；已包含 .NET 10 WPF 运行时、`MediaSlim.Worker.exe` 以及固定版本的 `ffmpeg.exe / ffprobe.exe / cwebp.exe / exiftool.exe`。不需要安装 .NET 或配置 PATH。
+
+发布工作流在 `windows-latest` 上下载并按 [toolchain.lock.json](toolchain.lock.json) 校验工具 SHA-256（ffmpeg **9.1 essentials_build**、libwebp **1.6.0 64-bit no-WIC**、ExifTool **13.71**），只发布 App 自包含目录（由 ProjectReference 带入匹配的 Worker），执行 `tools --self-test`、`smoke-windows.ps1`，最后用 Inno Setup 编译安装程序并上传 Release。
+
+> **代码签名**：当前发布产物 **未做 Authenticode 签名**，Windows 10/11 首次下载运行可能弹出 Microsoft Defender SmartScreen 提示（需“更多信息 → 仍要运行”）。要对陌生用户做到零提示的“点击即用”，需要购买/使用受信任的代码签名证书并在发布工作流中加入 `signtool`；签名不影响功能与安全逻辑，只影响系统信任提示。
+
 ## 功能概览
 
 - 严格图片 / 视频二选一；按文件头魔数识别真实类型，扩展名不符会被标记可疑。

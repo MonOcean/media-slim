@@ -29,11 +29,12 @@
     },
     {
       "id": "exiftool",
-      "version": "13.44",
-      "distribution": "ExifTool (Windows exiftool.exe bundle, or Perl distribution + system perl on Unix)",
-      "url": "https://exiftool.org/",
-      "files": ["exiftool.exe", "exiftool_files/ (if using the Windows executable bundle)"],
-      "note": "Version 13.44 was used by the automated tests. The preflight cwebp metadata self-test also exercises ExifTool read/write."
+      "version": "13.71_64",
+      "distribution": "ExifTool 13.71 Windows 64-bit executable bundle (exiftool.exe + exiftool_files)",
+      "url": "https://sourceforge.net/projects/exiftool/files/exiftool-13.71_64.zip/download",
+      "sha256": "5f3fbd6803f8e5850aa7c998e3d482b7c3cd6bd2729d642cfa3d7fd85953bd09",
+      "files": ["exiftool.exe", "exiftool_files/"],
+      "note": "Windows release package uses this 13.71 64-bit executable bundle. The macOS test runs used ExifTool 13.44; the preflight cwebp metadata self-test also exercises ExifTool read/write."
     }
   ]
 }
