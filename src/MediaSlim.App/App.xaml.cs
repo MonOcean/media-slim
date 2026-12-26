@@ -48,7 +48,7 @@ public partial class App : Application
                 "MediaSlim 无法启动。\n\n" + ex.Message +
                 "\n\n请检查默认数据目录 %LOCALAPPDATA%\\MediaSlim 是否可以创建和写入；" +
                 "也可以设置环境变量 MEDIASLIM_DATA_DIR 指向一个当前用户可写的固定目录后重试。",
-                "MediaSlim", MessageBoxButton.OK, MessageBoxImage.Error);
+                "MediaSlim 启动失败", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         catch { /* no window/display available: exit gracefully */ }
     }

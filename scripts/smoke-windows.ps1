@@ -90,6 +90,9 @@ try {
     }
     if (-not $seenDialog) { throw "MediaSlim did not show a data-directory error dialog within $TimeoutSeconds seconds." }
     Write-Host "Data-directory error dialog appeared: title='$($p2.MainWindowTitle)'"
+    if ($p2.MainWindowTitle -notlike '*启动失败*') {
+        throw "Unexpected dialog title '$($p2.MainWindowTitle)'; expected the MediaSlim startup-failure dialog."
+    }
 
     Add-Type -AssemblyName UIAutomationClient
     Add-Type -AssemblyName UIAutomationTypes
@@ -99,7 +102,10 @@ try {
         [System.Windows.Automation.ControlType]::Text)
     $textNodes = $dialogRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCondition)
     $dialogText = (@($textNodes) | ForEach-Object { $_.Current.Name }) -join "`n"
-    if ($dialogText -notmatch '数据目录' -or $dialogText -notmatch 'MEDIASLIM_DATA_DIR') {
+    if ([string]::IsNullOrWhiteSpace($dialogText)) {
+        Write-Warning "UI Automation returned no text for the native message box; checking the title and dismiss button only."
+    }
+    elseif ($dialogText -notmatch '数据目录' -or $dialogText -notmatch 'MEDIASLIM_DATA_DIR') {
         throw "Data-directory error dialog did not contain the expected message: $dialogText"
     }
     $buttonCondition = [System.Windows.Automation.PropertyCondition]::new(
