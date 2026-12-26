@@ -8,7 +8,7 @@ MediaSlim 是一个 **Windows 桌面原地媒体压缩工具**：选定一个根
 
 ## 下载与安装（Windows 10/11 x64）
 
-在 GitHub Releases（标签 `v*` 由 [release.yml](.github/workflows/release.yml) 构建）下载：
+在 [GitHub Release v0.2.0](https://github.com/MonOcean/media-slim/releases/tag/v0.2.0) 下载（标签 `v*` 由 [release.yml](.github/workflows/release.yml) 构建）：
 
 - **`MediaSlim-Setup-0.2.0.exe`** — Inno Setup 安装程序，当前用户安装（`{localappdata}\Programs\MediaSlim`），不需要管理员权限；带开始菜单快捷方式。安装前脚本会校验 `WindowsBase.dll`、运行工具能力自检，并启动一次真实 GUI 冒烟。
 - **`MediaSlim-0.2.0-win-x64-portable.zip`** — 便携包，解压后双击 `MediaSlim.exe` 即可；已包含 .NET 10 WPF 运行时、`MediaSlim.Worker.exe` 以及固定版本的 `ffmpeg.exe / ffprobe.exe / cwebp.exe / exiftool.exe`。不需要安装 .NET 或配置 PATH。

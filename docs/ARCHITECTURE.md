@@ -152,7 +152,7 @@ CI：`.github/workflows/ci.yml` 在 Ubuntu 安装 `ffmpeg webp libimage-exiftool
 4. 运行 `scripts/smoke-windows.ps1` 启动最终发布目录等待主窗口（可用 `-SkipSmoke` 跳过；发布 CI 会执行）；
 5. 若 PATH 有 `iscc.exe`，编译 `installer/MediaSlim.iss` 生成 `MediaSlim-Setup-0.2.0.exe`（当前用户安装、`PrivilegesRequired=lowest`、无管理员）；`-SkipInstaller` 可跳过。
 
-**脚本 / Inno 的完整安装包流程尚未在本次实现环境构建**；Windows 端 QA 已人工用“只发布 App + 附带工具”的干净布局启动成功，其发现已纳入脚本和 CI 冒烟。工具版本与 SHA-256 固定在 [toolchain.lock.json](../toolchain.lock.json)（ffmpeg 9.1 essentials_build、libwebp 1.6.0 **no-WIC**）；对外分发前必须完成 `THIRD_PARTY.md` 的许可证审查。
+**v0.2.0 Release 已由该工作流在 `windows-latest` 上成功构建**（工具自检、GUI 冒烟、Inno Setup 均通过），并上传 `MediaSlim-Setup-0.2.0.exe` 与 `MediaSlim-0.2.0-win-x64-portable.zip`。Windows 端 QA 此前已人工用“只发布 App + 附带工具”的干净布局启动成功，其发现已纳入脚本和 CI 冒烟。工具版本与 SHA-256 固定在 [toolchain.lock.json](../toolchain.lock.json)（ffmpeg 9.1 essentials_build、libwebp 1.6.0 **no-WIC**）；对外分发前必须完成 `THIRD_PARTY.md` 的许可证审查。
 
 **发布**：`.github/workflows/release.yml` 在推送 `v*` 标签时于 `windows-latest` 上运行。`scripts/prepare-release-tools.ps1` 下载并校验固定工具 → 安装 Inno Setup 6 → 调 `package-windows.ps1`（Build App + tool self-test + GUI smoke + ISCC）→ 生成 portable ZIP → 上传两个 Release 资产。发布工作流不复用本地开发工具目录。安装包与便携包未做 Authenticode 签名；SmartScreen 可能提示，详见 README。
 

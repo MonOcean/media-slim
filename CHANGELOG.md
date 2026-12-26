@@ -17,6 +17,7 @@ Windows deployment QA follow-up and second-version throughput work.
 - **Multi-task parallelism**: `run-jobs <jobId>... --parallel N` runs independent tasks in parallel (own JobStore/JobRunner/job lock, semaphore-limited), and the WPF History page has “并行运行待开始 / 已暂停任务” with a parallel-task count. Per-task file concurrency comes from that job's snapshot.
 - On-commit cleanup is now scheduled immediately and may overlap later conversion tasks (no longer waits for the whole conversion queue to drain). After-conversion cleanup still starts only when the conversion queue is drained.
 - Windows CI job now publishes a clean self-contained App and runs the WindowsBase/GUI startup smoke script.
+- **GitHub Release v0.2.0** ships `MediaSlim-Setup-0.2.0.exe` (Inno Setup, current-user install, no admin) and `MediaSlim-0.2.0-win-x64-portable.zip` with the self-contained .NET runtime and pinned ffmpeg/no-WIC cwebp/ExifTool tools. Built and smoke-tested by the tag-triggered Windows release workflow.
 - Regression tests: 97 total (was 89): concurrent file workers for both cleanup policies, concurrency pause/resume, two jobs parallel with independent stores, job-lock rejection, ProgressBar OneWay binding, packaging-script guard, toolchain manifest pins.
 
 ### Still not done
