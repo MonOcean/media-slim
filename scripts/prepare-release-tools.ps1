@@ -67,9 +67,13 @@ $exiftoolZip = Get-VerifiedZip $exiftool "exiftool-$($exiftool.version).zip"
 $exiftoolOut = Join-Path $extractDir "exiftool"
 if (Test-Path $exiftoolOut) { Remove-Item $exiftoolOut -Recurse -Force }
 Expand-Archive -LiteralPath $exiftoolZip -DestinationPath $exiftoolOut -Force
-$exiftoolExe = Get-ChildItem $exiftoolOut -Recurse -Filter "exiftool.exe" | Select-Object -First 1
-if ($null -eq $exiftoolExe) { throw "exiftool.exe not found in extracted ExifTool zip" }
+# The Windows bundle ships exiftool(-k).exe (and exiftool_files); the official
+# instructions rename it to exiftool.exe. Do that during packaging.
+$exiftoolExe = Get-ChildItem $exiftoolOut -Recurse -File | Where-Object { $_.Name -match '^exiftool.*\.exe$' } | Select-Object -First 1
+if ($null -eq $exiftoolExe) { throw "exiftool exe not found in extracted ExifTool zip" }
 Copy-Item -Path (Join-Path $exiftoolExe.DirectoryName "*") -Destination $ToolsDir -Recurse -Force
+Copy-Item -LiteralPath $exiftoolExe.FullName -Destination (Join-Path $ToolsDir "exiftool.exe") -Force
+if ($exiftoolExe.Name -ne "exiftool.exe") { Remove-Item -LiteralPath (Join-Path $ToolsDir $exiftoolExe.Name) -Force -ErrorAction SilentlyContinue }
 
 Write-Host "Pinned tools prepared in ${ToolsDir}:"
 Get-ChildItem $ToolsDir | Select-Object Name, Length | Format-Table -AutoSize
