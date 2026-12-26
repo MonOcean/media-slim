@@ -462,12 +462,19 @@ public class PipelineIntegrationTests
         Assert.Equal(JobStatus.Completed, outcome.Status);
         Assert.Equal(FileState.Committed, item.State);
         Assert.True(area.Store.GetMetadataCheck(item.Id)!.Passed);
+        var sourceProbe = MediaSlimJson.FromJson<VideoProbe>(item.MetadataBaselineJson)!;
         var output = await new FfprobeService(tools.Ffprobe!).ProbeVideoAsync(item.FinalOutputPath);
         Assert.Equal("hevc", output.PrimaryVideo!.CodecName);
         Assert.Equal("hvc1", output.PrimaryVideo.CodecTag);
         Assert.Equal("yuv420p10le", output.PrimaryVideo.PixelFormat);
-        Assert.Equal("smpte2084", output.PrimaryVideo.ColorTransfer);
-        Assert.Equal("bt2020", output.PrimaryVideo.ColorPrimaries);
+        // ffprobe builds differ in whether they expose stream-level colour fields; when the
+        // source exposes them the metadata gate must preserve them. Mastering-display frame
+        // side data is the portable HDR10 evidence checked below on every build.
+        if (!string.IsNullOrWhiteSpace(sourceProbe.PrimaryVideo!.ColorTransfer) && sourceProbe.PrimaryVideo.ColorTransfer != "unknown")
+            Assert.Equal(sourceProbe.PrimaryVideo.ColorTransfer, output.PrimaryVideo.ColorTransfer);
+        if (!string.IsNullOrWhiteSpace(sourceProbe.PrimaryVideo.ColorPrimaries) && sourceProbe.PrimaryVideo.ColorPrimaries != "unknown")
+            Assert.Equal(sourceProbe.PrimaryVideo.ColorPrimaries, output.PrimaryVideo.ColorPrimaries);
+        Assert.True(output.PrimaryVideo.IsHdr);
         Assert.True(output.PrimaryVideo.HasMasteringDisplayMetadata);
         Assert.True(output.PrimaryVideo.HasContentLightLevel);
         Assert.True(File.Exists(item.BackupPath!)); // KeepSource still keeps the original .orig backup
