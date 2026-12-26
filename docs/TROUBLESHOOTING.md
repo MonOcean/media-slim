@@ -1,0 +1,66 @@
+# 故障排查
+
+先确认使用的是最新版：[GitHub Releases](https://github.com/MonOcean/media-slim/releases)。v0.2.1 的预检错误会给出**失败阶段、完整路径、异常类型、HRESULT / Win32 错误码**。
+
+## Windows 预检“无法写入”
+
+预检会在所选源目录创建一个 `.mediaslim.probe.<uuid>.tmp`，依次 **创建 → 写入 → 删除 → 复核**；失败不会开始转换，任务回到 DRAFT，并给出阶段、路径和权限提示。这个探针是必要的：F5 临时输出替换、`.orig` 重命名和 F8 清理都需要对源目录有创建 / 写入 / 删除权限。
+
+- **创建 / 写入阶段失败**：当前 Windows 用户缺少源目录的创建 / 写入权限；确认目录不是只读、不是 `C:\Windows` / `Program Files` 等受保护目录。即使能在资源管理器里读文件，也不代表能在该目录创建文件。无需管理员权限，关键是给**当前登录用户**授权。
+- **删除 / 验证阶段失败**：能创建但不能删除——通常是 NTFS / SMB 缺少“删除”或“修改 (Modify)”权限，或刚创建的临时文件被 Defender、Windows Search、OneDrive / Dropbox / 同步盘 / SMB 服务端杀毒短暂占用。探针会自动重试约 1 秒；仍失败时请给当前用户“修改”权限或稍后重试。群晖等 SMB 要同时检查共享权限与文件 ACL，且建议用 UNC 路径。
+- **Windows Defender 受控文件夹访问**：它可能在 Documents / Pictures / Desktop 等目录拦截未签名程序（即使资源管理器能写）。请在 Windows 安全中心 → 病毒和威胁防护 → 勒索软件防护 → 允许应用通过受控文件夹访问 中允许 `MediaSlim.Worker.exe`；企业 DLP / AppLocker / 安全软件也会造成同样现象。
+- **错误里出现 `%TEMP%\mediaslim-toolcheck-…` 或“临时目录 … 不是源目录权限问题”**：这是工具能力自检所需的系统临时目录不可写，不是源目录权限。自检会依次尝试 `%TEMP%`、`MEDIASLIM_DATA_DIR`、`%LOCALAPPDATA%\MediaSlim\selftest`；可设置可写的 `MEDIASLIM_DATA_DIR` 或清理 TEMP 后重试。自检的短暂失败不再被进程内永久缓存。
+- **预检通过后某个子目录文件报 `ENCODE_FAILED / 无法在源目录创建临时输出`**：根目录探针只覆盖根目录，运行时才发现某个子目录 ACL / 占用问题；该文件失败并保留原件，其他文件继续。请检查该子目录权限。
+- **只读源文件**：预检会给出警告计数（F8 无法删除只读文件，会成为 `CLEANUP_FAILED` 并保留原件）；先清除只读属性，或用“仅转换，保留源文件”。
+- **不要以管理员身份运行**去读映射的网络盘：提升进程看不到普通会话的映射盘；请直接用 UNC 路径。
+- 第三方同步盘的“仅在线”占位文件可能被当作 reparse point 跳过。
+
+获取更多信息：
+
+- `logs\worker-*.log`（`%LOCALAPPDATA%\MediaSlim\logs`，或你的 `MEDIASLIM_DATA_DIR`）；
+- Windows 安全中心 → 保护历史；
+- 以 CMD 运行 `icacls "<源目录>"` 查看 ACL；`whoami /groups` 确认当前身份；
+- 命令行：`MediaSlim.Worker.exe status <jobId> --json`（包含 `probeMessage` 与预检原因）。
+
+典型的手动验证：用同一个 Windows 用户在 PowerShell 执行 `Set-Content .mediaslim.probe.test.tmp x; Remove-Item .mediaslim.probe.test.tmp`。如果资源管理器手动可写但 MediaSlim 报 Access denied，优先检查受控文件夹访问 / 安全软件 / DLP。
+
+## SmartScreen / “Windows 已保护你的电脑”
+
+发布产物目前没有 Authenticode 代码签名，首次运行可能弹 Microsoft Defender SmartScreen。选“更多信息 → 仍要运行”。企业环境若被策略禁用，需要管理员允许或做代码签名。签名不影响功能与安全逻辑。
+
+## 为什么文件被跳过
+
+常见的安全跳过（原文件保留，不算失败）：
+
+- `LOW_GAIN`：图片节省不足 15% 或视频不足 20%；
+- `TARGET_EXISTS` / `ORIG_EXISTS`：输出或 `.orig` 已存在，不覆盖、不自动加序号；
+- 元数据不兼容：例如无法承诺完整保留的 IPTC、VFR、多视频流、非 `mov_text` 字幕、附件/数据流；
+- 已经是高效编码的源（例如 WebP / HEIC / AVIF、SDR HEVC / AV1 / VP9）；
+- 隐藏 / 系统 / `.` 开头的文件或目录、符号链接 / reparse point、应用临时文件和 `file-fp.db`。
+
+详情见任务结果与报告（`manifest.json` / `manifest.csv`）。
+
+## 为什么体积没有明显变小
+
+- 低收益会被跳过，不会为了凑节省率降低已经算出的有效参数。
+- 视频输出是 HEVC；部分源已高度压缩，重新编码可能收益很小。
+- 质量自适应会为低质量原档提高画质下限，从而减少一点节省——这是为了画质。
+- 预检里的预计大小只是估算，实际以 F4 输出为准。
+
+## 可以撤销清理吗？
+
+默认清理策略下 **不能**：源文件经 F8 删除后不进入回收站，也不依赖群晖 `#recycle`。第一次使用请选“仅转换，保留源文件”，或先备份。暂停 / 取消后的原件会保留；同名视频在 F5 后原文件成为 `.orig.mp4`，清理成功后被删除的是 `.orig` 备份。
+
+## 关闭窗口 / 退出 / 崩溃后怎么办？
+
+- 关闭窗口默认最小化到托盘，不终止任务；托盘菜单可打开窗口或彻底退出。
+- 彻底退出会请求安全暂停：正在处理的文件到安全边界后停下，未完成任务在历史中保留，可之后 resume。
+- 崩溃后重新打开可看历史；journal 对账只做安全状态修复，不会自动开始新的 F8。必要时重新预检 / 继续。
+
+## 找不到任务或报告
+
+默认数据目录是 `%LOCALAPPDATA%\MediaSlim`（任务库 `jobs.db`、`reports\<jobId>\manifest.json` / `manifest.csv`、`logs\worker-*.log`）。若设置了 `MEDIASLIM_DATA_DIR` 或用了 `--data-dir`，去该目录查看。媒体目录里只会有最终输出、临时文件、同名视频的 `.orig` 备份、`file-fp.db` 及 SQLite sidecar。
+
+## 提交问题前
+
+请提供：MediaSlim 版本、Windows 版本 / 架构、安装包还是便携包、源目录是本地 NTFS 还是 SMB/UNC、**完整预检阻断文字**（路径可脱敏）、是否留下 `.mediaslim.probe.*.tmp`、Windows 安全中心保护历史、以及相关 `logs\worker-*.log` 片段。不要上传真实照片、视频或未脱敏的本地路径。

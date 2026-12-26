@@ -75,7 +75,7 @@ internal static class Cli
         MediaSlim worker / CLI
 
         用法:
-          tools [--json]
+          tools [--self-test] [--json]
           scan <root> --mode image|video [--preset recommended|high|smaller] [--baseline N] [--adaptive true|false] [--json]
           prepare <root> --mode image|video [--cleanup after|oncommit|keep] [选项] [--json]
           run-job <jobId> [--json]

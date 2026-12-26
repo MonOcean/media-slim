@@ -15,7 +15,11 @@ Windows preflight permission review follow-up.
 
 ### Tests
 
-- 98 total (was 97): added an unwritable-root preflight regression (stage/path/HRESULT/hint, DRAFT status). Review finding + report: see README “Windows 预检“无法写入”排查”.
+- 98 total (was 97): added an unwritable-root preflight regression (stage/path/HRESULT/hint, DRAFT status). Review finding + report: see `docs/TROUBLESHOOTING.md` “Windows 预检“无法写入””.
+
+### Documentation
+
+- README rewritten as a user-facing guide (download, quick start, cleanup policies, presets, troubleshooting, privacy, limitations). Developer build/test/release details moved to `docs/DEVELOPMENT.md`; command-line reference moved to `docs/CLI.md`; detailed Windows permission troubleshooting moved to `docs/TROUBLESHOOTING.md`.
 
 ## 0.2.0 — 2026-12-27
 
