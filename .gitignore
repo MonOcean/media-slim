@@ -1,0 +1,33 @@
+# Local toolchain / manual experiments (never commit)
+.tools/
+.work/
+.venv/
+artifacts/
+publish/
+
+# .NET build output
+bin/
+obj/
+**/bin/
+**/obj/
+TestResults/
+*.trx
+*.nupkg
+*.snupkg
+
+# IDE / OS
+.vs/
+.idea/
+*.user
+*.suo
+*.DotSettings.user
+.DS_Store
+Thumbs.db
+
+# Local runtime data, logs, reports and temporary media outputs
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.tmp
+logs/

@@ -1,0 +1,243 @@
+<Window x:Class="MediaSlim.App.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="MediaSlim" Height="880" Width="1280" MinHeight="680" MinWidth="1040"
+        WindowStartupLocation="CenterScreen">
+    <Window.Resources>
+        <Style TargetType="Button">
+            <Setter Property="Padding" Value="12,5" />
+            <Setter Property="Margin" Value="0,0,8,6" />
+        </Style>
+        <Style x:Key="Heading" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="17" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Margin" Value="0,4,0,8" />
+        </Style>
+        <Style x:Key="Muted" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="#FF64748B" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="Margin" Value="0,0,0,8" />
+        </Style>
+        <Style x:Key="ReadOnlyBox" TargetType="TextBox">
+            <Setter Property="IsReadOnly" Value="True" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+            <Setter Property="VerticalScrollBarVisibility" Value="Auto" />
+            <Setter Property="FontFamily" Value="Consolas" />
+            <Setter Property="Padding" Value="8" />
+            <Setter Property="Background" Value="#FFF8FAFC" />
+            <Setter Property="BorderBrush" Value="#FFCBD5E1" />
+        </Style>
+    </Window.Resources>
+    <DockPanel>
+        <Border DockPanel.Dock="Top" Background="#FF1E293B" Padding="18,10">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock Text="MediaSlim" Foreground="White" FontSize="22" FontWeight="Bold" VerticalAlignment="Center" />
+                <TextBlock Text="  原地压缩 · 校验通过才提交 · 默认在转换成功后统一清理，失败/跳过项保留原件"
+                           Foreground="#FFCBD5E1" VerticalAlignment="Center" Margin="14,0,0,0" />
+            </StackPanel>
+        </Border>
+        <StatusBar DockPanel.Dock="Bottom">
+            <StatusBarItem HorizontalContentAlignment="Stretch">
+                <TextBlock Text="{Binding FooterStatus}" TextTrimming="CharacterEllipsis" />
+            </StatusBarItem>
+        </StatusBar>
+        <TabControl SelectedIndex="{Binding SelectedTabIndex, Mode=TwoWay}" Margin="8">
+            <TabItem Header="新建任务">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="14">
+                        <TextBlock Style="{StaticResource Heading}" Text="1. 选择目录（直接递归，不新建输出树）" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" Text="{Binding RootPath, UpdateSourceTrigger=PropertyChanged}"
+                                     Height="30" Padding="6,4" VerticalContentAlignment="Center" />
+                            <Button Grid.Column="1" Content="选择目录…" Command="{Binding BrowseRootCommand}" />
+                        </Grid>
+                        <TextBlock Style="{StaticResource Muted}"
+                                   Text="支持盘符、UNC、长路径、Unicode 与特殊字符。扫描会自动跳过 @eaDir、#recycle、临时文件、file-fp.db 及隐藏/系统文件；不跟随符号链接/目录联接。" />
+
+                        <TextBlock Style="{StaticResource Heading}" Text="2. 模式（一个任务只处理一种）" />
+                        <StackPanel Orientation="Horizontal">
+                            <RadioButton GroupName="ModeGroup" Content="图片 → WebP" Margin="0,0,24,0"
+                                         IsChecked="{Binding ImageMode, Mode=TwoWay}" />
+                            <RadioButton GroupName="ModeGroup" Content="视频 → HEVC/H.265 MP4"
+                                         IsChecked="{Binding VideoMode, Mode=TwoWay}" />
+                        </StackPanel>
+                        <TextBlock Style="{StaticResource Muted}"
+                                   Text="按文件头魔数识别真实内容，不只依赖扩展名；扩展名与内容不符时会标记可疑。已高效编码（WebP/AVIF/HEIC、SDR HEVC/AV1/VP9）默认跳过，HDR10/HLG 是例外；Dolby Vision 跳过。" />
+
+                        <TextBlock Style="{StaticResource Heading}" Text="3. 清理策略（开始前请确认影响）" />
+                        <RadioButton GroupName="CleanupGroup" IsChecked="{Binding CleanupAfter, Mode=TwoWay}"
+                                     Content="转换结束后统一清理（默认）：转换队列清空后才清理成功项" />
+                        <RadioButton GroupName="CleanupGroup" IsChecked="{Binding CleanupOnCommit, Mode=TwoWay}"
+                                     Content="成功后立即入队清理：F4/F5/F6 全成功后立即进入清理队列" />
+                        <RadioButton GroupName="CleanupGroup" IsChecked="{Binding CleanupKeep, Mode=TwoWay}"
+                                     Content="仅转换，保留源文件：不删除任何源文件，实际释放为 0" />
+                        <TextBlock Style="{StaticResource Muted}" Text="{Binding CleanupDescription}" />
+
+                        <TextBlock Style="{StaticResource Heading}" Text="4. 参数与特征选项" />
+                        <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                            <TextBlock Text="质量预设：" VerticalAlignment="Center" />
+                            <ComboBox Width="150" ItemsSource="{Binding PresetOptions}"
+                                      SelectedItem="{Binding PresetName, Mode=TwoWay}" />
+                            <TextBlock Text="   基线：" VerticalAlignment="Center" />
+                            <TextBox Width="70" Text="{Binding Baseline, UpdateSourceTrigger=PropertyChanged}" />
+                            <TextBlock Text="{Binding BaselineLabel}" VerticalAlignment="Center" Margin="8,0,0,0" />
+                        </StackPanel>
+                        <CheckBox IsChecked="{Binding Adaptive, Mode=TwoWay}"
+                                  Content="源质量自适应（默认开启）：低质量原档使用更高的画质下限，只调整图片 quality / 视频 CRF，不放大、不锐化" />
+                        <TextBlock Text="{Binding AdaptiveWarning}" Foreground="#FFC2410C" TextWrapping="Wrap" Margin="22,2,0,4" />
+                        <CheckBox IsChecked="{Binding Extract, Mode=TwoWay}"
+                                  Content="同时提取源文件特征（默认开启；写入源目录的 file-fp.db，失败不阻塞转换）" />
+                        <TextBlock Style="{StaticResource Muted}"
+                                   Text="预设：recommended（推荐）/ high（高画质）/ smaller（更省空间）/ custom（自定义）。低收益门槛固定：图片节省低于 15%、视频低于 20% 时跳过并保留原件。" />
+
+                        <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                            <Button Content="扫描并预检" Command="{Binding PrepareCommand}" IsEnabled="{Binding CanPrepare}" FontWeight="SemiBold" />
+                            <Button Content="{Binding StartButtonText}" Command="{Binding StartCommand}" IsEnabled="{Binding CanStart}"
+                                    FontWeight="Bold" Background="#FF0F766E" Foreground="White" />
+                        </StackPanel>
+                        <TextBlock Style="{StaticResource Muted}"
+                                   Text="开始按钮文案会随清理策略变化。不存在只写“开始转换”却会删除源文件的按钮；“仅转换，保留源文件”也是安全的试运行方式。扫描、分析、预检都是只读的。" />
+
+                        <TextBlock Style="{StaticResource Heading}" Text="预检结果（估算、影响与阻断原因）" />
+                        <TextBox Style="{StaticResource ReadOnlyBox}" Text="{Binding PreflightSummary, Mode=OneWay}" Height="310" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="执行中">
+                <StackPanel Margin="16">
+                    <TextBlock Style="{StaticResource Heading}" Text="任务进度" />
+                    <TextBlock Text="{Binding RunningHeadline}" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,6" />
+                    <TextBlock Text="{Binding StageText}" Margin="0,0,0,8" />
+                    <ProgressBar Height="24" Minimum="0" Maximum="100" Value="{Binding ProgressPercent}" />
+                    <TextBlock Text="{Binding CurrentFileText}" Margin="0,8,0,4" TextWrapping="Wrap" />
+                    <TextBlock Text="{Binding CountsLine}" TextWrapping="Wrap" Margin="0,0,0,10" />
+                    <StackPanel Orientation="Horizontal">
+                        <Button Content="暂停" Command="{Binding PauseCommand}" IsEnabled="{Binding CanPause}" />
+                        <Button Content="继续" Command="{Binding ResumeCommand}" IsEnabled="{Binding CanResume}" />
+                        <Button Content="取消" Command="{Binding CancelCommand}" IsEnabled="{Binding CanCancel}" />
+                    </StackPanel>
+                    <TextBlock Style="{StaticResource Muted}"
+                               Text="暂停只在安全边界生效：不再取新文件，不执行新的清理；在途文件走到安全边界。取消后未开始的项不再处理，已删除的源文件不可恢复。清理前只显示“待清理/预计可释放”，只有 F8 删除成功并落账才计入实际释放。" />
+                    <TextBlock Style="{StaticResource Muted}"
+                               Text="阶段：扫描 → 深度分析 → 预检 → 转换 → 校验（F4）→ 文件替换（F5）→ 状态落库（F6）→ 清理调度（F7）→ 清理（F8）→ 报告。转换 100% 不代表任务结束。" />
+                    <TextBlock Style="{StaticResource Muted}"
+                               Text="关闭窗口会进入托盘继续运行；彻底退出（托盘菜单）会把未完成任务安全暂停并持久化。崩溃后启动可从历史选择任务并 resume，由 journal 对账。" />
+                </StackPanel>
+            </TabItem>
+
+            <TabItem Header="结果">
+                <Grid Margin="14">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+                    <TextBlock Grid.Row="0" Text="{Binding ResultBanner}" FontSize="17" FontWeight="SemiBold"
+                               TextWrapping="Wrap" Margin="0,0,0,8" />
+                    <Button Grid.Row="1" Content="打开报告目录（manifest.json / manifest.csv）" Command="{Binding OpenReportCommand}"
+                            HorizontalAlignment="Left" />
+                    <TextBox Grid.Row="2" Style="{StaticResource ReadOnlyBox}" Text="{Binding ResultSummary, Mode=OneWay}"
+                             Height="210" Margin="0,0,0,8" />
+                    <DataGrid Grid.Row="3" ItemsSource="{Binding ResultFiles}" AutoGenerateColumns="False" IsReadOnly="True"
+                              CanUserAddRows="False" CanUserDeleteRows="False" HeadersVisibility="Column" GridLinesVisibility="Horizontal">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="相对路径" Binding="{Binding RelativePath}" Width="220" />
+                            <DataGridTextColumn Header="状态" Binding="{Binding State}" Width="130" />
+                            <DataGridTextColumn Header="失败/跳过原因" Binding="{Binding Reason}" Width="280" />
+                            <DataGridTextColumn Header="源质量档位" Binding="{Binding Tier}" Width="95" />
+                            <DataGridTextColumn Header="有效 quality / CRF" Binding="{Binding Effective}" Width="230" />
+                            <DataGridTextColumn Header="大小 / 实际释放" Binding="{Binding Size}" Width="260" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                </Grid>
+            </TabItem>
+
+            <TabItem Header="重复分析">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="14">
+                        <TextBlock Style="{StaticResource Heading}" Text="特征提取与只读重复分析" />
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <TextBox Grid.Column="0" Text="{Binding DuplicatesRoot, UpdateSourceTrigger=PropertyChanged}"
+                                     Height="30" Padding="6,4" VerticalContentAlignment="Center" />
+                            <Button Grid.Column="1" Content="选择目录…" Command="{Binding BrowseDuplicatesRootCommand}" />
+                        </Grid>
+                        <StackPanel Orientation="Horizontal" Margin="0,6,0,4">
+                            <TextBlock Text="范围：" VerticalAlignment="Center" />
+                            <ComboBox Width="110" ItemsSource="{Binding ScopeOptions}"
+                                      SelectedItem="{Binding DuplicateScope, Mode=TwoWay}" />
+                            <Button Content="运行特征提取 / 血缘对账" Command="{Binding ExtractFeaturesCommand}" />
+                            <Button Content="分析重复（只读）" Command="{Binding InterpretDuplicatesCommand}" />
+                            <Button Content="导出 JSON / CSV" Command="{Binding ExportDuplicatesCommand}" />
+                        </StackPanel>
+                        <TextBlock Style="{StaticResource Muted}"
+                                   Text="每个选定目录只使用自己的 file-fp.db；重复分析不建库、不补算缺失特征、不修改媒体，也不提供删除重复项按钮。写任务可按父/子库规则复用特征。index_state 与 last_complete_at 反映覆盖情况，库存在不等于完整。" />
+                        <TextBlock Style="{StaticResource Heading}" Text="特征覆盖率 / 最近一次提取" />
+                        <TextBox Style="{StaticResource ReadOnlyBox}" Text="{Binding FeatureSummary, Mode=OneWay}" Height="120" />
+                        <TextBlock Style="{StaticResource Heading}" Text="重复分析结果摘要（候选，不是确认重复）" />
+                        <TextBox Style="{StaticResource ReadOnlyBox}" Text="{Binding DuplicateSummary, Mode=OneWay}" Height="150" />
+                        <TextBlock Style="{StaticResource Heading}" Text="完全重复（MD5 + 大小）" />
+                        <ListBox ItemsSource="{Binding ExactRows}" Height="130" FontFamily="Consolas" />
+                        <TextBlock Style="{StaticResource Heading}" Text="图片相似候选（64-bit pHash Hamming ≤ 阈值，按宽高比与信息量过滤）" />
+                        <ListBox ItemsSource="{Binding ImageSimilarRows}" Height="130" FontFamily="Consolas" />
+                        <TextBlock Style="{StaticResource Heading}" Text="视频相似候选（时长 ±10%，至少 3 张代表帧匹配）" />
+                        <ListBox ItemsSource="{Binding VideoSimilarRows}" Height="130" FontFamily="Consolas" />
+                        <TextBlock Text="{Binding DuplicatesExportPath}" Style="{StaticResource Muted}" />
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+
+            <TabItem Header="历史与设置">
+                <Grid Margin="14">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="Auto" />
+                    </Grid.RowDefinitions>
+                    <StackPanel Grid.Row="0" Orientation="Horizontal">
+                        <Button Content="刷新历史" Command="{Binding RefreshJobsCommand}" />
+                        <Button Content="查看所选结果" Command="{Binding ViewSelectedJobCommand}" />
+                        <Button Content="继续所选任务（resume）" Command="{Binding ResumeSelectedJobCommand}" />
+                        <Button Content="重试所选清理（仅 PARTIAL）" Command="{Binding RetryCleanupSelectedCommand}" />
+                    </StackPanel>
+                    <TextBlock Grid.Row="0" Text="{Binding HistorySummary}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                    <DataGrid Grid.Row="1" ItemsSource="{Binding Jobs}" SelectedItem="{Binding SelectedHistoryJob, Mode=TwoWay}"
+                              AutoGenerateColumns="False" IsReadOnly="True" SelectionMode="Single" CanUserAddRows="False"
+                              CanUserDeleteRows="False">
+                        <DataGrid.Columns>
+                            <DataGridTextColumn Header="任务 ID" Binding="{Binding Id}" Width="220" />
+                            <DataGridTextColumn Header="根目录" Binding="{Binding RootPath}" Width="260" />
+                            <DataGridTextColumn Header="模式" Binding="{Binding Mode}" Width="55" />
+                            <DataGridTextColumn Header="清理策略" Binding="{Binding Cleanup}" Width="150" />
+                            <DataGridTextColumn Header="状态" Binding="{Binding Status}" Width="120" />
+                            <DataGridTextColumn Header="创建时间" Binding="{Binding Created}" Width="135" />
+                            <DataGridTextColumn Header="结果" Binding="{Binding Result}" Width="350" />
+                        </DataGrid.Columns>
+                    </DataGrid>
+                    <TextBox Grid.Row="2" Style="{StaticResource ReadOnlyBox}" Text="{Binding ToolStatus, Mode=OneWay}"
+                             Height="105" Margin="0,8,0,6" />
+                    <StackPanel Grid.Row="3">
+                        <StackPanel Orientation="Horizontal">
+                            <Button Content="检查工具版本" Command="{Binding CheckToolsCommand}" />
+                            <Button Content="打开日志目录" Command="{Binding OpenLogsCommand}" />
+                            <Button Content="恢复推荐默认值" Command="{Binding ResetDefaultsCommand}" />
+                            <Button Content="彻底退出" Command="{Binding ExitCommand}" />
+                        </StackPanel>
+                        <TextBlock Style="{StaticResource Muted}"
+                                   Text="恢复推荐默认值只影响之后新建的任务，不会在不提示的情况下改变已有任务的参数快照。任务库、日志与报告位于 %LOCALAPPDATA%\MediaSlim（可用 MEDIASLIM_DATA_DIR 覆盖）；媒体目录只写入输出、临时文件、.orig 备份和 file-fp.db。" />
+                    </StackPanel>
+                </Grid>
+            </TabItem>
+        </TabControl>
+    </DockPanel>
+</Window>

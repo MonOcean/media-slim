@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MediaSlim.App/MediaSlim.App.csproj" />
+    <Project Path="src/MediaSlim.Core/MediaSlim.Core.csproj" />
+    <Project Path="src/MediaSlim.Data/MediaSlim.Data.csproj" />
+    <Project Path="src/MediaSlim.Worker/MediaSlim.Worker.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/MediaSlim.Tests/MediaSlim.Tests.csproj" />
+  </Folder>
+</Solution>
