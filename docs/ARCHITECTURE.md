@@ -1,0 +1,149 @@
+# MediaSlim 架构与实现说明
+
+本文说明代码如何实现 [PROJECT_PLAN.md](../PROJECT_PLAN.md) 的关键安全规则。规划文本是规格来源；如果本文与规划冲突，以规划的安全底线为准，并应先修代码与测试，而不是放宽门槛。
+
+## 进程与模块
+
+| 模块 | 职责 |
+|---|---|
+| `MediaSlim.Core` | 纯领域规则：`quality-policy-v1`、路径 / 命名 / 清理目标、文件状态与终态规则、元数据对比、空间估算。无 UI / 无外部进程依赖。 |
+| `MediaSlim.Data` | `JobStore`（任务库）与 `FingerprintStore`（`file-fp.db`）的 SQLite 访问。 |
+| `MediaSlim.Worker` | 控制台 / CLI 后台 worker：扫描、ExifTool/ffprobe 调用、F0–F8、恢复、特征、重复分析、报告。 |
+| `MediaSlim.App` | WPF + MVVM 桌面壳。只读任务库显示状态；所有转换和写入通过**独立 worker 进程**的命令行调用（无 shell，`ArgumentList`）。 |
+
+worker 由 GUI 以 `CreateNoWindow` 启动，不弹控制台窗口；也可以直接运行 CLI 做脚本化 / 测试。GUI 是状态显示器，不承载重计算。
+
+```
+App (WPF) ──(只读 JobStore + WorkerClient)──> MediaSlim.Worker (CLI)
+                                                     ├─ FFmpeg / ffprobe
+                                                     ├─ cwebp
+                                                     ├─ ExifTool (+ Perl on Unix)
+                                                     ├─ jobs.db（本地，WAL）
+                                                     ├─ reports/<jobId>/manifest.{json,csv}
+                                                     └─ <root>/file-fp.db（SMB 友好 rollback journal）
+```
+
+## 本地数据布局
+
+默认在 `%LOCALAPPDATA%\MediaSlim`（可用 `MEDIASLIM_DATA_DIR` 或 `--data-dir` 覆盖）：
+
+```
+jobs.db             任务库
+reports/<jobId>/    manifest.json、manifest.csv
+logs/worker-*.log   本地日志
+locks/              file-fp.db 单写者锁（按数据库绝对路径的 SHA-256）
+settings.json       保留（供后续默认设置使用）
+```
+
+媒体目录只允许出现：最终输出、`.mediaslim.<uuid>.tmp` 临时输出、`.orig` 备份、`file-fp.db` 及 SQLite sidecar。任务库、日志、报告不写媒体目录。
+
+## 任务库（JobStore）
+
+表（`MediaSlim.Data/JobStore.cs`）：
+
+- `jobs`：根目录、模式、清理策略、参数预设快照、质量策略版本 + 阈值快照、状态、时间、暂停 / 取消标志、预检 JSON、报告目录。
+- `file_items`：路径角色（original / finalOutput / backup / cleanupTarget）、快照大小与 mtime、`source_digest`、元数据基线、`source_quality_json`、`effective_params_json`、状态、输出摘要、`lineage_id`、失败原因、实际释放字节、扩展信息。
+- `metadata_checks`：必需字段、缺失字段、被改写字段、`passed`、源 / 输出摘要。
+- `attempts`：每次编码的参数、退出码、实际 quality/CRF、stderr 尾部。
+- `commit_journal`：F5 与 F8 的持久化意图（路径、期望源 / 输出快照摘要、状态）。
+- `settings`、`meta`。
+
+`PRAGMA journal_mode=WAL; synchronous=FULL; foreign_keys=ON; busy_timeout=5000`。F6 用**一个事务**写 `COMMITTED`、lineage、元数据校验记录并移除 F5 journal（`CommitSuccess`）。
+
+文件状态见规划 5.2；终态由 `JobStateRules.DetermineTerminal` 计算。只有所有转换 / 清理队列清空、没有 `Committing` / `Cleaning` / `CleanupPending` 等未决项才判定终态；取消标志优先。
+
+## F0–F8 实现要点（JobRunner）
+
+- **F0**：先复验 `originalPath` 存在、大小与 mtime 等于扫描快照，再查目标 / `.orig` 冲突。冲突 `SKIPPED`（`TARGET_EXISTS` / `ORIG_EXISTS`），运行中源变化 `FAILED`（`SOURCE_CHANGED`）。
+- **F1**：完整 MD5 → `source_digest`；图片读 ExifTool JSON（`-j -G1 -a -n`），视频保存 ffprobe 结构（`VideoProbe`）。
+- **F1b**：可选特征提取，只读源。失败写入 `extra.featureError`，绝不阻塞 F2+。打开 `file-fp.db` 前检查 `meta.app_id`，不是 MediaSlim 的库就拒绝覆盖；按库锁串行。
+- **F2 / F3**：在同目录创建 `.mediaslim.<uuid>.tmp`。图片：`cwebp -q <有效quality> -m 4 -metadata all`。视频：`ffmpeg -noautorotate -map 0 -map_metadata 0 -map_chapters 0 -c:v libx265 -preset <medium|slow> -crf <有效CRF> -pix_fmt yuv420p|yuv420p10le -tag:v hvc1 -movflags +faststart -c:a copy -c:s copy -f mp4`。`-noautorotate` 保留原始尺寸 + Display Matrix（不是把旋转烘进像素后丢失旋转元数据）。视频输出使用显式 `-f mp4` 因为临时文件后缀是 `.tmp`。
+- **F4**：整文件解码校验（`ffmpeg -xerror -f null -`）；元数据对比；图片尺寸 / 透明通道 / HDR 检查或视频 HEVC / hvc1 / MP4 / faststart / HDR 位深检查；从 Attempt 实际参数提取 `-q` / `-crf` 并核对等于有效参数；最后用实际输出大小 / 源大小判断低收益（图片 ≥15%，视频 ≥20%）。元数据 / 技术失败优先于低收益；任何失败都删除临时文件并保留原件。
+- **F5**：F5 之前将 `F5_INTENT`（含路径角色、期望源快照、期望输出摘要 / 大小）写入 journal；提交前再次验证源（大小 + mtime + MD5）。非同名：`File.Move(temp, final, overwrite:false)`；同名视频：`File.Move(original, backup, false)` 后 `File.Move(temp, original, false)`。异常时 `RollbackF5` 只能删除**与本任务期望输出摘要完全匹配**的新输出、仅恢复匹配的 `.orig`；无法确认则 `COMMIT_UNKNOWN`、不清理。
+- **F6**：成功后才设置 `lineage_id` 并 `CommitSuccess`（事务）；随后把 lineage 幂等地回写到特征库（源行 `lineage_id`、同名视频源行从 `originalPath` 重绑到 `backupPath`）。特征库同步是派生数据，失败只记日志。
+- **F7**：仅 `Committed` 且清理策略不是 `KEEP_SOURCE` 才有资格进入 `CleanupPending`；`AFTER_CONVERSION` 的 F8 在转换队列清空后才开放。
+- **F8**：必须重新确认：`lineage_id` 非空、`metadata_checks.passed`、最终输出大小 / MD5 等于记录、`cleanupTargetPath` 等于按命名规则重新计算的期望值且**不等于最终输出**、清理目标大小 / MD5 等于源快照。然后写 `CLEANING_INTENT` → 持久化 `Cleaning` → `File.Delete(cleanupTargetPath)` → 持久化 `Cleaned` + `released_bytes` → 删除 journal → 特征库源行置 `cleaned`。失败 `CLEANUP_FAILED` 且不删 / 不计数。
+
+清理路径凭据来自 journal 与路径角色，不是“当前同路径文件”。同名视频只清理 `.orig` 备份，绝不删新输出。
+
+## 暂停、取消与队列
+
+- 暂停 / 取消标志在 `jobs` 中；worker 在文件之间的安全边界轮询。已开始的文件会走到安全边界，不提交半成品。暂停时不再取新转换文件、不启动新 F8。`resume` 清除暂停标志后继续使用原清理策略。
+- 取消：未开始的 `QUEUED` 行置 `Cancelled`（`CANCELLED`）；F6 已成功的文件保持实际状态；`CleanupPending` 不再执行 / 不自动删，报告中保留为待清理且源文件仍在。取消任务的终态恒为 `CANCELLED`，不提供清理重试。
+- `retry-cleanup` 只允许未取消的 `PARTIAL` 且非 `KEEP_SOURCE` 任务；只把 `CLEANUP_FAILED` 改回 `CLEANUP_PENDING`，不重编码，重新走 F8 全部复核。
+
+## 崩溃恢复
+
+`RecoveryService.RecoverJob` 在 `resume` / `run` 之前调用；`recover` CLI 只对账不继续。
+
+1. **`F5_INTENT` 或 `F5_RENAMED`**：
+   - 若最终输出匹配 journal 摘要、源快照仍匹配（同名视频看 `.orig`；其他看 `originalPath`）、且 F4 元数据校验已通过 → 幂等补写 F6（生成 lineage），按策略置 `Committed` / `CleanupPending`。
+   - 否则回滚到 F5 前：只删除匹配预期输出的新文件、仅恢复匹配的 `.orig`、删除 temp，置 `FAILED` 且 `errorCode=INTERRUPTED_ROLLED_BACK`，原件保留。
+   - 任何文件不匹配 / 无法确认 → `COMMIT_UNKNOWN`，不删、不清理，提示人工确认；journal 保留供检查。
+2. **`CLEANING_INTENT`**：
+   - 目标不存在 + 最终输出 / 元数据仍匹配 → 说明删除已发生但状态未落盘：补记 `CLEANED`，`released_bytes` 只写一次、不重复计空间。
+   - 目标仍存在 → 回到 `CLEANUP_PENDING`（不自动删）；下次显式 `resume` 才重新走 F8 全部复核。
+   - 无法核对 → `CLEANUP_FAILED` / `CLEANUP_VERIFICATION_FAILED`，保留现场、不计释放、需人工确认。
+3. **`Encoding` / `Verifying`**：删除记录在 `extra.tempPath` 的孤儿临时文件，重置为 `QUEUED`（未发生 F5 改名，可安全重试）。
+4. **`Committing` 无 journal / `Cleaning` 无 journal**：`FAILED`（`COMMIT_UNKNOWN`）或 `CLEANUP_FAILED`（`CLEANUP_VERIFICATION_FAILED`），不清理、不计数。
+
+恢复不会开始新的 F8 删除；`CLEANUP_PENDING` 在启动时保持等待用户继续。
+
+## 特征库 `file-fp.db`
+
+表：`meta`、`catalog_file`、`image_fingerprint`、`video_fingerprint`、`video_keyframe`、`feature_run`。字段见 `MediaSlim.Data/FingerprintStore.cs`；比规划的 v0.6 schema 多了少量实现字段：
+
+- `catalog_file.needs_reconciliation`：F1b 写入后等到 F6 / 独立提取对账；待对账行不参与重复配对。
+- `image_fingerprint.low_information`、`video_keyframe.low_information`：纯色 / 极低信息量标记；相似分析排除这些候选。
+- `video_keyframe.thumb` 预留（当前为 NULL，不存全尺寸帧；计划允许可选 96×54 小图）。
+
+JDBC 设置：`PRAGMA journal_mode=DELETE; synchronous=FULL; busy_timeout=5000`。写入通过 `locks/<sha256(dbPath)>.lock` 的跨进程独占文件锁；同一 `file-fp.db` 单写者。`fingerprint`/`video_keyframe` 的写入按文件短事务；独立提取 run 有 `feature_run` 记录。
+
+算法：`mediaslim-phash-dct-v1`（32×32 灰度，正交 DCT 取低频 8×8，按中位数生成 64-bit）；`mediaslim-keyframe-v1`（ffmpeg scene > 0.3 取最多 5 帧 + `lavfi.scene_score`；不足 3 帧回退均匀采样 10/30/50/70/90%；排除纯色 / 低方差帧）。缩略图仅预留。
+
+## 测试
+
+`tests/MediaSlim.Tests` 使用 xUnit，当前 **89 个测试**全部通过。测试只在系统临时目录中创建合成样本，不读取个人媒体。
+
+- 纯逻辑：质量策略边界 / 自适应 / 低收益、路径命名 / 清理目标 / UNC 边界、状态机终态、ExifTool JSON 对比、视频元数据对比、空间估算。
+- 存储：JobStore 事务 / journal / counts / lineage lookup；FingerprintStore rollback journal、read-only、快照 supersede / missing / cleaned、覆盖率、pHash 稳定性。
+- 恢复：Forward F6、回滚、同名视频 rollback、CLEANING 目标在 / 不在、Encoding 临时文件清理、COMMITTING 无 journal。
+- 集成（需要真实外部工具，合成样本）：
+  - 图片 KeepSource：元数据通过、有效 quality 93、F1b → F6 lineage、报告 JSON/CSV。
+  - 图片 AfterConversion / OnCommit：源删除仅发生在 F8，`released_bytes` 只计一次，特征库置 `cleaned`。
+  - 低收益：保持 effective 参数 100，`SKIPPED LOW_GAIN`、源保留、临时输出清理。
+  - IPTC 不兼容 → 编码前 `SKIPPED METADATA_UNSUPPORTED`；目标已存在 → 预检 `SKIPPED TARGET_EXISTS`，不覆盖。
+  - 预检后源改变 → 该文件 `FAILED SOURCE_CHANGED`、另一个成功文件清理 → 终态 `PARTIAL` + “失败原件保留”。
+  - 暂停 → 安全边界 → resume；取消 → 全部 queued `Cancelled` 且源保留。
+  - 1080p 同名视频 + 旋转：`.orig`、HEVC hvc1、faststart、显示矩阵、标题 / creation_time / location、音轨、清理、报告。
+  - HDR10 HEVC 合成源：HDR 例外候选、10-bit yuv420p10le、颜色 / mastering display / content light level 保留（若 CI 的 ffmpeg 无 10-bit x265 会自动跳过）。
+  - 特征：增量新增 / 变更 / missing、重复分析只读、父库→子库 SQL 复用、完全重复 + 图像 / 视频相似候选 + 同 lineage 排除。
+  - 扫描：魔数优先 + 扩展名不符标记 suspicious、临时 / 指纹库排除、sidecar 链接 / 待人工确认。
+
+在本地运行：
+
+```bash
+./scripts/test.sh
+```
+
+CI：`.github/workflows/ci.yml` 在 Ubuntu 安装 `ffmpeg webp libimage-exiftool-perl` 后运行测试，在 `windows-latest` 构建完整解决方案（WPF）。真实 Windows UI 运行验收仍需人工完成。
+
+## 打包
+
+`scripts/package-windows.ps1` 会：
+
+1. `dotnet publish` App 与 Worker 为 `win-x64` 自包含输出到 `publish/app`、`publish/worker`；
+2. 把 Worker 文件复制到 App 目录（GUI 默认从同目录寻找 `MediaSlim.Worker.exe`）；
+3. 若仓库根目录 `tools/` 有 `ffmpeg.exe / ffprobe.exe / cwebp.exe / exiftool.exe`（及其依赖），复制到 `publish/app/tools`；
+4. 若 PATH 有 `iscc.exe`，编译 `installer/MediaSlim.iss` 生成 `MediaSlim-Setup-0.1.0.exe`（当前用户安装、`PrivilegesRequired=lowest`、无管理员）。
+
+**该脚本和 Inno 脚本尚未在真实 Windows 上执行验收**，安装包名称按规划为 `MediaSlim-Setup-x.y.z.exe`。对外分发前还必须完成 `THIRD_PARTY.md` 的许可证审查（尤其 ffmpeg / x265 的 GPL 与 HEVC 专利问题）。
+
+## 与规划的已知差距
+
+- 硬件编码：默认 `libx265`（未带校准的硬件等效恒定质量设置时按规划回退）；没有自动探测硬件后使用未校准参数。
+- 默认并发是单个 worker 的串行队列；`jobs.concurrency` 字段保留但未并行调度。
+- 未做盘符到 UNC 的规范化；保留了用户输入的绝对路径（仍支持 UNC 输入、长路径 / Unicode 由 .NET + Windows 处理）。
+- 未做安装包构建 / 真机 SMB / 托盘验收 / 真实样本校准。
+- `video_keyframe.thumb` 未写入；可选。
+- 没有 H.264 兼容版、自动清理重复项、自动更新、崩溃上报（均为计划后置项）。
