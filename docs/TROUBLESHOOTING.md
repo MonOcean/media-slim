@@ -64,6 +64,24 @@
 - [Microsoft Learn：Use and configure Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file) —— `<ReadOnly>true</ReadOnly>` 会强制对映射文件夹只读；默认是 `false`。
 - [Microsoft Q&A：Controlled Folder Access 会静默拦截未授权应用](https://learn.microsoft.com/en-us/answers/questions/3866239/third-party-app-cannot-read-write-files-located-in?orderby=helpful&page=1) —— 即使用户是管理员也可能被拦截，需要在 Windows 安全中心允许应用。
 
+### 权限看起来正常、Defender / 360 无记录，但仍 Access Denied
+
+这条失败不一定来自 ACL，也不一定写入 Defender 或 360 的拦截历史。**新电脑预装或后来安装的“电脑管家”类软件**会加载文件系统过滤驱动，按**进程映像**拦截文件创建：同一个用户、同一个令牌，用资源管理器或 CMD 能写，但 `MediaSlim.Worker.exe` 是 `UnauthorizedAccessException`；`icacls` 显示当前用户有完全控制。社区报告的实例：
+
+- 腾讯电脑管家的 `QQSysMonX64` 驱动拦截过 `java.exe` 对文件的访问（[QQ 支持社区](https://support.qq.com/products/415334/post/177208778090547821/)）。
+- 腾讯电脑管家的“文件系统保护”导致非白名单程序无法移动/重命名文件，且信任区不对此功能生效（[腾讯电脑管家反馈](https://txc.qq.com/products/381368/profile/154116/?id=164766)）。
+- 联想电脑管家（火绒引擎，`wsctrl11.exe`）的文档保护按进程拦截：同一会话里 `cmd` / `node` 能写用户目录，JVM 全部 AccessDenied，`icacls` 完全允许（[社区实测记录](https://github.com/wfql1024/MultiWeChatManager/blob/c671bcfbcc47b3a3896a593078046f6c75ecd6cd/MEMORY/tmp/2026-10-24.md)）。
+- Microsoft Q&A 上“目录能创建、文件 FileStream 创建即 0x80070005”的案例，卷上就同时挂着 `QQSysMonX64`、`TFsFlt` 等过滤驱动：[PowerShell FileStream creation fails with 0x80070005](https://learn.microsoft.com/en-us/answers/questions/6031361/powershell-5-1-filestream-creation-fails-with-0x80)。
+
+检查方式（管理员 CMD）：
+
+```cmd
+fltmc filters
+fltmc instances -v F:
+```
+
+看有没有 `QQSysMonX64`、`TFsFlt`、`TsFltMgr`、`wsctrl`、`sysdiag` 等非微软驱动挂在 F: 上。若有，进入对应安全软件的“文件系统保护 / 文档保护 / 勒索防护”设置，关闭该防护或把 `MediaSlim.exe`、`MediaSlim.Worker.exe` 加入信任；有些产品的“信任区”对文件系统保护不生效，需要关闭该功能（或卸载后重试）。WPS 文档保护、华为电脑管家、其他 HIPS / EDR 也可能有同样行为。判断关键：**ACL 允许、同一用户的 CMD/资源管理器能写，但只有特定程序的 FileStream 创建文件被拒**，这只能来自按进程或按映像生效的安全策略 / 过滤驱动，而不是 NTFS 权限。
+
 获取更多信息：
 
 - `logs\worker-*.log`（`%LOCALAPPDATA%\MediaSlim\logs`，或你的 `MEDIASLIM_DATA_DIR`）；
