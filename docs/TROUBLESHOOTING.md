@@ -45,8 +45,24 @@
    icacls "F:\迅雷下载\新建文件夹" /grant "%USERNAME%:(OI)(CI)M"
    ```
 
+   如果这是**从旧 Windows / 旧电脑接过来的非系统盘**，微软 Q&A 里的同类问题常见原因是 NTFS ACL 仍保存旧计算机或旧用户的 SID（即使“属性 → 安全”里看起来 Everyone 有权限）。此时先以管理员身份打开 CMD，只对这个目录取得所有权并授予当前用户完全控制（**不要把盘符 `F:` 本身当作路径**）：
+
+   ```cmd
+   takeown /F "F:\迅雷下载\新建文件夹" /R /D Y
+   icacls "F:\迅雷下载\新建文件夹" /grant "%USERDOMAIN%\%USERNAME%:(OI)(CI)F" /T
+   ```
+
+   也可以完全用界面完成：文件夹属性 → 安全 → 高级 → 所有者“更改”为当前用户 → 勾选替换所有子对象权限项 → 再编辑当前用户为“修改”。权限改完后用普通权限启动 MediaSlim 重跑预检。
+
 4. **隔离盘符 / 目录**：新建 `F:\MediaSlimTest`，再建 `C:\Users\<你的用户名>\Documents\MediaSlimTest`，各放一张图片分别预检。若 C: 可以而 F: 不行，问题在 F: 的卷或目录权限；若两者在资源管理器都能写、但 MediaSlim 都失败，重点看安全软件。
 5. Windows 文件夹属性里的“只读”复选框只是资源管理器的自定义标记，通常不阻止创建文件；这里的 `Access Denied` 需要看 ACL、卷是否只读、沙箱映射或安全策略。
+
+社区同症状资料：
+
+- [Microsoft Q&A：升级/换机后自己的文件 Access denied](https://learn.microsoft.com/en-us/answers/questions/807031/win-11-using-account-with-admin-privileges-but-get?orderby=oldest&page=1) —— 解释旧硬盘的 NTFS 权限对应旧计算机对象 / SID，需重置所有权与权限。
+- [Microsoft Q&A：Windows 11 非系统盘无法创建文件夹](https://learn.microsoft.com/zh-cn/answers/questions/4122320/win11?orderby=newest&page=1) —— 非系统盘常见 ACL 修复方式（`takeown` + `icacls` + 恢复继承）。
+- [Microsoft Learn：Use and configure Windows Sandbox](https://learn.microsoft.com/en-us/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-configure-using-wsb-file) —— `<ReadOnly>true</ReadOnly>` 会强制对映射文件夹只读；默认是 `false`。
+- [Microsoft Q&A：Controlled Folder Access 会静默拦截未授权应用](https://learn.microsoft.com/en-us/answers/questions/3866239/third-party-app-cannot-read-write-files-located-in?orderby=helpful&page=1) —— 即使用户是管理员也可能被拦截，需要在 Windows 安全中心允许应用。
 
 获取更多信息：
 
