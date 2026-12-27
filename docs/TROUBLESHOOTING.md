@@ -31,6 +31,23 @@
 - **不要以管理员身份运行**去读映射的网络盘：提升进程看不到普通会话的映射盘；请直接用 UNC 路径。
 - 第三方同步盘的“仅在线”占位文件可能被当作 reparse point 跳过。
 
+### 创建阶段 `Access Denied`（Win32 5 / HRESULT 0x80070005）怎么查
+
+如果错误发生在**创建阶段**，例如 `F:\迅雷下载\新建文件夹\.mediaslim.probe.<uuid>.tmp` 返回 `UnauthorizedAccessException: Access to the path ... is denied`，说明 Windows 在创建文件时拒绝了 Worker。中文路径不是原因（报错里的路径已经正确解析）。按以下顺序区分：
+
+1. **用同一个 Windows 账号在资源管理器里测试**：进入该文件夹，右键 → 新建 → 文本文档。
+   - 无法创建：目录 ACL、卷只读或安全策略在拒绝，不是 MediaSlim 误报；
+   - 可以创建但 MediaSlim 失败：优先看 Windows 安全中心的保护历史，确认受控文件夹访问 / 安全软件是否拦截了 `MediaSlim.Worker.exe`。
+2. **Windows Sandbox / 虚拟机**：宿主机磁盘（例如沙箱里的 `F:`）可能是只读映射。把媒体复制到沙箱本地可写目录再试（例如 `C:\Users\WDAGUtilityAccount\Desktop\Media`），或在 `.wsb` 的 `MappedFolder` 中把用于测试的文件夹设为 `<ReadOnly>false</ReadOnly>`。沙箱关闭后其中数据可能消失，不要在沙箱里处理唯一的副本。
+3. **普通 Windows 的目录权限**：在 CMD 运行 `icacls "F:\迅雷下载\新建文件夹"`，确认当前用户或其所在组有 `(M)` 或 `(F)`，而不只是 `(R)`。需要授权时，在文件夹属性 → 安全 → 编辑 → 选择当前用户 → 勾选“修改” → 应用。或只针对该目录运行（可能需要所有者 / 管理员权限）：
+
+   ```cmd
+   icacls "F:\迅雷下载\新建文件夹" /grant "%USERNAME%:(OI)(CI)M"
+   ```
+
+4. **隔离盘符 / 目录**：新建 `F:\MediaSlimTest`，再建 `C:\Users\<你的用户名>\Documents\MediaSlimTest`，各放一张图片分别预检。若 C: 可以而 F: 不行，问题在 F: 的卷或目录权限；若两者在资源管理器都能写、但 MediaSlim 都失败，重点看安全软件。
+5. Windows 文件夹属性里的“只读”复选框只是资源管理器的自定义标记，通常不阻止创建文件；这里的 `Access Denied` 需要看 ACL、卷是否只读、沙箱映射或安全策略。
+
 获取更多信息：
 
 - `logs\worker-*.log`（`%LOCALAPPDATA%\MediaSlim\logs`，或你的 `MEDIASLIM_DATA_DIR`）；
