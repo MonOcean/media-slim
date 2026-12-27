@@ -22,6 +22,14 @@
 
 预检会在所选源目录创建一个 `.mediaslim.probe.<uuid>.tmp`，依次 **创建 → 写入 → 删除 → 复核**；失败不会开始转换，任务回到 DRAFT，并给出阶段、路径和权限提示。这个探针是必要的：F5 临时输出替换、`.orig` 重命名和 F8 清理都需要对源目录有创建 / 写入 / 删除权限。
 
+如果 ACL 看起来正常、没有 Defender / 360 记录、也不是 Sandbox，先运行一次 [scripts/diagnose-windows-preflight.ps1](../scripts/diagnose-windows-preflight.ps1)（只读信息 + 创建并清理临时探针，不改媒体）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\diagnose-windows-preflight.ps1 -Path "F:\迅雷下载\新建文件夹"
+```
+
+它会输出当前用户 / 是否提权 / 完整性级别、`icacls` 与 `Get-Acl`、卷信息、`fltmc filters` 与 `fltmc instances -v F:`、卷上的非微软驱动，并对比 .NET `FileStream` 创建临时文件、普通文件名、创建目录和 `%TEMP%` 对照。报告保存在 `%TEMP%\MediaSlim-preflight-diagnostics-*.txt`，脱敏后贴到 issue 即可定位到底是 ACL、卷、过滤驱动还是 API。
+
 - **创建 / 写入阶段失败**：当前 Windows 用户缺少源目录的创建 / 写入权限；确认目录不是只读、不是 `C:\Windows` / `Program Files` 等受保护目录。即使能在资源管理器里读文件，也不代表能在该目录创建文件。无需管理员权限，关键是给**当前登录用户**授权。
 - **删除 / 验证阶段失败**：能创建但不能删除——通常是 NTFS / SMB 缺少“删除”或“修改 (Modify)”权限，或刚创建的临时文件被 Defender、Windows Search、OneDrive / Dropbox / 同步盘 / SMB 服务端杀毒短暂占用。探针会自动重试约 1 秒；仍失败时请给当前用户“修改”权限或稍后重试。群晖等 SMB 要同时检查共享权限与文件 ACL，且建议用 UNC 路径。
 - **Windows Defender 受控文件夹访问**：它可能在 Documents / Pictures / Desktop 等目录拦截未签名程序（即使资源管理器能写）。请在 Windows 安全中心 → 病毒和威胁防护 → 勒索软件防护 → 允许应用通过受控文件夹访问 中允许 `MediaSlim.Worker.exe`；企业 DLP / AppLocker / 安全软件也会造成同样现象。
