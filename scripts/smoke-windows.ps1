@@ -95,20 +95,69 @@ try {
     }
 
     # UIAutomation cannot see the text/buttons of this native Win32 MessageBox on the hosted
-    # runner. Verify our unique startup-failure title and dismiss it via WM_COMMAND/IDOK.
+    # runner. Read its static text and click its button through Win32 child-window APIs.
     if (-not ('MediaSlimSmokeNative' -as [type])) {
         Add-Type @'
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
 public static class MediaSlimSmokeNative
 {
-    [DllImport("user32.dll", SetLastError = true)]
-    public static extern bool PostMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+    private delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr lParam);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hWnd, StringBuilder name, int maxCount);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int maxCount);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, uint message, IntPtr wParam, IntPtr lParam);
+    private static List<string> _texts = new List<string>();
+    private static IntPtr _button = IntPtr.Zero;
+    private static string ClassName(IntPtr hWnd)
+    {
+        var name = new StringBuilder(128);
+        GetClassName(hWnd, name, name.Capacity);
+        return name.ToString();
+    }
+    private static bool CollectText(IntPtr hWnd, IntPtr lParam)
+    {
+        if (ClassName(hWnd) == "Static")
+        {
+            var text = new StringBuilder(4096);
+            GetWindowText(hWnd, text, text.Capacity);
+            _texts.Add(text.ToString());
+        }
+        return true;
+    }
+    private static bool FindButton(IntPtr hWnd, IntPtr lParam)
+    {
+        if (_button == IntPtr.Zero && ClassName(hWnd) == "Button") _button = hWnd;
+        return true;
+    }
+    public static string GetDialogText(IntPtr dialog)
+    {
+        _texts = new List<string>();
+        EnumChildWindows(dialog, CollectText, IntPtr.Zero);
+        return string.Join("\n", _texts);
+    }
+    public static bool ClickFirstButton(IntPtr dialog)
+    {
+        _button = IntPtr.Zero;
+        EnumChildWindows(dialog, FindButton, IntPtr.Zero);
+        if (_button == IntPtr.Zero) return false;
+        SendMessage(_button, 0x00F5, IntPtr.Zero, IntPtr.Zero); // BM_CLICK
+        return true;
+    }
 }
 '@
     }
-    if (-not [MediaSlimSmokeNative]::PostMessage($p2.MainWindowHandle, 0x0111, [IntPtr]1, [IntPtr]::Zero)) {
-        throw "Could not dismiss the startup-failure dialog by WM_COMMAND/IDOK."
+    $dialogText = [MediaSlimSmokeNative]::GetDialogText($p2.MainWindowHandle)
+    if ([string]::IsNullOrWhiteSpace($dialogText)) {
+        Write-Warning "Could not read text from the native startup-failure dialog; checking the title only."
+    }
+    elseif ($dialogText -notmatch '数据目录' -or $dialogText -notmatch 'MEDIASLIM_DATA_DIR') {
+        throw "Data-directory error dialog did not contain the expected message: $dialogText"
+    }
+    if (-not [MediaSlimSmokeNative]::ClickFirstButton($p2.MainWindowHandle)) {
+        throw "Data-directory error dialog has no Win32 button to dismiss."
     }
     if (-not $p2.WaitForExit(15000)) { throw "MediaSlim did not exit after dismissing the data-directory error dialog." }
     if ($p2.ExitCode -ne 1) { throw "MediaSlim exited with code $($p2.ExitCode) after a data-directory error; expected 1." }
