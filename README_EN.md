@@ -22,17 +22,17 @@ Collections keep growing, but disks do not. MediaSlim does not aim for the small
 
 ## Current status
 
-- **Version 0.3.0**: core rules, SQLite job store, scan/preflight, WebP image / HEVC video conversion, metadata verification, cleanup, journal recovery, duplicate analysis, reports, CLI, and local Web UI.
+- **Version 0.4.0**: core rules, SQLite job store, scan/preflight, WebP image / HEVC video conversion, metadata verification, cleanup, journal recovery, duplicate analysis, reports, CLI, and local Web UI.
 - Requires Python **3.11+**; external tools: ffmpeg / ffprobe / cwebp / ExifTool.
 - Built and smoke-tested locally as a PyInstaller `.app` on macOS arm64; Windows / Linux builds must be produced on those systems and are not signed/notarised yet.
 
 ## Download
 
-[v0.3.0 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.3.0):
+[v0.4.0 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.4.0):
 
-- `MediaSlim-0.3.0-windows-x64.zip`: Windows x64 portable package bundled with verified ffmpeg / ffprobe / no-WIC cwebp / ExifTool
-- `MediaSlim-0.3.0-linux-x64.tar.gz`: Linux x64 executable
-- `MediaSlim-0.3.0-macos-arm64.zip`: macOS arm64 `.app`
+- `MediaSlim-0.4.0-windows-x64.zip`: Windows x64 portable package bundled with verified ffmpeg / ffprobe / no-WIC cwebp / ExifTool
+- `MediaSlim-0.4.0-linux-x64.tar.gz`: Linux x64 executable
+- `MediaSlim-0.4.0-macos-arm64.zip`: macOS arm64 `.app`
 - `SHA256SUMS`: SHA-256 checksums for the three assets above
 
 On macOS / Linux, ffmpeg / ffprobe / cwebp / ExifTool must also be available on the system (the Windows package bundles them).

@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0 — 2026-12-29
+
+### Added
+
+- Native pywebview desktop client (`mediaslim-gui`) and faster conversion pipeline: thread-local persistent ExifTool sessions, merged single-call ffprobe metadata/first-frame probing, and parallel digest/metadata/probe work per file without lowering quality/CRF or concurrency safety.
+- WebP metadata pre-scan consent at preflight: WebP-incompatible fields (IPTC/Photoshop/File:Comment) must be explicitly allowed per job; unknown fields and other required metadata still fail or skip.
+- Sample comparison mode: top-5 images or one 1-minute video clip cached under the app data directory, with side-by-side comparison and parameter apply.
+- `quality-policy-v2` presets: `lossless` (visual lossless: WebP q95 / method 6, HEVC CRF 18 / slow), `general` (82/24), `low_quality` (75/27), `custom`. Removed legacy `recommended` / `high` / `smaller`.
+- Visual-lossless safeguards: skip JPEGs with estimated quality ≥ 90, HEVC/AV1/VP9 and high-bppf (≥ 0.15) videos; lossless WebP for PNG/BMP/TIFF with byte-for-byte pixel verification; preserve 10-bit/HDR colour metadata and copy audio with profile/bitrate verification.
+- Risk warnings in UI, preflight warnings, and CLI when a non-lossless preset is combined with deleting or trash cleanup.
+- Trash cleanup mode (`cleanup=trash`): successful originals move to a sibling `A-trash` directory preserving relative paths, never overwrite, record `trash_path`/`trashed_bytes`, release 0 bytes, and reconcile through F8 journals/recovery.
+- English README (`README_EN.md`) and a storage-saving section for digital hoarders.
+
+### Changed
+
+- `quality-policy-v2` replaces `quality-policy-v1` in reports/snapshots; v1 tier thresholds and 15%/20% low-gain gates remain unchanged.
+- `cleanup=trash` uses the same F8 verification gates as deletion and is supported by `retry-cleanup` and recovery.
+- Docs updated: `docs/QUALITY_POLICY_V2.md`, README (Chinese/English), ARCHITECTURE, DEVELOPMENT, AGENTS, CLAUDE.
+
+### Tests
+
+- **167 Python tests** covering presets/lossless skip rules, lossless WebP pixel verification, audio metadata strengthening, trash path/F8/recovery, and bilingual UI labels.
+
 ## 0.3.0 — 2026-12-28
 
 Python cross-platform implementation (replaces the legacy .NET/WPF line).

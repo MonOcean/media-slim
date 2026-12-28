@@ -293,7 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     v = sub.add_parser("version", help="显示版本")
     v.add_argument("--json", action="store_true")
-    v.set_defaults(func=lambda a: (print("MediaSlim Python 0.3.0 (quality-policy-v2)"), 0)[1])
+    v.set_defaults(func=lambda a: (print("MediaSlim Python 0.4.0 (quality-policy-v2)"), 0)[1])
 
     sc = sub.add_parser("scan", help="只读扫描")
     sc.add_argument("root")
