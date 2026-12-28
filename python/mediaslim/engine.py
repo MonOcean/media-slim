@@ -27,6 +27,7 @@ from .core.quality import (
     evaluate_video, meets_low_gain_threshold,
 )
 from .core.state_machine import determine_terminal
+from .filelock import acquire_job_lock
 from .probe import probe_root, result_to_dict
 from .scanner import scan_tree
 from .store import JobStore, utcnow
@@ -556,6 +557,12 @@ def _cleanup_phase(store: JobStore, fs, tools: ToolSet, job: dict) -> None:
 
 
 def run_job(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
+    """Run a job under a cross-process exclusive job lock."""
+    with acquire_job_lock(store.db_path, job_id):
+        return _run_job_locked(store, fs, tools, job_id)
+
+
+def _run_job_locked(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
     """Run all queued files in a job using a bounded scheduler, then finalize."""
     job = _current_job(store, job_id)
     if job["status"] in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):

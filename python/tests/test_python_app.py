@@ -241,3 +241,22 @@ def test_capability_selftests_pass_for_current_tools():
     from mediaslim.tool_selftests import validate_tools
     assert validate_tools(tools, "image") == []
     assert validate_tools(tools, "video") == []
+
+
+def test_second_worker_on_same_job_is_rejected_then_can_run_after_release(tmp_path):
+    tools = _tools_or_skip()
+    from mediaslim.filelock import JobLockError, acquire_job_lock
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    with acquire_job_lock(store.db_path, job["id"]):
+        with pytest.raises(JobLockError):
+            run_job(store, fs, tools, job["id"])
+        assert store.get_job(job["id"])["status"] == "READY"
+        assert (source / "photo.jpg").exists()
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"

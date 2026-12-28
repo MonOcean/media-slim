@@ -16,6 +16,7 @@ from ..app_paths import AppPaths
 from ..core.models import FileState, JobStatus
 from ..core.state_machine import file_state_label, job_status_label
 from ..engine import create_and_prepare, run_job, normalize_mode, normalize_cleanup, baseline_for
+from ..filelock import JobLockError
 from ..platforms import create_filesystem
 from ..store import JobStore, utcnow
 from ..tools import ToolSet, discover_tools
@@ -132,6 +133,10 @@ class Runtime:
     def _worker(self, job_id: str) -> None:
         try:
             run_job(self.store, self.fs, self.tools, job_id)
+        except JobLockError as exc:
+            # Another process already owns this job. Do not mark the job failed; return it
+            # to READY so the UI can show the lock message.
+            self.store.update_job(job_id, status="READY", error_message=str(exc))
         except Exception as exc:  # keep a failure visible in history instead of an unhandled thread
             self.store.update_job(job_id, status="FAILED", finished_at=utcnow(),
                                   error_message=f"运行失败：{exc}")
