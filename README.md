@@ -124,8 +124,9 @@ python3 -m pytest tests -q
 
 ### CI / 发布
 
-- `.github/workflows/python.yml`：push、PR、手动触发时在 Ubuntu / macOS / Windows 运行测试；Windows 通过 pinned no-WIC 工具包执行真实转换测试。
-- `.github/workflows/release.yml`：推送 `v*` tag 后先跑完整验证，再构建 Linux x64、macOS、Windows x64 的 PyInstaller 资产，上传 GitHub Release 与 `SHA256SUMS`。
+- `.github/workflows/python.yml`：push、PR、手动触发时在 Ubuntu / Windows 运行测试；Windows 通过 pinned no-WIC 工具包执行真实转换测试。
+- `.github/workflows/macos.yml`：GitHub macOS runner 容量不足时使用的手动 macOS arm64 测试工作流。
+- `.github/workflows/release.yml`：推送 `v*` tag 后先跑完整验证，再构建 Linux x64、Windows x64 的 PyInstaller 资产，上传 GitHub Release 与 `SHA256SUMS`。macOS arm64 包由本机 macOS 构建后附加到同一 Release。
 - Windows 发布包内含已校验的 ffmpeg / ffprobe / no-WIC cwebp / ExifTool；macOS / Linux 需要系统安装这些外部工具。
 
 ## 已知限制
