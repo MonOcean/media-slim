@@ -19,17 +19,32 @@ def _recover_commit(store: JobStore, fs, item: dict, journal: dict, payload: dic
     backup = payload.get("backup_path") if "backup_path" in payload else item.get("backup_path")
     out_size = journal.get("expected_output_size")
     out_digest = journal.get("expected_output_digest")
+    proof = store.get_metadata_check(item["id"])
+    proof_ok = bool(
+        proof and int(proof.get("passed") or 0) == 1
+        and (out_digest is None or proof.get("output_digest") == out_digest)
+        and (not item.get("source_digest") or proof.get("source_digest") == item.get("source_digest"))
+    )
     try:
-        if fs.exists(final) and (out_size is None or fs.entry(final).size == int(out_size)):
+        if (fs.exists(final) and (out_size is None or fs.entry(final).size == int(out_size))
+                and proof_ok):
             store.update_item(item["id"], state=FileState.COMMITTED.value, output_size=out_size,
                               output_digest=out_digest, error_code=None, error_message=None)
             return f"任务 {item['job_id']} 文件 {item['relative_path']}：提交已完成，补记 COMMITTED"
     except OSError:
         pass
 
-    # Not a completed commit. If the source was already moved to .orig, restore it.
+    # Not a completed commit (or no passed metadata proof). If the source was already
+    # moved to .orig, undo the same-name final so the backup can be restored in place.
     if backup and fs.exists(backup) and not fs.exists(item["original_path"]):
         try:
+            fs.rename_no_replace(backup, item["original_path"])
+        except OSError:
+            pass
+    elif (backup and fs.exists(backup) and fs.exists(final)
+          and path_policy.paths_equal(final, item["original_path"])):
+        try:
+            fs.delete_file(final)
             fs.rename_no_replace(backup, item["original_path"])
         except OSError:
             pass
@@ -107,8 +122,10 @@ def recover_incomplete(store: JobStore, fs) -> list[str]:
             elif journal["op"] == "cleanup":
                 messages.append(_recover_cleanup(store, fs, item, payload))
         except Exception as exc:
+            # Keep the intent when reconciliation itself raised; clearing it here would
+            # erase the only durable evidence for the next recovery attempt.
             messages.append(f"任务 {item['job_id']} 恢复异常：{exc}")
-        finally:
+        else:
             store.clear_journal(journal["item_id"])
 
     # Jobs without an active worker but stuck in a non-terminal "running" state.

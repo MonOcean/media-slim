@@ -77,6 +77,7 @@ def test_commit_journal_with_completed_output_is_recorded_as_committed(tmp_path)
     final = tmp_path / "a.webp"
     final.write_bytes(b"output")
     item = _add_item(store, job, original, final, state="COMMITTING")
+    store.save_metadata_check(item["id"], passed=True, output_digest="d")
     store.save_journal(item["id"], "commit", "F5_INTENT", original.stat().st_size,
                        original.stat().st_mtime_ns, 6, "d",
                        {"original_path": str(original), "final_output_path": str(final),
@@ -86,6 +87,28 @@ def test_commit_journal_with_completed_output_is_recorded_as_committed(tmp_path)
     assert it["state"] == "COMMITTED"
     assert it["output_size"] == 6
     assert store.get_journals() == []
+
+
+def test_commit_journal_without_metadata_proof_rolls_back_same_name_video(tmp_path):
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "clip.mp4"
+    backup = tmp_path / "clip.orig.mp4"
+    original.write_bytes(b"NEW-OUTPUT-BYTES")
+    backup.write_bytes(b"SOURCE-ORIGINAL-VIDEO-BYTES")
+    item = _add_item(store, job, original, original, backup, state="COMMITTING")
+    store.save_journal(item["id"], "commit", "F5_INTENT", backup.stat().st_size,
+                       backup.stat().st_mtime_ns, original.stat().st_size, "new-digest",
+                       {"original_path": str(original), "final_output_path": str(original),
+                        "backup_path": str(backup), "temp_path": str(tmp_path / ".mediaslim.tmp.tmp")})
+    messages = recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert it["state"] == "FAILED"
+    assert it["error_code"] == ErrorCodes.INTERRUPTED_ROLLED_BACK
+    assert original.read_bytes() == b"SOURCE-ORIGINAL-VIDEO-BYTES"
+    assert not backup.exists()
+    assert store.get_journals() == []
+    assert any("源文件保留" in m for m in messages)
 
 
 def test_commit_journal_rolls_back_backup_to_original_when_final_missing(tmp_path):

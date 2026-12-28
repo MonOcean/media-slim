@@ -9,7 +9,7 @@ Python cross-platform main implementation.
 - New Python 3.11+ package (`python/mediaslim`) replacing the .NET/WPF main line: pure quality/path/state/metadata core, SQLite `jobs-python.db` store, scan/preflight, image WebP + video HEVC pipeline, reports, journal recovery, and CLI.
 - Cross-platform filesystem adapters (Windows / macOS / POSIX) behind one port; real root write/delete probe instead of OS-specific .NET file calls.
 - Local Flask web UI: New task, Current task, History, Duplicate analysis. Preview → preflight → start, progress, per-file states, pause/resume/cancel, batch `run-jobs`.
-- Journal intents persisted before F5 commit and F8 delete; crash recovery reconciles completed commits/cleanups and restores source backups when needed; never starts a new delete automatically.
+- Journal intents persisted before F5 commit and F8 delete; crash recovery reconciles completed commits/cleanups and restores source backups when needed; forward-recovery of a commit requires a passed metadata proof, otherwise same-name backups are rolled back; recovery never starts a new delete automatically.
 - Per-job `manifest.json` + `manifest.csv` reports; real cwebp EXIF/XMP and ffmpeg 10-bit HDR HEVC capability self-tests.
 - F8 re-verifies the persisted metadata-check record plus source/output digests and re-hashes both files before deleting. `retry-cleanup` retries only CLEANUP_FAILED items of an uncancelled PARTIAL job without re-encoding.
 - Per-root `file-fp.db` feature catalog, read-only exact/image/video duplicate candidate analysis, JSON/CSV export, and a Duplicates tab. Child roots reuse admitted fingerprint rows from ancestor databases.
@@ -23,7 +23,7 @@ Python cross-platform main implementation.
 
 ### Tests
 
-- **116 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).
+- **117 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).
 
 ## 0.2.2 — 2026-12-27
 
