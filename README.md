@@ -12,6 +12,17 @@ Windows、macOS、Linux 共用同一套核心逻辑；Windows 属性、macOS 路
 - 支持 Python **3.11+**；需要 ffmpeg / ffprobe / cwebp / ExifTool。
 - 本机 macOS arm64 已用 PyInstaller 构建并实跑 `.app`；Windows / Linux 需在对应系统各自构建，尚未签名/公证。
 
+## 下载
+
+[v0.3.0 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.3.0)：
+
+- `MediaSlim-0.3.0-windows-x64.zip`：Windows x64 便携包，内含校验过的 ffmpeg / ffprobe / no-WIC cwebp / ExifTool
+- `MediaSlim-0.3.0-linux-x64.tar.gz`：Linux x64 可执行文件
+- `MediaSlim-0.3.0-macos-arm64.zip`：macOS arm64 `.app`
+- `SHA256SUMS`：以上三个资产的 SHA-256
+
+macOS / Linux 还需在系统中提供 ffmpeg / ffprobe / cwebp / ExifTool（Windows 包已内置）。
+
 ## 从源码运行
 
 ```bash
