@@ -1,0 +1,65 @@
+from __future__ import annotations
+
+import sys
+
+import pytest
+
+from mediaslim.platforms import create_filesystem
+from mediaslim.platforms.macos import MacFilesystem
+from mediaslim.platforms.posix import PosixFilesystem
+from mediaslim.platforms.windows import WindowsFilesystem
+from mediaslim.ports import Entry, Filesystem
+
+
+def test_platform_factory_selects_matching_adapter():
+    fs = create_filesystem()
+    assert isinstance(fs, Filesystem)
+    if sys.platform == "win32":
+        assert isinstance(fs, WindowsFilesystem) and fs.id == "windows"
+    elif sys.platform == "darwin":
+        assert isinstance(fs, MacFilesystem) and fs.id == "macos"
+    else:
+        assert isinstance(fs, PosixFilesystem) and fs.id == "posix"
+
+
+def test_posix_is_case_sensitive_while_mac_and_windows_keys_casefold():
+    posix = PosixFilesystem()
+    assert posix.path_key("/tmp/Foo") != posix.path_key("/tmp/foo")
+    assert MacFilesystem().path_key("/tmp/Foo") == MacFilesystem().path_key("/tmp/foo")
+    win = WindowsFilesystem()
+    assert win.path_key("C:\\Temp\\A\\File.JPG") == win.path_key("c:/temp/a/file.jpg")
+
+
+def test_windows_attributes_mark_hidden_and_system_entries():
+    base = dict(path="/x/secret.txt", name="secret.txt", is_dir=False, is_symlink=False,
+                is_reparse=False, size=1, mtime_ns=0)
+    win = WindowsFilesystem()
+    assert win.is_hidden(Entry(**base, attributes=0)) is False
+    assert win.is_hidden(Entry(**base, attributes=0x2)) is True
+    assert win.is_hidden(Entry(**base, attributes=0x4)) is True
+    assert win.is_hidden(Entry(**{**base, "name": ".dotfile"}, attributes=0)) is True
+    assert win.is_link_or_reparse(Entry(**base, attributes=0x400)) is True
+
+
+def test_mac_hidden_flag_is_read_from_attributes():
+    base = dict(path="/x/secret", name="secret", is_dir=False, is_symlink=False,
+                is_reparse=False, size=1, mtime_ns=0)
+    assert MacFilesystem().is_hidden(Entry(**base, attributes=0x8000)) is True
+    assert MacFilesystem().is_hidden(Entry(**base, attributes=0)) is False
+
+
+def test_platform_filesystem_rename_never_overwrites(tmp_path):
+    fs = create_filesystem()
+    a = tmp_path / "a.bin"
+    b = tmp_path / "b.bin"
+    c = tmp_path / "c.bin"
+    a.write_bytes(b"AAA")
+    b.write_bytes(b"BBB")
+    with pytest.raises(FileExistsError):
+        fs.rename_no_replace(str(a), str(b))
+    assert a.read_bytes() == b"AAA" and b.read_bytes() == b"BBB"
+    fs.rename_no_replace(str(a), str(c))
+    assert not a.exists() and c.read_bytes() == b"AAA"
+    with pytest.raises(FileExistsError):
+        fs.write_new_file(str(c), b"replacement")
+    assert c.read_bytes() == b"AAA"

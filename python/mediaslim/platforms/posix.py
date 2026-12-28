@@ -83,8 +83,10 @@ class PosixFilesystem:
     def write_new_file(self, path: str, data: bytes) -> None:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
         fd = -1
+        created = False
         try:
             fd = os.open(path, flags, 0o600)
+            created = True
             view = memoryview(data)
             while view:
                 written = os.write(fd, view)
@@ -97,10 +99,14 @@ class PosixFilesystem:
                     fd = -1
                 except OSError:
                     pass
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+            # Only remove the file if this call created it. If O_EXCL failed because
+            # the target already existed, an unconditional unlink would destroy the
+            # pre-existing file (e.g. a collision/temp-name probe target).
+            if created:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
             raise
         finally:
             if fd >= 0:

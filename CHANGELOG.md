@@ -17,9 +17,13 @@ Python cross-platform main implementation.
 - PyInstaller build script; macOS arm64 one-file `.app` built and smoke-tested, including a full prepare → convert → report run.
 - README/DEVELOPMENT switched to the Python implementation; old .NET/WPF remains temporarily as a migration reference.
 
+### Fixed
+
+- `Filesystem.write_new_file()` no longer unlinks a pre-existing target when `O_EXCL` fails; the probe cleanup also only touches files it created. Found by the new platform adapter contract tests.
+
 ### Tests
 
-- **110 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).
+- **116 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).
 
 ## 0.2.2 — 2026-12-27
 

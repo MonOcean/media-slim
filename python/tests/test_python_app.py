@@ -90,6 +90,25 @@ def test_probe_root_reports_delete_stage_when_delete_fails(tmp_path, monkeypatch
     assert "删除" in result.message
 
 
+def test_probe_collision_never_deletes_a_preexisting_file(tmp_path, monkeypatch):
+    import types
+    import mediaslim.probe as probe_module
+    fs = create_filesystem()
+    root = tmp_path / "media"
+    root.mkdir()
+    existing = root / ".mediaslim.probe.fixed.tmp"
+    existing.write_bytes(b"precious")
+    monkeypatch.setattr(probe_module.uuid, "uuid4", lambda: types.SimpleNamespace(hex="fixed"))
+
+    def collide(path, data):
+        raise FileExistsError(17, "File exists", path)
+
+    monkeypatch.setattr(fs, "write_new_file", collide)
+    result = probe_root(fs, str(root))
+    assert not result.succeeded and result.stage == "create-write"
+    assert existing.read_bytes() == b"precious", "probe collision must not delete the existing file"
+
+
 def test_image_job_with_after_cleanup_completes_and_deletes_source(tmp_path):
     tools = _tools_or_skip()
     source = tmp_path / "src"

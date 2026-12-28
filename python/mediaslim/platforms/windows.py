@@ -67,7 +67,7 @@ class WindowsFilesystem(PosixFilesystem):
         )
 
     def is_link_or_reparse(self, entry: Entry) -> bool:
-        return entry.is_symlink or entry.is_reparse
+        return entry.is_symlink or entry.is_reparse or bool(entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT)
 
     def rename_no_replace(self, src: str, dst: str) -> None:
         # On Windows os.rename refuses an existing destination (unlike POSIX rename).

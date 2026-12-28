@@ -18,12 +18,14 @@ _STAGE_HINT = {
 def probe_root(fs: Filesystem, root: str, *, retries: int = 4) -> RootProbeResult:
     path = os.path.join(root, f".mediaslim.probe.{uuid.uuid4().hex}.tmp")
     stage = "create-write"
+    created = False
     last_exc: OSError | None = None
     try:
         fs.write_new_file(path, b"MS")
     except OSError as exc:
         last_exc = exc
     else:
+        created = True
         stage = "delete-verify"
         for attempt in range(retries):
             try:
@@ -44,7 +46,7 @@ def probe_root(fs: Filesystem, root: str, *, retries: int = 4) -> RootProbeResul
     # cleanup best effort
     leftover = False
     remove_exc = None
-    if last_exc is not None:
+    if last_exc is not None and created:
         for _ in range(3):
             try:
                 if fs.exists(path):
