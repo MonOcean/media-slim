@@ -53,7 +53,7 @@ export MEDIASLIM_PERL=/usr/bin/perl
 
 - **核心**：质量阈值 / 有效参数 / 空间估算、路径与清理目标、终态规则、图片/视频元数据比较
 - **适配**：`Filesystem` 端口、Windows/macOS/POSIX 的隐藏/大小写/路径语义、探针失败阶段
-- **引擎**：图片与视频转换、低收益跳过、元数据预扫与任务级许可、F4/F8 安全门、目标冲突、源变更、三种清理策略、报告、暂停/继续、ExifTool 常驻会话与合并 ffprobe
+- **引擎**：图片与视频转换、低收益跳过、元数据预扫与任务级许可、F4/F8 安全门、目标冲突、源变更、四种清理策略（含回收站）、报告、暂停/继续、ExifTool 常驻会话与合并 ffprobe
 - **恢复**：F5 提交 intent、F8 清理 intent、目标仍在时永不自动删除、补记只记一次
 - **并发**：单任务并发、多任务 `run-jobs`、job 锁
 - **试样与客户端**：图片 top5 / 视频 1 分钟试样缓存与 API、候选选择与路径防护、pywebview 窗口入口 mock 测试
@@ -85,4 +85,4 @@ Python 任务库：`jobs-python.db`。报告：`reports/<job>/manifest.{json,csv
 - Windows 真机长路径、SMB 断线、文件占用、托盘/通知未验收；当前没有托盘或系统通知。
 - 视频硬件编码未启用；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等安全跳过。
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；仍未与转换 lineage 回填联动。
-- `quality-policy-v1` 阈值尚未用大量真实相机样本校准。
+- `quality-policy-v2` 阈值尚未用大量真实相机样本校准。

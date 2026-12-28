@@ -63,3 +63,33 @@ def test_probe_video_keeps_hdr_side_data_when_audio_is_first_stream(tmp_path):
     assert video.has_mastering_display_metadata is True
     assert video.has_content_light_level is True
     assert video.is_hdr is True
+
+
+def test_jpeg_quality_estimation_from_quantization_tables():
+    import io
+    from PIL import Image
+    from mediaslim.mediaprobe import (
+        estimate_jpeg_quality_from_quantization, probe_image_info,
+    )
+    im = Image.new("RGB", (32, 32), (120, 130, 140))
+    for quality in (50, 75, 90, 95):
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=quality)
+        with Image.open(io.BytesIO(buf.getvalue())) as decoded:
+            est = estimate_jpeg_quality_from_quantization(decoded.quantization)
+        assert est is not None and abs(est - quality) <= 1
+    assert estimate_jpeg_quality_from_quantization(None) is None
+    assert estimate_jpeg_quality_from_quantization({}) is None
+    import tempfile, os
+    fd, path = tempfile.mkstemp(suffix=".jpg")
+    try:
+        os.close(fd)
+        im.save(path, format="JPEG", quality=80)
+        info = probe_image_info(path)
+        assert info.width == 32 and info.height == 32 and info.mode == "RGB"
+        assert info.jpeg_quality is not None and abs(info.jpeg_quality - 80) <= 2
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass

@@ -1,10 +1,24 @@
 # MediaSlim
 
+[English](README_EN.md) | 简体中文
+
 **本地图片 / 视频压缩工具（Python 3.11+）。** 选一个目录，把图片压成 WebP、视频压成 HEVC MP4；逐文件校验，只在转换成功且复核通过后按所选策略清理源文件。完全在本机运行，不需要账号，不上传文件。
 
 Windows、macOS、Linux 共用同一套核心逻辑；Windows 属性、macOS 路径特性和 POSIX 权限等系统差异收在独立适配层里。
 
-> **开始前请读**：默认策略会在转换并校验成功后**删除源文件**，不经过回收站，无法撤销。第一次使用请选择“仅转换，保留源文件”，或先备份。
+## 为仓鼠党省空间：在视觉无损的前提下追求更低存储
+
+收藏的图片和视频越攒越多，硬盘却不会变大。MediaSlim 不追求“压到最糊”，而是希望在**人眼不易察觉损失**的前提下尽量多省一点空间——让仓鼠党不必在“删原档”和“留着大文件”之间二选一。
+
+- `lossless`（视觉无损）预设使用更严格的编码参数：WebP quality 95 / method 6，HEVC CRF 18 / x265 slow。
+- 对“已经很好的源”不折腾：估算 quality ≥ 90 的 JPEG、已是 HEVC/AV1/VP9 或视频流码率很高（bppf ≥ 0.15）的视频直接跳过，保留原件，避免二次编码越转越差。
+- PNG/BMP/TIFF 这类无损图源用 WebP 无损编码，并在提交前逐字节校验解码像素；能省空间就省，不能省或模式不支持就跳过。
+- 视频保留 HDR / 10-bit 色彩参数与高质量音频流（音频流复制，并校验 profile 与码率），不为了省空间牺牲画质素材的色彩和声音。
+- 视觉无损是工程目标而非数学无损：图片节省不足 15%、视频不足 20% 不提交；对不可替代的原档，可配合“保留源文件”或“移入回收站”策略使用。
+
+> 真正的数据无损方案（如 JPEG XL 无损重压缩）尚未内置；当前视频仍是有损 HEVC 重编码，只是参数更严格，且已足够好的源会被跳过。
+
+> **开始前请读**：默认策略会在转换并校验成功后**永久删除源文件**，不经过系统回收站，无法撤销。也可以选择“转换结束后移入回收站”（移入同级 `分析目录-trash`，清空后仍不可恢复），或“仅转换，保留源文件”。第一次使用建议先选“仅转换，保留源文件”或先备份。
 
 ## 当前状态
 
@@ -82,29 +96,30 @@ python3 scripts/build_python_app.py --console    # 保留终端日志，便于�
 - 只有转换、元数据复核、提交都成功的文件才能进入清理队列。
 - 失败、跳过、低收益、元数据不匹配、目标已存在的文件都会保留原件。
 - 预检列出 WebP 无法保留的字段；仅当任务级明确许可时忽略预扫列出的字段，其他必需元数据仍严格校验并记录被忽略字段；不许可时这些文件单独跳过。
-- 删除不经过回收站，MediaSlim 无法撤销。
+- 默认清理策略直接删除源文件，不经过回收站，MediaSlim 无法撤销；`trash` 策略会把成功项原档移入同级 `分析目录-trash`（不立即释放空间，工具不自动清空）。
 - 有失败项时其他成功项仍可能被清理，任务终态为 `PARTIAL`，并明确标示失败原件保留。
 - 同名视频（`clip.mp4`）会先把源文件改名为 `clip.orig.mp4`，新输出占用 `clip.mp4`，清理时只删除 `.orig` 备份。
 - 每个 job 有跨进程独占锁；同一 job 不会被两个 worker 同时处理。
 
-三种清理策略：
+四种清理策略：
 
 | 策略 | 行为 |
 |---|---|
-| 转换结束后统一清理（默认） | 所有转换结束后，才逐个复核并清理成功项 |
-| 成功后立即清理 | 每个文件校验并提交成功后立即进入清理队列 |
+| 转换结束后统一清理（默认） | 所有转换结束后，才逐个复核并清理成功项（删除） |
+| 成功后立即清理 | 每个文件校验并提交成功后立即进入清理队列（删除） |
+| 转换结束后移入回收站 | 成功项原档移入同级 `分析目录-trash`，保持相对路径；冲突不覆盖并保留原档；不立即释放空间 |
 | 仅转换，保留源文件 | 不删除任何源文件 |
 
 ## 质量预设
 
-| 预设 | 图片 quality | 视频 CRF / x265 preset |
+| 预设 | 图片 quality / cwebp | 视频 CRF / x265 preset |
 |---|---:|---|
-| `recommended`（默认） | 82 | 24 / medium |
-| `high` | 88 | 21 / slow |
-| `smaller` | 75 | 27 / medium |
-| `custom` | 0–100 | 0–51 / medium |
+| `lossless`（视觉无损） | 95 / `-m 6` | 18 / slow |
+| `general`（一般，默认） | 82 / `-m 4` | 24 / medium |
+| `low_quality`（低质转化） | 75 / `-m 4` | 27 / medium |
+| `custom` | 0–100 / `-m 4` | 0–51 / medium |
 
-源质量自适应默认开启：低质量的原档会适当提高画质下限，但永远不会低于你设置的基线。图片节省不足 15%、视频不足 20% 会跳过并保留原文件。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
+“无损”定义为视觉无损：估算 quality ≥ 90 的高质量 JPEG 跳过；PNG/BMP/TIFF 用 WebP 无损编码并逐字节校验像素；已是 HEVC/AV1/VP9 或高码率（bppf ≥ 0.15）的视频跳过；HDR/10-bit 色彩参数与音频流复制保留。选择非无损预设且清理策略会删除/移动原档时，界面与预检会显示风险提醒。源质量自适应默认开启：低质量的原档会适当提高画质下限，但永远不会低于你设置的基线。图片节省不足 15%、视频不足 20% 会跳过并保留原文件。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
 
 ## 命令行与数据
 
@@ -116,6 +131,7 @@ python3 -m mediaslim metadata-policy <jobId> --allow
 python3 -m mediaslim metadata-policy <jobId> --deny
 python3 -m mediaslim run-job <jobId>
 python3 -m mediaslim convert "D:\Photos" --mode image --cleanup after --concurrency 4
+python3 -m mediaslim convert "D:\Photos" --mode image --cleanup trash --preset lossless
 python3 -m mediaslim run-jobs <jobId1> <jobId2> --parallel 2
 python3 -m mediaslim extract "D:\Photos" --mode both
 python3 -m mediaslim duplicates "D:\Photos" --threshold 8 --out report
@@ -142,7 +158,7 @@ python3 -m mediaslim retry-cleanup <jobId>
 python3 -m pytest tests -q
 ```
 
-当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检、Web API、试样模式、元数据预扫许可与 pywebview 客户端入口，共 **143** 个测试。测试只用系统临时目录与合成样本。
+当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检、Web API、试样模式、元数据预扫许可与 pywebview 客户端入口，共 **167** 个测试。测试只用系统临时目录与合成样本。
 
 ### CI / 发布
 
@@ -157,7 +173,7 @@ python3 -m pytest tests -q
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；但仍未与转换 lineage 回填联动。
 - 未启用硬件编码；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等会安全跳过。
 - Windows 真机验证、长路径、SMB 断线、托盘/通知等跨平台场景仍需补充。
-- `quality-policy-v1` 的阈值仍是最初经验值，未用大量真实设备样本校准。
+- `quality-policy-v2` 的阈值与 lossless 跳过线（JPEG 估算 quality 90、视频 bppf 0.15）仍是最初经验值，未用大量真实设备样本校准。
 
 ## 许可证
 

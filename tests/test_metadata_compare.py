@@ -708,3 +708,27 @@ def test_ignored_fields_are_skipped_but_other_required_fields_still_fail():
                           ignored_fields=["IPTC:Keywords", "Photoshop:XResolution"]).changed_fields == ["IFD0:Make"]
     # 只忽略列出的字段，其他 unsupported 字段仍失败
     assert not compare_images(source, output, ignored_fields=["IPTC:Keywords"]).passed
+
+
+def test_audio_profile_and_bitrate_are_compared():
+    def probe(profile="LC", bit_rate=192000):
+        return VideoProbe(
+            duration_seconds=1.0,
+            video_streams=[VideoStreamInfo(width=100, height=100, average_frame_rate=25)],
+            audio_streams=[AudioStreamInfo(
+                index=1, codec_name="aac", channels=2, sample_rate=48000,
+                profile=profile, bit_rate=bit_rate,
+            )],
+        )
+
+    assert compare_videos(probe(), probe()).passed
+    changed_profile = compare_videos(probe(), probe(profile="HE-AAC"))
+    assert not changed_profile.passed and "audio[0].profile" in changed_profile.changed_fields
+    changed_rate = compare_videos(probe(), probe(bit_rate=160000))
+    assert not changed_rate.passed and "audio[0].bitRate" in changed_rate.changed_fields
+    assert compare_videos(probe(), probe(bit_rate=193000)).passed
+    # Missing output audio metadata when source has it must fail closed.
+    missing = probe()
+    missing.audio_streams[0].bit_rate = None
+    missing.audio_streams[0].profile = ""
+    assert not compare_videos(probe(), missing).passed

@@ -38,7 +38,8 @@ def write_report(store: JobStore, job_id: str) -> str:
             "output_size": it.get("output_size"), "output_digest": it.get("output_digest"),
             "error_code": it.get("error_code"), "error_message": it.get("error_message"),
             "ignored_fields": ignored,
-            "released_bytes": it["released_bytes"], "updated_at": it["updated_at"],
+            "released_bytes": it["released_bytes"], "trash_path": it.get("trash_path"),
+            "updated_at": it["updated_at"],
         })
     manifest = {
         "schema": "mediaslim-manifest-python-1",
@@ -61,7 +62,7 @@ def write_report(store: JobStore, job_id: str) -> str:
     csv_path = os.path.join(report_dir, "manifest.csv")
     columns = [
         "relative_path", "kind", "source_size", "output_size", "state", "released_bytes",
-        "error_code", "error_message", "source_tier", "effective_params_json",
+        "trash_path", "error_code", "error_message", "source_tier", "effective_params_json",
         "ignored_fields", "original_path", "final_output_path", "cleanup_target_path",
     ]
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:

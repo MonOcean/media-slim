@@ -1,8 +1,10 @@
-"""Port of ``src/MediaSlim.Core/QualityPolicy.cs`` (quality-policy-v1).
+"""Port of ``src/MediaSlim.Core/QualityPolicy.cs`` (quality-policy-v2).
 
 Thresholds, precedence, strict less-than comparisons and the "adaptive may only
-raise quality" rule are reproduced exactly.  The public API is snake_case, with
-PascalCase names exposed on :class:`QualityPolicy` for parity with the C# code.
+raise quality" rule are reproduced exactly.  v2 adds the user-facing preset table
+(``lossless`` / ``general`` / ``low_quality`` / ``custom``) and the visual-lossless
+skip thresholds without changing the v1 tier rules.  The public API is snake_case,
+with PascalCase names exposed on :class:`QualityPolicy` for parity with the C# code.
 """
 
 from __future__ import annotations
@@ -25,10 +27,32 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v1"
+VERSION = "quality-policy-v2"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
+DEFAULT_PRESET = "general"
+
+#: User-facing presets. ``None`` means the caller must pass an explicit baseline.
+PRESET_BASELINES: dict[str, dict[str, int | None]] = {
+    "lossless": {"image": 95, "video": 18},
+    "general": {"image": 82, "video": 24},
+    "low_quality": {"image": 75, "video": 27},
+    "custom": {"image": None, "video": None},
+}
+
+LOSSLESS_IMAGE_QUALITY = 95
+LOSSLESS_VIDEO_CRF = 18
+LOSSLESS_SKIP_JPEG_QUALITY = 90
+LOSSLESS_SKIP_VIDEO_BPPF = 0.15
+
+#: 8-bit Pillow modes that cwebp can encode losslessly to WebP without dropping
+#: channels or precision. 16-bit, CMYK and other modes are skipped by the caller.
+LOSSLESS_IMAGE_MODES = frozenset({"1", "L", "LA", "P", "PA", "RGB", "RGBA"})
+
+#: Source video codecs already using a high-efficiency codec; the lossless preset
+#: skips these instead of re-encoding to HEVC.
+LOSSLESS_SKIP_VIDEO_CODECS = frozenset({"hevc", "av1", "vp9"})
 
 KIB = 1024.0
 MIB = 1024.0 * 1024.0
@@ -62,6 +86,52 @@ SIGNAL_SMALL_PIXEL_COUNT = "SMALL_VIDEO_PIXEL_COUNT"
 SIGNAL_LOW_VIDEO_BITRATE = "LOW_VIDEO_BITRATE"
 SIGNAL_TOTAL_UPPER_BOUND = "TOTAL_BITRATE_UPPER_BOUND"
 SIGNAL_APPROXIMATE = "APPROXIMATE_VIDEO_BITRATE"
+
+
+def is_lossless_preset(preset: str | None) -> bool:
+    return str(preset or "").strip().lower() == "lossless"
+
+
+def preset_baseline(mode: MediaMode | str, preset: str) -> int | None:
+    """Return the configured baseline for a preset, or None for custom/unknown."""
+    key = "image" if _coerce_mode(mode) is MediaMode.IMAGE else "video"
+    entry = PRESET_BASELINES.get(str(preset or "").strip().lower())
+    return None if entry is None else entry.get(key)
+
+
+def image_lossless_skip_reason(kind: str, estimated_jpeg_quality: int | None) -> str | None:
+    """Return ``SOURCE_ALREADY_GOOD`` when a JPEG source is already high quality."""
+    if str(kind or "").upper() != "JPEG":
+        return None
+    if estimated_jpeg_quality is not None and estimated_jpeg_quality >= LOSSLESS_SKIP_JPEG_QUALITY:
+        return "SOURCE_ALREADY_GOOD"
+    return None
+
+
+def video_lossless_skip_reason(
+    codec_name: str,
+    pixel_format: str,
+    bit_depth: int,
+    bppf: float | None,
+    bppf_can_prove_quality: bool,
+) -> str | None:
+    """Return a stable skip code when a video source must not be re-encoded.
+
+    ``bppf_can_prove_quality`` is False for container-total upper bounds: a high
+    total bitrate cannot prove the video stream itself is already high quality.
+    """
+    if str(codec_name or "").strip().lower() in LOSSLESS_SKIP_VIDEO_CODECS:
+        return "ALREADY_EFFICIENT"
+    pix = str(pixel_format or "").lower()
+    if "420" not in pix or int(bit_depth or 0) > 10:
+        return "LOSSLESS_UNSUPPORTED"
+    if (
+        bppf is not None
+        and bppf_can_prove_quality
+        and float(bppf) >= LOSSLESS_SKIP_VIDEO_BPPF
+    ):
+        return "SOURCE_ALREADY_GOOD"
+    return None
 
 
 def _format_number(value: float) -> str:
@@ -470,6 +540,8 @@ def create_snapshot() -> QualityPolicySnapshot:
             "video.veryLowMaxBppf": VERY_LOW_MAX_BPPF,
             "video.lowMaxBppf": LOW_MAX_BPPF,
             "video.lowGainMinSavingRatio": VIDEO_LOW_GAIN_THRESHOLD,
+            "lossless.skipJpegQuality": LOSSLESS_SKIP_JPEG_QUALITY,
+            "lossless.skipVideoBppf": LOSSLESS_SKIP_VIDEO_BPPF,
         },
         image_floors={
             "very_low": VERY_LOW_IMAGE_QUALITY_FLOOR,
@@ -478,6 +550,10 @@ def create_snapshot() -> QualityPolicySnapshot:
         video_caps={
             "very_low": VERY_LOW_VIDEO_CRF_CAP,
             "low": LOW_VIDEO_CRF_CAP,
+        },
+        presets={
+            name: {"image": values["image"], "video": values["video"]}
+            for name, values in PRESET_BASELINES.items()
         },
         notes=(
             "Threshold conditions are strict less-than comparisons. Image size/bpp signals "
@@ -583,6 +659,16 @@ class QualityPolicy:
     LowImageQualityFloor = LOW_IMAGE_QUALITY_FLOOR
     VeryLowVideoCrfCap = VERY_LOW_VIDEO_CRF_CAP
     LowVideoCrfCap = LOW_VIDEO_CRF_CAP
+    DefaultPreset = DEFAULT_PRESET
+    Presets = PRESET_BASELINES
+    LosslessImageQuality = LOSSLESS_IMAGE_QUALITY
+    LosslessVideoCrf = LOSSLESS_VIDEO_CRF
+    LosslessSkipJpegQuality = LOSSLESS_SKIP_JPEG_QUALITY
+    LosslessSkipVideoBppf = LOSSLESS_SKIP_VIDEO_BPPF
+    IsLosslessPreset = staticmethod(is_lossless_preset)
+    PresetBaseline = staticmethod(preset_baseline)
+    is_lossless_preset = staticmethod(is_lossless_preset)
+    preset_baseline = staticmethod(preset_baseline)
     ImageLowGainThreshold = IMAGE_LOW_GAIN_THRESHOLD
     VideoLowGainThreshold = VIDEO_LOW_GAIN_THRESHOLD
     SignalSmallJpeg = SIGNAL_SMALL_JPEG
@@ -640,6 +726,18 @@ __all__ = [
     "VERSION",
     "DEFAULT_IMAGE_QUALITY",
     "DEFAULT_VIDEO_CRF",
+    "DEFAULT_PRESET",
+    "PRESET_BASELINES",
+    "LOSSLESS_IMAGE_QUALITY",
+    "LOSSLESS_VIDEO_CRF",
+    "LOSSLESS_SKIP_JPEG_QUALITY",
+    "LOSSLESS_SKIP_VIDEO_BPPF",
+    "LOSSLESS_IMAGE_MODES",
+    "LOSSLESS_SKIP_VIDEO_CODECS",
+    "is_lossless_preset",
+    "preset_baseline",
+    "image_lossless_skip_reason",
+    "video_lossless_skip_reason",
     "KIB",
     "MIB",
     "VERY_LOW_MAX_JPEG_BYTES",

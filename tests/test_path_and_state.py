@@ -423,3 +423,41 @@ def test_state_predicates_labels_and_cancel_rules():
     assert JobStateRules.MayScheduleCleanup(
         FileState.COMMITTED, CleanupMode.ON_COMMIT
     )
+
+
+def test_trash_root_and_destination_policy():
+    from mediaslim.core.path_policy import (
+        get_trash_destination,
+        get_trash_root,
+        trash_relative_path,
+    )
+    assert get_trash_root("/data/media/A") == "/data/media/A-trash"
+    assert get_trash_root("C:/Pics/A") == "C:/Pics/A-trash"
+    assert get_trash_root("/") is None
+    assert get_trash_root("C:/") is None
+    assert get_trash_destination("/data/media/A", "sub/photo.jpg") == "/data/media/A-trash/sub/photo.jpg"
+    assert get_trash_destination("/data/media/A", "clip.orig.mp4") == "/data/media/A-trash/clip.orig.mp4"
+    for bad in ("", "/abs.jpg", "../escape.jpg", "a/../../b.jpg", "a//b.jpg"):
+        with pytest.raises(ValueError):
+            get_trash_destination("/data/media/A", bad)
+    with pytest.raises(ValueError):
+        get_trash_destination("/", "a.jpg")
+    assert trash_relative_path("/data/media/A", "/data/media/A/sub/a.jpg") == "sub/a.jpg"
+    assert trash_relative_path("/data/media/A", "/data/media/A/clip.orig.mp4") == "clip.orig.mp4"
+    with pytest.raises(ValueError):
+        trash_relative_path("/data/media/A", "/data/media/B/a.jpg")
+
+
+def test_trash_directory_name_is_excluded():
+    assert is_excluded_directory_name("A-trash") is True
+    assert is_excluded_directory_name("A-TRASH") is True
+
+
+def test_trash_cleanup_mode_copy_and_button():
+    from mediaslim.core.path_policy import CleanupMode
+    assert CleanupMode.TRASH.value == "TRASH"
+    assert cleanup_mode_name(CleanupMode.TRASH) == "转换结束后移入回收站"
+    assert "回收站" in cleanup_mode_description(CleanupMode.TRASH)
+    assert "不会立即释放" in cleanup_mode_description(CleanupMode.TRASH)
+    assert start_button_text(CleanupMode.TRASH) == "开始转换并移入回收站"
+    assert may_schedule_cleanup(FileState.COMMITTED, CleanupMode.TRASH) is True

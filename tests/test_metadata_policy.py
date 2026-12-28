@@ -29,7 +29,7 @@ def test_store_migrates_old_database_and_persists_metadata_policy(tmp_path):
     """)
     conn.close()
     store = JobStore(str(db))
-    job = store.create_job(str(tmp_path), "image", "keep", "recommended", 82, True, False, 2,
+    job = store.create_job(str(tmp_path), "image", "keep", "general", 82, True, False, 2,
                            allow_metadata_loss=True)
     assert store.get_job(job["id"])["allow_metadata_loss"] == 1
     store.add_items(job["id"], [{
@@ -78,7 +78,7 @@ def test_preflight_lists_unsupported_and_default_skips_only_bad_file(tmp_path):
     _make_jpeg(tools, str(good)); _make_jpeg(tools, str(bad)); _add_iptc(tools, bad)
     store, _ = _store(tmp_path); fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     pre = json.loads(job["preflight_json"])
     assert pre["passed"] is True
     assert pre["metadata_unsupported_count"] == 1
@@ -99,7 +99,7 @@ def test_allow_metadata_loss_converts_and_reports_ignored_fields(tmp_path):
     bad = source / "bad.jpg"; _make_jpeg(tools, str(bad)); _add_iptc(tools, bad)
     store, _ = _store(tmp_path); fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     set_metadata_policy(store, job["id"], True)
     assert json.loads(store.get_job(job["id"])["preflight_json"])["allow_metadata_loss"] is True
     out = run_job(store, fs, tools, job["id"])
@@ -121,7 +121,7 @@ def test_allow_metadata_loss_rejects_new_unapproved_fields(tmp_path):
     photo = source / "photo.jpg"; _make_jpeg(tools, str(photo))
     store, _ = _store(tmp_path); fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     _add_iptc(tools, photo)
     item = store.get_items(job["id"])[0]
     st = fs.entry(str(photo))
@@ -141,7 +141,7 @@ def test_allow_metadata_loss_still_fails_other_metadata_mismatch(tmp_path, monke
     photo = source / "photo.jpg"; _make_jpeg(tools, str(photo)); _add_iptc(tools, photo)
     store, _ = _store(tmp_path); fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     set_metadata_policy(store, job["id"], True)
     monkeypatch.setattr(eng, "compare_images",
                         lambda a, b, ignored_fields=None: MetadataComparisonResult(False, ["IFD0:Make"], []))
@@ -157,7 +157,7 @@ def test_metadata_policy_only_allowed_before_run(tmp_path):
     source = tmp_path / "src"; source.mkdir(); _make_jpeg(tools, str(source / "a.jpg"))
     store, _ = _store(tmp_path); fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     store.update_job(job["id"], status="RUNNING")
     with pytest.raises(ValueError):
         set_metadata_policy(store, job["id"], True)
@@ -169,7 +169,7 @@ def test_cli_metadata_policy_toggle(tmp_path):
     source = tmp_path / "src"; source.mkdir(); _make_jpeg(tools, str(source / "a.jpg"))
     store, paths = _store(tmp_path); fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     assert cli.main(["--data-dir", str(paths.root), "metadata-policy", job["id"], "--allow"]) == 0
     assert store.get_job(job["id"])["allow_metadata_loss"] == 1
     assert cli.main(["--data-dir", str(paths.root), "metadata-policy", job["id"], "--deny"]) == 0

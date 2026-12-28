@@ -470,6 +470,14 @@ def compare_videos(source: VideoProbe, output: VideoProbe) -> MetadataComparison
         require(f"audio[{i}].codec", a.codec_name == b.codec_name)
         require(f"audio[{i}].channels", a.channels == b.channels)
         require(f"audio[{i}].sampleRate", a.sample_rate == b.sample_rate)
+        if a.profile:
+            require(f"audio[{i}].profile", a.profile == b.profile)
+        if a.bit_rate:
+            tolerance = max(1, int(a.bit_rate * 0.01))
+            require(
+                f"audio[{i}].bitRate",
+                b.bit_rate is not None and abs(int(a.bit_rate) - int(b.bit_rate)) <= tolerance,
+            )
         _compare_tags(
             f"audio[{i}].tags", a.tags, b.tags, TECHNICAL_STREAM_TAGS, missing, changed
         )

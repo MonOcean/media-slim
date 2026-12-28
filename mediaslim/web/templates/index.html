@@ -88,6 +88,14 @@
               </span>
             </label>
             <label class="cleanup-option">
+              <input type="radio" name="cleanup" value="trash">
+              <span class="radio-dot"></span>
+              <span class="cleanup-text">
+                <strong>转换结束后移入回收站 <em>可恢复</em></strong>
+                <small>成功项原档移入同级目录“分析目录-trash”（保持相对路径）；清空回收站前仍占用磁盘空间，冲突时不覆盖并保留原档。</small>
+              </span>
+            </label>
+            <label class="cleanup-option">
               <input type="radio" name="cleanup" value="keep">
               <span class="radio-dot"></span>
               <span class="cleanup-text">
@@ -96,16 +104,16 @@
               </span>
             </label>
           </div>
-          <p class="hint warning-hint">清理不经过回收站，删除后无法由 MediaSlim 恢复。</p>
+          <p class="hint warning-hint" id="cleanupRiskHint">清理不经过回收站，删除后无法由 MediaSlim 恢复。</p>
         </div>
 
         <details class="advanced">
           <summary>高级选项 <span>质量、并发、特征</span></summary>
           <div class="advanced-body">
             <div class="preset-row" id="presetGroup" role="group" aria-label="质量预设">
-              <button type="button" class="preset-btn is-active" data-preset="recommended">推荐<small>均衡</small></button>
-              <button type="button" class="preset-btn" data-preset="high">高质量<small>更大</small></button>
-              <button type="button" class="preset-btn" data-preset="smaller">更小<small>省空间</small></button>
+              <button type="button" class="preset-btn" data-preset="lossless">无损<small>视觉无损</small></button>
+              <button type="button" class="preset-btn is-active" data-preset="general">一般<small>均衡</small></button>
+              <button type="button" class="preset-btn" data-preset="low_quality">低质转化<small>省空间</small></button>
               <button type="button" class="preset-btn" data-preset="custom">自定义<small>手动</small></button>
             </div>
             <div class="mini-grid">

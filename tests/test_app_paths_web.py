@@ -61,7 +61,7 @@ def test_web_prepare_returns_preflight_without_starting_conversion(tmp_path):
     client = create_app(paths).test_client()
     r = client.post("/api/prepare", json={
         "root_path": str(src), "mode": "image", "cleanup": "keep",
-        "preset": "recommended", "adaptive": True, "extract": False, "concurrency": 2,
+        "preset": "general", "adaptive": True, "extract": False, "concurrency": 2,
     })
     assert r.status_code == 200, r.get_data(as_text=True)[:500]
     d = r.get_json()
@@ -81,7 +81,7 @@ def test_web_metadata_policy_endpoint_updates_job(tmp_path):
     client = create_app(paths).test_client()
     r = client.post("/api/prepare", json={
         "root_path": str(src), "mode": "image", "cleanup": "keep",
-        "preset": "recommended", "adaptive": True, "extract": False, "concurrency": 1,
+        "preset": "general", "adaptive": True, "extract": False, "concurrency": 1,
         "allow_metadata_loss": False,
     })
     assert r.status_code == 200
@@ -106,7 +106,7 @@ def test_web_sample_api_creates_and_serves_samples(tmp_path):
     paths = AppPaths(str(tmp_path / "data")); paths.ensure()
     client = create_app(paths).test_client()
     r = client.post("/api/samples", json={
-        "root_path": str(src), "mode": "image", "preset": "recommended",
+        "root_path": str(src), "mode": "image", "preset": "general",
         "baseline": 82, "adaptive": True,
     })
     assert r.status_code == 200, r.get_data(as_text=True)[:500]
@@ -121,3 +121,30 @@ def test_web_sample_api_creates_and_serves_samples(tmp_path):
     r = client.get(f"/api/samples/{sample['id']}/file/..%2Foutside")
     assert r.status_code == 404
     assert (src / "photo.jpg").exists() and not list(src.glob("*.webp"))
+
+
+def test_web_ui_contains_new_presets_and_trash_option_and_trash_labels(tmp_path):
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    app = create_app(paths)
+    client = app.test_client()
+    html = client.get("/").get_data(as_text=True)
+    for text in ("无损", "一般", "低质转化", "移入回收站", "cleanupRiskHint"):
+        assert text in html
+
+    from mediaslim.store import JobStore
+    store = JobStore(paths.jobs_db)
+    root = tmp_path / "A"
+    root.mkdir()
+    job = store.create_job(str(root), "image", "trash", "general", 82, True, False, 1)
+    store.add_items(job["id"], [{
+        "relative_path": "photo.jpg", "original_path": str(root / "photo.jpg"),
+        "final_output_path": str(root / "photo.webp"), "backup_path": None,
+        "cleanup_target_path": str(root / "photo.jpg"), "kind": "JPEG",
+        "source_size": 10, "source_mtime_ns": 1,
+    }])
+    item = store.get_items(job["id"])[0]
+    store.update_item(item["id"], state="CLEANED", trash_path=str(tmp_path / "A-trash" / "photo.jpg"))
+    d = client.get(f"/api/jobs/{job['id']}").get_json()
+    assert d["job"]["cleanup_label"] == "转换结束后移入回收站"
+    assert d["items"][0]["state_label"] == "已移入回收站"

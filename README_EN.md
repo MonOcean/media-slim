@@ -1,0 +1,180 @@
+# MediaSlim
+
+[简体中文](README.md) | English
+
+**Local image / video compression tool (Python 3.11+).** Pick a directory, convert images to WebP and videos to HEVC MP4, verify every file, and clean up sources with the selected cleanup policy only after conversion and verification succeed. Everything runs locally: no account, no uploads.
+
+Windows, macOS, and Linux share the same core logic; platform differences such as Windows attributes, macOS path semantics, and POSIX permissions live behind dedicated adapters.
+
+## Less storage for digital hoarders: visual lossless first
+
+Collections keep growing, but disks do not. MediaSlim does not aim for the smallest, blurriest file; it aims to save as much space as possible **without losses the human eye is likely to notice**, so digital hoarders do not have to choose between deleting originals and keeping huge files.
+
+- The `lossless` (visually lossless) preset uses stricter encoding parameters: WebP quality 95 / method 6, HEVC CRF 18 / x265 slow.
+- Sources that are already good are left alone: JPEGs with estimated quality ≥ 90, videos already encoded as HEVC/AV1/VP9, and high-bitrate videos (stream bppf ≥ 0.15) are skipped and kept untouched, avoiding generation loss.
+- Lossless sources such as PNG/BMP/TIFF are encoded to lossless WebP and verified byte-for-byte against the decoded source pixels before commit; if there is no useful saving or the mode is unsupported, the file is skipped.
+- Videos keep HDR / 10-bit colour metadata and high-quality audio streams (audio is copied and its profile and bitrate are verified), so saving space does not sacrifice colour or sound.
+- “Visually lossless” is an engineering goal, not mathematical losslessness: images saving less than 15% and videos saving less than 20% are not committed. For irreplaceable originals, use the “keep source” or “move to trash” policy.
+
+> True data-lossless options (such as JPEG XL lossless JPEG recompression) are not built in yet. Videos are still lossy HEVC re-encodes with stricter parameters and quick skipping of sources that are already good.
+
+> **Read before starting**: the default policy **permanently deletes source files** after conversion and verification succeeds; deleted files do not go to the system trash and cannot be undone. You can instead choose “move originals to trash after conversion” (a sibling `directory-trash` folder; still irreversible once emptied) or “convert only, keep source files”. For a first run, choose “keep source files” or make a backup.
+
+## Current status
+
+- **Version 0.3.0**: core rules, SQLite job store, scan/preflight, WebP image / HEVC video conversion, metadata verification, cleanup, journal recovery, duplicate analysis, reports, CLI, and local Web UI.
+- Requires Python **3.11+**; external tools: ffmpeg / ffprobe / cwebp / ExifTool.
+- Built and smoke-tested locally as a PyInstaller `.app` on macOS arm64; Windows / Linux builds must be produced on those systems and are not signed/notarised yet.
+
+## Download
+
+[v0.3.0 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.3.0):
+
+- `MediaSlim-0.3.0-windows-x64.zip`: Windows x64 portable package bundled with verified ffmpeg / ffprobe / no-WIC cwebp / ExifTool
+- `MediaSlim-0.3.0-linux-x64.tar.gz`: Linux x64 executable
+- `MediaSlim-0.3.0-macos-arm64.zip`: macOS arm64 `.app`
+- `SHA256SUMS`: SHA-256 checksums for the three assets above
+
+On macOS / Linux, ffmpeg / ffprobe / cwebp / ExifTool must also be available on the system (the Windows package bundles them).
+
+## Run from source
+
+```bash
+# 1. Install Python dependencies
+python3 -m pip install -e .
+
+# 2. Check external tools
+python3 -m mediaslim tools
+
+# 3. Launch the native client window (pywebview, no browser tab)
+python3 -m mediaslim-gui
+
+# Browser UI remains available for development/troubleshooting
+python3 -m mediaslim ui
+```
+
+`python3 -m mediaslim-gui` (or `python3 -m mediaslim.gui`) opens a standalone pywebview window instead of the system browser; it needs the platform WebView runtime (WKWebView on macOS, WebView2 on Windows, WebKitGTK/Qt libraries on Linux). `mediaslim ui` is kept as the browser/development entry and serves `http://127.0.0.1:8765/`; occupied ports fall forward automatically. `--no-browser` skips opening a browser and `--port` selects a port.
+
+External tool requirements:
+
+- `ffmpeg` and `ffprobe` in the same directory (`libx265` required; 10-bit HEVC decoding must work)
+- `cwebp` (Windows must use a **no-WIC** build, otherwise EXIF/XMP is lost)
+- `ExifTool` (`exiftool.exe` on Windows; on Unix a Perl script plus `perl`)
+
+Tool lookup order: `MEDIASLIM_TOOL_DIR` → `tools/` next to the executable → project `.tools/bin` → `PATH`. Individual overrides: `MEDIASLIM_FFMPEG`, `MEDIASLIM_FFPROBE`, `MEDIASLIM_CWEBP`, `MEDIASLIM_EXIFTOOL`, `MEDIASLIM_PERL`. Preflight runs real self-tests for cwebp metadata round-tripping and ffmpeg HDR10 10-bit HEVC encode/decode.
+
+## Build a standalone app
+
+```bash
+python3 -m pip install pyinstaller
+python3 scripts/build_python_app.py              # console-less desktop app
+python3 scripts/build_python_app.py --console    # keep terminal logs for diagnostics
+```
+
+Output goes to `artifacts/<platform>-<arch>/`: `MediaSlim.app` on macOS, `MediaSlim.exe` on Windows, an executable on Linux. Builds must run on the target OS; PyInstaller cannot cross-compile. The standalone app opens the local UI on launch and creates the job database in the platform data directory. Code signing, notarisation, and installers for Windows/macOS are not finished yet.
+
+## UI
+
+The local UI has four pages:
+
+| Page | Purpose |
+|---|---|
+| New job | Pick directory, image/video mode, cleanup policy, quality preset; scan and preflight |
+| Current job | Progress, converted / skipped / failed, bytes actually freed, per-file state; pause / resume / cancel |
+| History | Reopen past jobs; run multiple ready/paused jobs in parallel |
+| Duplicate analysis | Extract fingerprints, read-only exact/similar candidate analysis, JSON/CSV results |
+
+The main flow has three steps: **choose directory → scan and preflight → start conversion**. Preflight shows candidates, estimated space, blocking reasons, and the selected cleanup policy. It only creates and immediately removes a probe file in the source root; it never converts or deletes media.
+
+The new-job page offers **sample comparison**: up to the 5 largest images, or the 1 largest video with a 1-minute clip (or the whole file if shorter). Outputs live only in the app data directory `samples/`; source files are untouched and no formal output is occupied. Compare side-by-side, adjust preset, quality/CRF, and source-quality adaptation, then apply to the job form.
+
+Preflight lists WebP-incompatible metadata fields per file: if allowed, those fields are ignored and the file is converted (ignored fields are recorded in `metadata_checks` and reports); otherwise those files are skipped individually and other files proceed. There is no per-file approval during a run.
+
+## Safety rules
+
+- Only the cleanup step (F8) deletes source files (or moves them to trash under the `trash` policy); **final outputs are never cleanup targets**.
+- Only files whose conversion, metadata verification, and commit all succeed enter the cleanup queue.
+- Failed, skipped, low-gain, metadata-mismatched, or target-exists files keep their originals.
+- Preflight lists fields WebP cannot preserve; only when explicitly allowed at job level are pre-scanned fields ignored. Other required metadata is still strictly verified and ignored fields are recorded. Without permission those files are skipped individually.
+- The default policy deletes source files directly, not via the system trash, and MediaSlim cannot undo it; the `trash` policy moves originals into a sibling `directory-trash` folder (disk space is not freed immediately and the tool never empties it automatically).
+- If some files fail, other successful files may still be cleaned; the job ends as `PARTIAL` and makes clear that failed originals were kept.
+- Same-name videos (`clip.mp4`) first rename the source to `clip.orig.mp4`; the new output takes `clip.mp4`, and cleanup only handles the `.orig` backup.
+- Each job has a cross-process exclusive lock; the same job is never processed by two workers at once.
+
+Four cleanup policies:
+
+| Policy | Behaviour |
+|---|---|
+| Delete after conversion (default) | After all conversions finish, verify and clean up successful items one by one (delete) |
+| Delete on commit | Each file enters cleanup immediately after verification and commit succeed (delete) |
+| Move to trash after conversion | Successful originals move to sibling `directory-trash`, preserving relative paths; conflicts never overwrite and keep the original; disk space is not freed immediately |
+| Convert only, keep sources | No source files are deleted |
+
+## Quality presets
+
+| Preset | Image quality / cwebp | Video CRF / x265 preset |
+|---|---:|---|
+| `lossless` (visually lossless) | 95 / `-m 6` | 18 / slow |
+| `general` (default) | 82 / `-m 4` | 24 / medium |
+| `low_quality` | 75 / `-m 4` | 27 / medium |
+| `custom` | 0–100 / `-m 4` | 0–51 / medium |
+
+“Lossless” means visually lossless: JPEGs with estimated quality ≥ 90 are skipped; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; videos already HEVC/AV1/VP9 or with high bitrate (bppf ≥ 0.15) are skipped; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning. Source-quality adaptation is enabled by default: low-quality originals get a higher quality floor but never below your baseline. Images saving less than 15% and videos saving less than 20% are skipped and keep the original. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
+
+## CLI and data
+
+```bash
+python3 -m mediaslim scan "D:\Photos" --mode image
+python3 -m mediaslim prepare "D:\Photos" --mode image --cleanup keep
+python3 -m mediaslim prepare "D:\Photos" --mode image --allow-metadata-loss
+python3 -m mediaslim metadata-policy <jobId> --allow
+python3 -m mediaslim metadata-policy <jobId> --deny
+python3 -m mediaslim run-job <jobId>
+python3 -m mediaslim convert "D:\Photos" --mode image --cleanup after --concurrency 4
+python3 -m mediaslim convert "D:\Photos" --mode image --cleanup trash --preset lossless
+python3 -m mediaslim run-jobs <jobId1> <jobId2> --parallel 2
+python3 -m mediaslim extract "D:\Photos" --mode both
+python3 -m mediaslim duplicates "D:\Photos" --threshold 8 --out report
+python3 -m mediaslim recover
+python3 -m mediaslim retry-cleanup <jobId>
+```
+
+- `--concurrency N`: per-job file concurrency (1–16, default 2)
+- `--parallel N`: number of jobs `run-jobs` runs at once (1–16, default 2)
+- `--data-dir DIR`: override data directory
+- `--json`: machine-readable output
+
+Default data directories:
+
+- Windows: `%LOCALAPPDATA%\MediaSlim\`
+- macOS: `~/Library/Application Support/MediaSlim/`
+- Linux: `$XDG_DATA_HOME/MediaSlim/` or `~/.local/share/MediaSlim/`
+
+The job database is `jobs-python.db`; reports are written to `reports/<jobId>/manifest.json` and `manifest.csv`. The source-directory fingerprint database is `file-fp.db` (written only by fingerprint extraction; duplicate analysis is read-only). Sample cache lives in the app data directory `samples/` and is cleaned at startup; it never writes to source directories.
+
+## Tests and development
+
+```bash
+python3 -m pytest tests -q
+```
+
+The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **167** tests. Tests use only temporary system directories and synthetic samples.
+
+### CI / releases
+
+- `.github/workflows/python.yml`: runs tests on Ubuntu / Windows for push, PR, and manual triggers; Windows runs real conversion tests with a pinned no-WIC tool package.
+- `.github/workflows/macos.yml`: manual macOS arm64 test workflow used when GitHub macOS runner capacity is unavailable.
+- `.github/workflows/release.yml`: after a `v*` tag is pushed, runs full verification, builds Linux x64 and Windows x64 PyInstaller assets, and uploads the GitHub Release and `SHA256SUMS`. The macOS arm64 package is built locally and attached to the same release.
+- The Windows release bundles verified ffmpeg / ffprobe / no-WIC cwebp / ExifTool; macOS / Linux need those external tools installed.
+
+## Known limitations
+
+- Standalone builds, pywebview native windows, and installers for Windows / Linux are not yet validated; macOS arm64 has been built and smoke-tested locally.
+- Subdirectory fingerprint extraction reuses verified rows from a parent `file-fp.db`; conversion lineage backfill is still not wired in.
+- Hardware encoding is not enabled; VFR, multiple video streams, attachments/data streams, and non-`mov_text` subtitles are safely skipped.
+- Real Windows validation, long paths, SMB disconnects, tray/notifications, and similar cross-platform scenarios still need coverage.
+- The `quality-policy-v2` thresholds and lossless skip lines (JPEG estimated quality 90, video bppf 0.15) are still initial empirical values, not calibrated on a large real-device sample set.
+
+## License
+
+Code in this repository is under the [MIT License](LICENSE). Third-party components such as ffmpeg/x265, libwebp, ExifTool, SQLite, Flask, and Pillow have their own licenses; see [THIRD_PARTY.md](THIRD_PARTY.md).

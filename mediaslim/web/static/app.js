@@ -6,9 +6,9 @@
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 
   const PRESETS = {
-    recommended: { image: 82, video: 24 },
-    high: { image: 88, video: 21 },
-    smaller: { image: 75, video: 27 },
+    lossless: { image: 95, video: 18 },
+    general: { image: 82, video: 24 },
+    low_quality: { image: 75, video: 27 },
     custom: { image: null, video: null },
   };
   const ACTIVE = new Set(["RUNNING", "CLEANING"]);
@@ -16,7 +16,7 @@
   const S = {
     view: "new",
     mode: "image",
-    preset: "recommended",
+    preset: "general",
     busy: false,
     jobs: [],
     newDetail: null,
@@ -112,7 +112,10 @@
     });
     $$("#modeGroup .seg").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
     $$("#presetGroup .preset-btn").forEach((b) => b.addEventListener("click", () => setPreset(b.dataset.preset)));
-    $$("#cleanupGroup .cleanup-option input").forEach((i) => i.addEventListener("change", () => invalidatePrepared()));
+    $$("#cleanupGroup .cleanup-option input").forEach((i) => i.addEventListener("change", () => {
+      updateRiskHint();
+      invalidatePrepared();
+    }));
     $("#dupPick").addEventListener("click", async () => {
       try {
         const r = await fetchJSON("/api/pick-folder");
@@ -177,16 +180,44 @@
 
   function updateModeCopy() {
     // Preset copy stays intentionally short; baseline numbers make the tradeoff concrete.
-    const labels = { recommended: "推荐", high: "高质量", smaller: "更小", custom: "自定义" };
+    const labels = { lossless: "无损", general: "一般", low_quality: "低质转化", custom: "自定义" };
     $$("#presetGroup .preset-btn").forEach((b) => {
       const p = b.dataset.preset;
       const n = PRESETS[p][S.mode];
       if (n != null) b.title = labels[p] + "：" + (S.mode === "image" ? "quality " : "CRF ") + n;
     });
+    updateRiskHint();
+  }
+
+  function currentCleanup() {
+    return (document.querySelector("input[name=cleanup]:checked") || {}).value || "after";
+  }
+
+  function updateRiskHint() {
+    const el = $("#cleanupRiskHint");
+    if (!el) return;
+    const cleanup = currentCleanup();
+    const lossless = S.preset === "lossless";
+    let text = "";
+    if (cleanup === "trash") {
+      text = lossless
+        ? "回收站模式：成功项原档会移入同级“分析目录-trash”（保持相对路径），清空回收站前仍占用磁盘空间。"
+        : "当前不是无损预设：重新编码可能造成画质下降；原档将移入同级“分析目录-trash”回收站，清空后不可恢复。";
+    } else if (cleanup === "keep") {
+      text = lossless
+        ? "无损预设是视觉无损而非数据无损；当前保留原档，不会删除源文件。"
+        : "当前不是无损预设：重新编码可能造成画质下降；当前保留原档，不会删除源文件。";
+    } else {
+      text = lossless
+        ? "清理会永久删除成功项原档，删除后无法由 MediaSlim 恢复。"
+        : "当前不是无损预设：重新编码可能造成不可逆画质下降；清理会永久删除原档，删除后无法恢复。";
+    }
+    el.textContent = text;
+    el.classList.toggle("is-risk", !lossless && cleanup !== "keep");
   }
 
   function setPreset(preset) {
-    S.preset = PRESETS[preset] ? preset : "recommended";
+    S.preset = PRESETS[preset] ? preset : "general";
     $$("#presetGroup .preset-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.preset === S.preset));
     if (S.preset !== "custom") {
       $("#baseline").value = PRESETS[S.preset][S.mode];
@@ -212,7 +243,7 @@
     return {
       root_path: $("#rootPath").value.trim(),
       mode: S.mode,
-      cleanup: (document.querySelector("input[name=cleanup]:checked") || {}).value || "after",
+      cleanup: currentCleanup(),
       preset: S.preset,
       baseline: Number($("#baseline").value),
       adaptive: $("#adaptive").checked,
@@ -317,7 +348,10 @@
       html += "<ul class=\"reason-list\">" + reasons.map((r) => "<li>✗ " + esc(r) + "</li>").join("") + "</ul>";
     }
     if (warnings.length) {
-      html += "<ul class=\"reason-list warn\" style=\"margin-top:10px\">" + warnings.slice(0, 5).map((w) => "<li>· " + esc(w) + "</li>").join("") + "</ul>";
+      html += "<ul class=\"reason-list warn\" style=\"margin-top:10px\">" + warnings.slice(0, 8).map((w) => "<li>· " + esc(w) + "</li>").join("") + "</ul>";
+    }
+    if (pf.preset_risk_warning) {
+      html += "<div class=\"panel-box\" style=\"background:var(--danger-soft);border-color:#f1c7be\"><h3>原档删除风险提醒</h3><p>" + esc(pf.preset_risk_warning) + "</p></div>";
     }
     const metaCount = Number(pf.metadata_unsupported_count || 0);
     if (metaCount > 0) {
@@ -339,8 +373,13 @@
       html += "<p class=\"hint\">不勾选时，这些文件会被单独跳过并保留源文件；其余文件照常处理。运行过程中不再询问。</p></div>";
     }
     if (passed) {
+      const startHint = pf.cleanup === "keep"
+        ? "开始后仅生成压缩输出，不会删除源文件。"
+        : (pf.cleanup === "trash"
+          ? "开始后会把成功项原档移入回收站；清空回收站前仍占用磁盘空间，清空后不可恢复。"
+          : "开始后按所选清理策略执行；清理删除不可恢复。");
       html += "<div class=\"preflight-actions\"><button class=\"btn primary\" type=\"button\" data-action=\"start-prepared\" data-job-id=\"" + esc(j.id) + "\">" + esc(pf.start_button_text || "开始转换") + " →</button></div>";
-      html += "<p class=\"hint center\" style=\"margin-top:12px\">开始后按所选清理策略执行；清理删除不可恢复。</p>";
+      html += "<p class=\"hint center\" style=\"margin-top:12px\">" + esc(startHint) + "</p>";
     } else {
       html += "<p class=\"hint\" style=\"margin-top:14px\">修正上面的阻断原因后，再点左侧“扫描并预检”。</p>";
     }
@@ -523,8 +562,8 @@
       '<div class="sample-head-actions"><button class="btn quiet sm" id="sampleCloseBtn" type="button">收起</button></div></div>';
     html += '<div class="sample-controls">';
     html += '<div class="preset-row" id="samplePresetGroup" role="group" aria-label="试样质量预设">';
-    ["recommended", "high", "smaller", "custom"].forEach((name) => {
-      const labels = { recommended: "推荐", high: "高质量", smaller: "更小", custom: "自定义" };
+    ["lossless", "general", "low_quality", "custom"].forEach((name) => {
+      const labels = { lossless: "无损", general: "一般", low_quality: "低质转化", custom: "自定义" };
       html += '<button type="button" class="preset-btn' + (p.preset === name ? " is-active" : "") +
         '" data-sample-preset="' + name + '">' + labels[name] + '</button>';
     });
@@ -679,7 +718,7 @@
     html += '<span class="spacer"></span><button class="btn quiet sm" type="button" data-action="new-task">＋ 新建任务</button>';
     html += '</div>';
     if (j.error_message) html += '<div class="panel-box" style="background:var(--danger-soft);border-color:#f1c7be"><h3>错误</h3><p style="word-break:break-word">' + esc(j.error_message) + '</p></div>';
-    html += '<div class="panel-box"><h3>' + esc(j.cleanup_label || "清理策略") + '</h3><p>' + esc(j.cleanup === "keep" ? "只转换，不删除任何源文件。" : (j.cleanup === "oncommit" ? "每个文件转换、校验、提交成功后立即进入清理。" : "转换结束后统一清理成功项；失败与跳过项保留。")) + '</p></div>';
+    html += '<div class="panel-box"><h3>' + esc(j.cleanup_label || "清理策略") + '</h3><p>' + esc(j.cleanup === "keep" ? "只转换，不删除任何源文件。" : (j.cleanup === "oncommit" ? "每个文件转换、校验、提交成功后立即进入清理。" : (j.cleanup === "trash" ? "转换结束后把成功项原档移入同级“分析目录-trash”，不立即释放空间；失败与跳过项保留。" : "转换结束后统一清理成功项；失败与跳过项保留。"))) + '</p></div>';
     if (items.length) {
       const shown = items.slice(0, 200);
       html += '<table class="file-table"><thead><tr><th>文件</th><th>状态</th></tr></thead><tbody>';
@@ -888,7 +927,7 @@
     initialPreflightHTML = $("#preflightPanel").innerHTML;
     bindGlobalEvents();
     setMode("image");
-    setPreset("recommended");
+    setPreset("general");
     updateModeCopy();
     try {
       const r = await fetchJSON("/api/bootstrap");

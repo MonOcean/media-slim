@@ -102,7 +102,9 @@ def cmd_run(args) -> int:
         _json({"job": out, "counts": counts})
     else:
         print(f"任务 {out['id']}：{out['status']}")
-        print(f"已转换 {counts['converted']}，已清理 {counts['cleaned']}，跳过 {counts['skipped']}，失败 {counts['failed']}，释放 {counts['released_bytes']} 字节")
+        trashed = counts.get("trashed_bytes", 0)
+        suffix = f"，移入回收站 {trashed} 字节" if trashed else ""
+        print(f"已转换 {counts['converted']}，已清理 {counts['cleaned']}，跳过 {counts['skipped']}，失败 {counts['failed']}，释放 {counts['released_bytes']} 字节{suffix}")
     return 0 if out["status"] == "COMPLETED" else (1 if out["status"] in ("PARTIAL", "FAILED") else 3)
 
 
@@ -128,7 +130,9 @@ def cmd_convert(args) -> int:
         _json({"job": out, "counts": counts})
     else:
         print(f"任务 {out['id']}：{out['status']}")
-        print(f"已转换 {counts['converted']}，已清理 {counts['cleaned']}，跳过 {counts['skipped']}，失败 {counts['failed']}，释放 {counts['released_bytes']} 字节")
+        trashed = counts.get("trashed_bytes", 0)
+        suffix = f"，移入回收站 {trashed} 字节" if trashed else ""
+        print(f"已转换 {counts['converted']}，已清理 {counts['cleaned']}，跳过 {counts['skipped']}，失败 {counts['failed']}，释放 {counts['released_bytes']} 字节{suffix}")
     return 0 if out["status"] == "COMPLETED" else (1 if out["status"] in ("PARTIAL", "FAILED") else 3)
 
 
@@ -289,7 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     v = sub.add_parser("version", help="显示版本")
     v.add_argument("--json", action="store_true")
-    v.set_defaults(func=lambda a: (print("MediaSlim Python 0.3.0 (quality-policy-v1)"), 0)[1])
+    v.set_defaults(func=lambda a: (print("MediaSlim Python 0.3.0 (quality-policy-v2)"), 0)[1])
 
     sc = sub.add_parser("scan", help="只读扫描")
     sc.add_argument("root")
@@ -300,8 +304,8 @@ def build_parser() -> argparse.ArgumentParser:
     def add_job_options(sp):
         sp.add_argument("root")
         sp.add_argument("--mode", choices=["image", "video"], default="image")
-        sp.add_argument("--cleanup", choices=["after", "oncommit", "keep"], default="after")
-        sp.add_argument("--preset", choices=["recommended", "high", "smaller", "custom"], default="recommended")
+        sp.add_argument("--cleanup", choices=["after", "oncommit", "keep", "trash"], default="after")
+        sp.add_argument("--preset", choices=["lossless", "general", "low_quality", "custom"], default="general")
         sp.add_argument("--baseline", type=int, default=None)
         sp.add_argument("--adaptive", action=argparse.BooleanOptionalAction, default=True)
         sp.add_argument("--extract", action=argparse.BooleanOptionalAction, default=True)

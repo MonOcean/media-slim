@@ -39,7 +39,7 @@ def test_image_sample_selects_top5_largest_without_touching_source(tmp_path):
         _make_jpeg(tools, source / f"p{i}.jpg", size)
     paths = AppPaths(str(tmp_path / "data")); paths.ensure()
     fs = create_filesystem()
-    result = create_sample(paths, fs, tools, str(source), "image", "recommended", None, True)
+    result = create_sample(paths, fs, tools, str(source), "image", "general", None, True)
     expected = [p.name for p in sorted(source.glob("*.jpg"),
                                         key=lambda p: (-p.stat().st_size, p.name))[:5]]
     assert [it.relative_path for it in result.items] == expected
@@ -68,7 +68,7 @@ def test_video_sample_uses_one_largest_video_and_creates_frames(tmp_path):
             pytest.skip("fixture encode failed: " + r.stderr[:200])
     paths = AppPaths(str(tmp_path / "data")); paths.ensure()
     result = create_sample(paths, create_filesystem(), tools, str(source), "video",
-                           "recommended", None, True)
+                           "general", None, True)
     assert len(result.items) == 1
     item = result.items[0]
     assert item.relative_path == "big.mp4" and item.kind == "video"

@@ -63,9 +63,39 @@ def _recover_commit(store: JobStore, fs, item: dict, journal: dict, payload: dic
     return f"任务 {item['job_id']} 文件 {item['relative_path']}：提交意图已对账，源文件保留"
 
 
-def _recover_cleanup(store: JobStore, fs, item: dict, payload: dict) -> str:
+def _recover_cleanup(store: JobStore, fs, item: dict, journal: dict, payload: dict) -> str:
     target = payload.get("cleanup_target_path") or item["cleanup_target_path"]
+    trash_destination = payload.get("trash_destination")
     try:
+        if trash_destination:
+            expected_size = journal.get("expected_source_size")
+            if not fs.exists(target):
+                if fs.exists(trash_destination):
+                    entry = fs.entry(trash_destination)
+                    size_ok = (
+                        not entry.is_dir
+                        and (expected_size is None or entry.size == int(expected_size))
+                    )
+                    if size_ok and fs.exists(item["final_output_path"]):
+                        store.update_item(item["id"], state=FileState.CLEANED.value,
+                                          released_bytes=0, trash_path=trash_destination,
+                                          error_code=None, error_message=None)
+                        return (f"任务 {item['job_id']} 文件 {item['relative_path']}："
+                                "已移入回收站，补记 CLEANED")
+                    store.update_item(item["id"], state=FileState.FAILED.value,
+                                      error_code=ErrorCodes.CLEANUP_VERIFICATION_FAILED,
+                                      error_message="崩溃恢复：回收站文件或最终输出校验失败")
+                    return (f"任务 {item['job_id']} 文件 {item['relative_path']}："
+                            "回收站文件或最终输出校验失败")
+                store.update_item(item["id"], state=FileState.FAILED.value,
+                                  error_code=ErrorCodes.CLEANUP_VERIFICATION_FAILED,
+                                  error_message="崩溃恢复：清理目标与回收站目标均不存在")
+                return f"任务 {item['job_id']} 文件 {item['relative_path']}：清理目标与回收站目标均不存在"
+            # Target still exists: recovery must NOT move/delete it automatically.
+            store.update_item(item["id"], state=FileState.COMMITTED.value,
+                              error_code=None, error_message=None)
+            return (f"任务 {item['job_id']} 文件 {item['relative_path']}："
+                    "清理未发生，回到 COMMITTED（不自动移动）")
         if not fs.exists(target):
             # The journal proves the intent was persisted; the target is gone and the
             # final output must exist. Account release once (journal is removed after).
@@ -120,7 +150,7 @@ def recover_incomplete(store: JobStore, fs) -> list[str]:
             if journal["op"] == "commit":
                 messages.append(_recover_commit(store, fs, item, journal, payload))
             elif journal["op"] == "cleanup":
-                messages.append(_recover_cleanup(store, fs, item, payload))
+                messages.append(_recover_cleanup(store, fs, item, journal, payload))
         except Exception as exc:
             # Keep the intent when reconciliation itself raised; clearing it here would
             # erase the only durable evidence for the next recovery attempt.
@@ -149,6 +179,23 @@ def recover_incomplete(store: JobStore, fs) -> list[str]:
                     if fs.exists(target):
                         store.update_item(it["id"], state=FileState.COMMITTED.value,
                                           error_code=None, error_message=None)
+                    elif str(job.get("cleanup") or "").strip().lower() == "trash":
+                        trash_dest = None
+                        try:
+                            rel = path_policy.trash_relative_path(job["root_path"], target)
+                            trash_dest = path_policy.get_trash_destination(job["root_path"], rel)
+                        except ValueError:
+                            trash_dest = None
+                        if trash_dest and fs.exists(trash_dest) and fs.exists(it["final_output_path"]):
+                            store.update_item(it["id"], state=FileState.CLEANED.value,
+                                              released_bytes=0, trash_path=trash_dest,
+                                              error_code=None, error_message=None)
+                        else:
+                            store.update_item(
+                                it["id"], state=FileState.CLEANUP_FAILED.value,
+                                error_code=ErrorCodes.CLEANUP_VERIFICATION_FAILED,
+                                error_message="崩溃恢复：回收站目标缺失，未自动移动源文件",
+                            )
                     elif fs.exists(it["final_output_path"]):
                         store.update_item(it["id"], state=FileState.CLEANED.value,
                                           released_bytes=int(it["source_size"]),

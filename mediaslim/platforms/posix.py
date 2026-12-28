@@ -112,6 +112,26 @@ class PosixFilesystem:
             if fd >= 0:
                 os.close(fd)
 
+    def ensure_directory(self, path: str) -> None:
+        """Create a directory tree, refusing existing links/reparse points or files."""
+        normalized = self.normalize(path)
+        if self.exists(normalized):
+            entry = self.entry(normalized)
+            if entry.is_symlink or entry.is_reparse or self.is_link_or_reparse(entry):
+                raise OSError(errno.ELOOP, "directory path is a link or reparse point", normalized)
+            if not entry.is_dir:
+                raise OSError(errno.ENOTDIR, "directory path exists and is not a directory", normalized)
+            return
+        parent = os.path.dirname(normalized)
+        if parent and parent != normalized:
+            self.ensure_directory(parent)
+        try:
+            os.mkdir(normalized)
+        except FileExistsError:
+            entry = self.entry(normalized)
+            if entry.is_symlink or entry.is_reparse or self.is_link_or_reparse(entry) or not entry.is_dir:
+                raise OSError(errno.ENOTDIR, "directory path is not a normal directory", normalized)
+
     def delete_file(self, path: str) -> None:
         os.unlink(path)
 

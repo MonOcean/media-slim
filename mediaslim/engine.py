@@ -20,12 +20,14 @@ from .core.metadata_compare import (
     compare_images, compare_videos, find_fields_unsupported_by_webp,
 )
 from .core.models import (
-    AudioStreamInfo, CleanupMode, ErrorCodes, FileState, ImageQualitySignals,
+    AudioStreamInfo, BitrateSource, CleanupMode, ErrorCodes, FileState, ImageQualitySignals,
     MediaMode, MetadataComparisonResult, SpaceEstimateItem, VideoProbe,
 )
 from .core.quality import (
-    SpaceEstimator, compute_effective_image, compute_effective_video, evaluate_image,
-    evaluate_video, meets_low_gain_threshold,
+    DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, PRESET_BASELINES, SpaceEstimator,
+    compute_effective_image, compute_effective_video, evaluate_image, evaluate_video,
+    image_lossless_skip_reason, is_lossless_preset, meets_low_gain_threshold,
+    preset_baseline, video_lossless_skip_reason,
 )
 from .core.state_machine import determine_terminal
 from .filelock import acquire_job_lock
@@ -35,8 +37,6 @@ from .store import JobStore, utcnow
 from .tools import ToolSet, run_tool
 
 
-IMAGE_BASELINES = {"recommended": 82, "high": 88, "smaller": 75, "custom": 82}
-VIDEO_BASELINES = {"recommended": 24, "high": 21, "smaller": 27, "custom": 24}
 ALLOWED_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
 ALLOWED_SUBTITLE = {"mov_text"}
 
@@ -58,7 +58,9 @@ def normalize_cleanup(value: str) -> str:
         return "oncommit"
     if v in ("keep", "keep_source", "保留源文件", "仅转换，保留源文件"):
         return "keep"
-    raise ValueError("cleanup 必须是 after/oncommit/keep")
+    if v in ("trash", "回收站", "移入回收站", "转换结束后移入回收站"):
+        return "trash"
+    raise ValueError("cleanup 必须是 after/oncommit/keep/trash")
 
 
 def cleanup_enum(value: str) -> CleanupMode:
@@ -66,6 +68,7 @@ def cleanup_enum(value: str) -> CleanupMode:
         "after": CleanupMode.AFTER_CONVERSION,
         "oncommit": CleanupMode.ON_COMMIT,
         "keep": CleanupMode.KEEP_SOURCE,
+        "trash": CleanupMode.TRASH,
     }[normalize_cleanup(value)]
 
 
@@ -76,12 +79,15 @@ def mode_enum(value: str) -> MediaMode:
 def baseline_for(mode: str, preset: str, baseline: int | None = None) -> int:
     if baseline is not None and str(baseline).strip() != "":
         return int(baseline)
-    return (IMAGE_BASELINES if normalize_mode(mode) == "image" else VIDEO_BASELINES).get(preset, 82)
+    value = preset_baseline(mode_enum(mode), preset)
+    if value is None:
+        raise ValueError("preset 必须是 lossless / general / low_quality / custom；custom 需显式 baseline")
+    return value
 
 
 def validate_options(mode: str, preset: str, baseline: int, concurrency: int) -> None:
-    if preset not in IMAGE_BASELINES:
-        raise ValueError("preset 必须是 recommended / high / smaller / custom")
+    if preset not in PRESET_BASELINES:
+        raise ValueError("preset 必须是 lossless / general / low_quality / custom")
     if normalize_mode(mode) == "image":
         if not 0 <= baseline <= 100:
             raise ValueError("图片 quality 必须在 0–100 之间")
@@ -115,6 +121,36 @@ def _parallel(functions: Sequence[Callable[[], Any]]) -> list[Any]:
     with ThreadPoolExecutor(max_workers=len(functions)) as pool:
         futures = [pool.submit(fn) for fn in functions]
         return [fut.result() for fut in futures]
+
+
+def _image_encode_args(tools: ToolSet, source: str, temp: str, kind: str,
+                       preset: str, effective: int) -> list[str]:
+    if is_lossless_preset(preset) and str(kind or "").upper() != "JPEG":
+        return [tools.cwebp, "-quiet", "-lossless", "-z", "9", "-metadata", "all", "-mt",
+                source, "-o", temp]
+    method = "6" if is_lossless_preset(preset) else "4"
+    return [tools.cwebp, "-quiet", "-q", str(effective), "-m", method, "-metadata", "all",
+            "-mt", source, "-o", temp]
+
+
+def _normalized_pixels_for_compare(im) -> Any:
+    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+        return im.convert("RGBA")
+    return im.convert("RGB")
+
+
+def _verify_lossless_webp_pixels(source: str, output: str) -> None:
+    """Require decoded output pixels to equal the source pixels exactly."""
+    from PIL import Image
+    with Image.open(source) as src_im, Image.open(output) as out_im:
+        if src_im.size != out_im.size:
+            raise ValueError(
+                f"无损 WebP 像素校验失败：尺寸不一致 {src_im.size} != {out_im.size}"
+            )
+        src_pixels = _normalized_pixels_for_compare(src_im)
+        out_pixels = _normalized_pixels_for_compare(out_im)
+        if src_pixels.mode != out_pixels.mode or src_pixels.tobytes() != out_pixels.tobytes():
+            raise ValueError("无损 WebP 像素校验失败：解码像素与源图不一致")
 
 
 def _read_metadata(tools: ToolSet, path: str,
@@ -199,13 +235,28 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
         return False
     try:
         if mode == "image":
-            width, height, pillow_fmt, animated = mediaprobe.probe_image_size(item["original_path"])
-            if animated:
+            info = mediaprobe.probe_image_info(item["original_path"])
+            if info.animated:
                 _skip_item(store, item, ErrorCodes.ANIMATED_UNSUPPORTED, "动态图片不参与当前图片转换")
                 return False
+            if is_lossless_preset(job["preset"]):
+                if item["kind"] == "JPEG":
+                    reason = image_lossless_skip_reason(item["kind"], info.jpeg_quality)
+                    if reason:
+                        _skip_item(
+                            store, item, reason,
+                            f"无损预设：源 JPEG 已是高质量（估算 quality={info.jpeg_quality}），跳过并保留源文件",
+                        )
+                        return False
+                elif info.mode not in LOSSLESS_IMAGE_MODES:
+                    _skip_item(
+                        store, item, ErrorCodes.LOSSLESS_UNSUPPORTED,
+                        f"无损预设不支持源像素模式 {info.mode}，跳过并保留源文件",
+                    )
+                    return False
             signals = ImageQualitySignals(
-                file_size_bytes=int(item["source_size"]), width=width, height=height,
-                is_lossy=(item["kind"] == "JPEG"), format=pillow_fmt or item["kind"],
+                file_size_bytes=int(item["source_size"]), width=info.width, height=info.height,
+                is_lossy=(item["kind"] == "JPEG"), format=info.format or item["kind"],
             )
             assessment = evaluate_image(signals)
             effective = compute_effective_image(int(job["baseline"]), assessment.tier, bool(job["adaptive"]))
@@ -218,6 +269,26 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
             signals = mediaprobe.video_quality_signals(probe)
             assessment = evaluate_video(signals)
             effective = compute_effective_video(int(job["baseline"]), assessment.tier, bool(job["adaptive"]))
+            if is_lossless_preset(job["preset"]):
+                v = probe.primary_video
+                assert v is not None
+                skip_code = video_lossless_skip_reason(
+                    v.codec_name, v.pixel_format, v.bit_depth, assessment.bppf,
+                    signals.bitrate_source in (BitrateSource.STREAM, BitrateSource.PACKET_ESTIMATE),
+                )
+                if skip_code == ErrorCodes.ALREADY_EFFICIENT:
+                    _skip_item(store, item, ErrorCodes.ALREADY_EFFICIENT,
+                               f"无损预设：源视频已是高效编码（{v.codec_name}），跳过并保留源文件")
+                    return False
+                if skip_code == ErrorCodes.LOSSLESS_UNSUPPORTED:
+                    _skip_item(store, item, ErrorCodes.LOSSLESS_UNSUPPORTED,
+                               f"无损预设无法无损保留源色彩格式（{v.pixel_format or '未知'}/"
+                               f"{v.bit_depth}-bit），跳过并保留源文件")
+                    return False
+                if skip_code == ErrorCodes.SOURCE_ALREADY_GOOD:
+                    _skip_item(store, item, ErrorCodes.SOURCE_ALREADY_GOOD,
+                               f"无损预设：源视频码率已很高（bppf={assessment.bppf:.3f}），跳过并保留源文件")
+                    return False
     except (mediaprobe.ProbeError, OSError, ValueError) as exc:
         _skip_item(store, item, ErrorCodes.SOURCE_UNREADABLE, f"无法读取源文件信息：{exc}")
         return False
@@ -244,6 +315,21 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
     return True
 
 
+def _preset_risk_warning(job: dict) -> str | None:
+    if is_lossless_preset(job.get("preset")):
+        return None
+    cleanup = normalize_cleanup(job.get("cleanup") or "after")
+    if cleanup == "keep":
+        return "当前预设不是无损预设：重新编码可能造成画质下降；当前保留原档，不会删除源文件。"
+    if cleanup == "trash":
+        trash_root = path_policy.get_trash_root(job.get("root_path") or "") or "A-trash"
+        return (
+            "当前预设不是无损预设：重新编码可能造成不可逆画质下降；原档将移入 "
+            f"{trash_root} 回收站目录，清空回收站后不可恢复。"
+        )
+    return "当前预设不是无损预设：重新编码可能造成不可逆画质下降；清理会永久删除原档，删除后无法恢复。"
+
+
 def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skipped: dict,
                      scan_issues: list[str], reasons: list[str], warnings: list[str],
                      probe_result) -> dict:
@@ -253,6 +339,7 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
     estimate_items = [
         SpaceEstimateItem(int(i["source_size"]), max(1, _load_effective(i)), mode) for i in queued
     ]
+    cleanup_mode = normalize_cleanup(job["cleanup"])
     estimate = SpaceEstimator.estimate(estimate_items, cleanup_enum(job["cleanup"]))
     free = fs.free_bytes(job["root_path"])
     if free is not None and estimate.peak_bytes > free:
@@ -264,6 +351,29 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         warnings.append("无法读取所选卷的可用空间，未执行空间检查。")
     if queued:
         warnings.append("根目录写/删探针只证明根目录当前权限；子目录和运行中写删仍由逐文件校验处理。")
+    trash_root = None
+    if cleanup_mode == "trash":
+        trash_root = path_policy.get_trash_root(job["root_path"])
+        if trash_root is None:
+            reasons.append("回收站模式不支持磁盘根目录作为分析目录。")
+        else:
+            if fs.exists(trash_root):
+                try:
+                    entry = fs.entry(trash_root)
+                    if (entry.is_symlink or entry.is_reparse
+                            or fs.is_link_or_reparse(entry) or not entry.is_dir):
+                        reasons.append(f"回收站路径已存在但不是普通目录：{trash_root}")
+                except OSError as exc:
+                    reasons.append(f"无法检查回收站路径：{trash_root}（{exc}）")
+            if path_policy.is_within_or_equal(job["root_path"], trash_root):
+                reasons.append("回收站目录不能位于分析目录内部。")
+            warnings.append(
+                f"回收站模式会把成功项原档移入 {trash_root}，不会立即释放磁盘空间；"
+                "清空回收站后才会释放，且工具不会自动清空。"
+            )
+    risk_warning = _preset_risk_warning(job)
+    if risk_warning:
+        warnings.append(risk_warning)
     metadata_unsupported_items = []
     for i in queued:
         fields = _load_extra(i).get("metadata_unsupported") or []
@@ -274,6 +384,9 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
                 "fields": sorted(str(f) for f in fields),
             })
     metadata_unsupported_items.sort(key=lambda e: e["relative_path"])
+    cleanup_description = path_policy.cleanup_mode_description(cleanup_enum(job["cleanup"]))
+    if trash_root:
+        cleanup_description += f" 当前回收站目录：{trash_root}"
     return {
         "passed": len(reasons) == 0,
         "reasons": reasons,
@@ -292,8 +405,12 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         "available_free_bytes": free,
         "cleanup": job["cleanup"],
         "cleanup_name": path_policy.cleanup_mode_name(cleanup_enum(job["cleanup"])),
-        "cleanup_description": path_policy.cleanup_mode_description(cleanup_enum(job["cleanup"])),
+        "cleanup_description": cleanup_description,
+        "cleanup_trash_root": trash_root,
+        "trash_root": trash_root,
         "start_button_text": path_policy.start_button_text(cleanup_enum(job["cleanup"])),
+        "preset": job["preset"],
+        "preset_risk_warning": risk_warning,
         "adaptive": bool(job["adaptive"]),
         "baseline": int(job["baseline"]),
         "concurrency": int(job["concurrency"]),
@@ -302,7 +419,7 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
 
 
 def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str = "image",
-                       cleanup: str = "after", preset: str = "recommended",
+                       cleanup: str = "after", preset: str = DEFAULT_PRESET,
                        baseline: int | None = None, adaptive: bool = True, extract: bool = True,
                        concurrency: int = 2, allow_metadata_loss: bool = False) -> dict:
     """Create a job, scan + analyse + preflight it, and return the job row."""
@@ -393,25 +510,27 @@ def set_metadata_policy(store: JobStore, job_id: str, allow: bool) -> dict:
 
 
 def _cleanup_file(store: JobStore, fs, job: dict, item: dict) -> None:
-    """F8: only the validated cleanupTargetPath may be deleted, never finalOutputPath."""
+    """F8: only the validated cleanupTargetPath may be deleted/moved, never finalOutputPath."""
     store.update_item(item["id"], state=FileState.CLEANING.value)
     journal_saved = False
     deleted = False
+    moved = False
+    trash_mode = normalize_cleanup(job["cleanup"]) == "trash"
     try:
         mode = normalize_mode(job["mode"])
         out = path_policy.get_output_paths(item["original_path"], mode_enum(mode))
         target = item["cleanup_target_path"]
         if not path_policy.paths_equal(out.cleanup_target_path, target):
-            raise ValueError("清理目标与路径规则不一致，拒绝删除")
+            raise ValueError("清理目标与路径规则不一致，拒绝清理")
         if path_policy.paths_equal(target, item["final_output_path"]):
-            raise ValueError("清理目标等于最终输出，拒绝删除")
+            raise ValueError("清理目标等于最终输出，拒绝清理")
         st = fs.entry(target)
         if st.is_dir:
-            raise ValueError("清理目标不是文件，拒绝删除")
+            raise ValueError("清理目标不是文件，拒绝清理")
         if st.is_symlink or st.is_reparse or fs.is_link_or_reparse(st):
-            raise ValueError("清理目标是符号链接 / reparse 点，拒绝删除")
+            raise ValueError("清理目标是符号链接 / reparse 点，拒绝清理")
         if st.size != int(item["source_size"]) or st.mtime_ns != int(item["source_mtime_ns"]):
-            raise ValueError("源文件在预检后发生变化，拒绝删除")
+            raise ValueError("源文件在预检后发生变化，拒绝清理")
         if not fs.exists(item["final_output_path"]):
             raise ValueError("最终输出不存在，拒绝清理")
         if item.get("output_size") is not None:
@@ -432,29 +551,67 @@ def _cleanup_file(store: JobStore, fs, job: dict, item: dict) -> None:
         if final_digest != item["output_digest"]:
             raise ValueError("最终输出内容摘要与提交记录不一致，拒绝清理")
         if target_digest != item["source_digest"]:
-            raise ValueError("清理目标内容摘要与源快照不一致，拒绝删除")
+            raise ValueError("清理目标内容摘要与源快照不一致，拒绝清理")
+        trash_destination = None
+        journal_payload: dict[str, Any] = {
+            "cleanup_target_path": target, "final_output_path": item["final_output_path"],
+        }
+        if trash_mode:
+            root = job["root_path"]
+            rel = path_policy.trash_relative_path(root, target)
+            trash_destination = path_policy.get_trash_destination(root, rel)
+            if path_policy.paths_equal(trash_destination, item["final_output_path"]):
+                raise ValueError("回收站目标等于最终输出，拒绝移动")
+            if path_policy.paths_equal(trash_destination, target):
+                raise ValueError("回收站目标等于清理目标，拒绝移动")
+            parent = path_policy.directory_of(trash_destination)
+            if parent:
+                fs.ensure_directory(parent)
+            if fs.exists(trash_destination):
+                raise FileExistsError(f"回收站目标已存在，拒绝覆盖：{trash_destination}")
+            journal_payload.update({
+                "move_to_trash": True,
+                "trash_root": path_policy.get_trash_root(root),
+                "trash_destination": trash_destination,
+            })
         # F8 intent: persisted before the destructive syscall. Recovery can distinguish
-        # "target missing because deleted" from "cleanup never started".
+        # "target missing because deleted/moved" from "cleanup never started".
         store.save_journal(
             item["id"], "cleanup", "F8_INTENT", int(item["source_size"]),
             int(item["source_mtime_ns"]), item.get("output_size"), item.get("output_digest"),
-            {"cleanup_target_path": target, "final_output_path": item["final_output_path"]},
+            journal_payload,
         )
         journal_saved = True
-        fs.delete_file(target)
-        deleted = True
-        if fs.exists(target):
-            raise OSError("删除后文件仍存在")
-        store.update_item(item["id"], state=FileState.CLEANED.value,
-                          released_bytes=int(item["source_size"]), error_code=None, error_message=None)
-        store.clear_journal(item["id"])
+        if trash_mode:
+            assert trash_destination is not None
+            fs.rename_no_replace(target, trash_destination)
+            moved = True
+            if fs.exists(target) or not fs.exists(trash_destination):
+                raise OSError("移入回收站后校验失败")
+            dest_entry = fs.entry(trash_destination)
+            if dest_entry.is_dir or dest_entry.size != int(item["source_size"]):
+                raise OSError("回收站文件大小与源快照不一致")
+            store.update_item(item["id"], state=FileState.CLEANED.value,
+                              released_bytes=0, trash_path=trash_destination,
+                              error_code=None, error_message=None)
+            store.clear_journal(item["id"])
+        else:
+            fs.delete_file(target)
+            deleted = True
+            if fs.exists(target):
+                raise OSError("删除后文件仍存在")
+            store.update_item(item["id"], state=FileState.CLEANED.value,
+                              released_bytes=int(item["source_size"]), error_code=None,
+                              error_message=None)
+            store.clear_journal(item["id"])
     except Exception as exc:
+        action = "移入回收站失败" if trash_mode else "删除源文件失败"
         store.update_item(item["id"], state=FileState.CLEANUP_FAILED.value,
                           error_code=ErrorCodes.CLEANUP_FAILED,
-                          error_message=f"删除源文件失败；原件保留，输出仍在: {exc}"[:500])
-        # If the delete never happened, this intent is not a recovery fact. If it did
-        # happen but the state write failed, keep the journal for startup reconciliation.
-        if journal_saved and not deleted:
+                          error_message=f"{action}；原件保留，输出仍在: {exc}"[:500])
+        # If the delete/move never happened, this intent is not a recovery fact. If it
+        # did happen but the state write failed, keep the journal for startup reconciliation.
+        if journal_saved and not (deleted or moved):
             store.clear_journal(item["id"])
 
 
@@ -582,13 +739,20 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
                        "预检未许可的 WebP 不兼容元数据：" + ", ".join(unapproved[:12]))
             return
         ignored_fields = sorted(current)
-    args = [tools.cwebp, "-quiet", "-q", str(effective), "-m", "4", "-metadata", "all", "-mt", original, "-o", temp]
+    lossless_webp = is_lossless_preset(job["preset"]) and str(item["kind"] or "").upper() != "JPEG"
+    args = _image_encode_args(tools, original, temp, item["kind"], job["preset"], effective)
     r = run_tool(args, 600)
     store.add_attempt(item["id"], "cwebp", _j(args[1:]), r.returncode, (r.stderr or "")[-2000:],
                       effective, os.path.getsize(temp) if os.path.isfile(temp) else None)
     if r.returncode != 0 or not fs.exists(temp):
         _fail_item(store, item, ErrorCodes.ENCODE_FAILED, (r.stderr or r.stdout or "cwebp 失败")[:500])
         return
+    if lossless_webp:
+        try:
+            _verify_lossless_webp_pixels(original, temp)
+        except Exception as exc:
+            _fail_item(store, item, ErrorCodes.OUTPUT_MISMATCH, str(exc)[:500])
+            return
     store.update_item(item["id"], state=FileState.VERIFYING.value)
     out_meta, probe_result, out_digest, out_entry = _parallel([
         lambda: _read_metadata(tools, temp, exif_pool),
@@ -631,8 +795,8 @@ def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe
     if not v:
         raise ValueError("视频没有视频流")
     hdr = v.is_hdr
-    pix_fmt = "yuv420p10le" if hdr else "yuv420p"
-    x265_preset = "slow" if preset == "high" else "medium"
+    pix_fmt = "yuv420p10le" if (hdr or v.bit_depth > 8) else "yuv420p"
+    x265_preset = "slow" if is_lossless_preset(preset) else "medium"
     args = [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
             "-c:v", "libx265", "-preset", x265_preset, "-crf", str(effective),
@@ -710,8 +874,8 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
 
 
 def _cleanup_phase(store: JobStore, fs, tools: ToolSet, job: dict) -> None:
-    """AfterConversion: all conversions are drained, now verify and delete committed files."""
-    if normalize_cleanup(job["cleanup"]) != "after":
+    """AfterConversion/Trash: conversions are drained, now verify and clean committed files."""
+    if normalize_cleanup(job["cleanup"]) not in ("after", "trash"):
         return
     todo = [i for i in store.get_items(job["id"]) if i["state"] == FileState.COMMITTED.value]
     if not todo:

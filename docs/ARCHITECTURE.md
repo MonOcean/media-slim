@@ -6,7 +6,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| `mediaslim/core/` | 纯领域规则：`quality-policy-v1`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
+| `mediaslim/core/` | 纯领域规则：`quality-policy-v2`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
 | `mediaslim/ports.py` + `platforms/` | `Filesystem` 端口；Windows / macOS / POSIX 适配器分别处理属性、reparse/junction、大小写与 Unicode 差异。 |
 | `mediaslim/store.py` | SQLite `jobs-python.db`：jobs、items、attempts、metadata_checks、journal。 |
 | `mediaslim/engine.py` | 扫描预检、图片/视频转换、提交、清理、暂停/取消/继续、并发调度。 |
@@ -36,7 +36,7 @@
 
 ## 安全写作与清理
 
-- 只有 F8 的 `_cleanup_file` 能删除源文件；清理目标由路径规则重新计算，绝不等于最终输出。
+- 只有 F8 的 `_cleanup_file` 能删除源文件或按 `trash` 策略移入回收站；清理目标由路径规则重新计算，绝不等于最终输出。
 - F8 删除前重新验证：通过的 `metadata_checks` 记录、源/输出摘要、最终输出与清理目标的实时 SHA-256、源大小与 mtime、目标路径角色、symlink / reparse 属性。
 - 名称冲突绝不覆盖：目标或 `.orig` 已存在时跳过或失败；临时文件只使用 `.mediaslim.<uuid>.tmp`。
 - 只能由 F4/F5/F6 成功的 item 进入清理队列。失败、跳过、取消、低收益都保留原件。
@@ -44,7 +44,7 @@
 ## Journal 与恢复
 
 - F5 提交：`commit` intent 记录 original / final / backup / temp 路径、期望大小与摘要；同名视频先 `original → .orig`，再 `temp → original`。
-- F8 清理：`cleanup` intent 在 `fs.delete_file` 前持久化；恢复只对账，不自动发起新的删除。
+- F8 清理：`cleanup` intent 在 `fs.delete_file` / `fs.rename_no_replace` 前持久化；`trash` 策略把目标移入同级 `<分析目录>-trash`（保留相对路径、不覆盖），`released_bytes=0` 并记录 `trash_path`；恢复只对账，不自动发起新的删除/移动。
 - 向前恢复 `commit` 必须有已通过且摘要匹配的 metadata proof；没有 proof 的同名视频会删除新输出并恢复 `.orig`。
 - `CLEANING` 状态但目标仍存在 → 回到 `COMMITTED`；目标已不存在且输出仍在 → 补记 `CLEANED`，`released_bytes` 只记一次。
 - `ENCODING` / `VERIFYING` 无 journal → 清理应用临时文件并重新排队；`COMMITTING` 无 journal → `FAILED COMMIT_UNKNOWN`，保留现场。
@@ -66,6 +66,6 @@
 
 ## 测试
 
-`tests/` 是唯一的 Python 测试集，当前 **143** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
+`tests/` 是唯一的 Python 测试集，当前 **167** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
 
 CI：`.github/workflows/python.yml` 在 Ubuntu / macOS 安装真实 ffmpeg / webp / ExifTool 后跑完整测试；Windows 运行不依赖外部工具的测试，缺少工具的场景自动跳过。

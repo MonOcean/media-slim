@@ -18,13 +18,15 @@ from dataclasses import dataclass, field
 from . import exiftool, mediaprobe
 from .app_paths import AppPaths
 from .core.metadata_compare import find_fields_unsupported_by_webp
-from .core.models import ImageQualitySignals, MediaMode, VideoProbe
+from .core.models import BitrateSource, ImageQualitySignals, MediaMode, VideoProbe
 from .core.quality import (
-    compute_effective_image, compute_effective_video, evaluate_image, evaluate_video,
+    DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, compute_effective_image, compute_effective_video,
+    evaluate_image, evaluate_video, image_lossless_skip_reason, is_lossless_preset,
+    video_lossless_skip_reason,
 )
 from .engine import (
-    _unsupported_video_reason, _video_encode_args, baseline_for, normalize_mode,
-    validate_options,
+    _image_encode_args, _unsupported_video_reason, _verify_lossless_webp_pixels,
+    _video_encode_args, baseline_for, normalize_mode, validate_options,
 )
 from .scanner import scan_tree
 from .tools import ToolSet, run_tool
@@ -141,7 +143,7 @@ def load_sample(paths: AppPaths, sample_id: str) -> SampleResult:
         mode=str(data.get("mode") or "image"),
         root_path=str(data.get("root_path") or ""),
         created_at=str(data.get("created_at") or ""),
-        preset=str(data.get("preset") or "recommended"),
+        preset=str(data.get("preset") or DEFAULT_PRESET),
         baseline=int(data.get("baseline") or 0),
         adaptive=bool(data.get("adaptive")),
         items=items,
@@ -174,7 +176,7 @@ def _extract_frame(tools: ToolSet, source: str, at: float, dest: str,
 
 
 def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
-                   adaptive: bool, sample_id: str) -> tuple[list[SampleItem], list[str]]:
+                   adaptive: bool, sample_id: str, preset: str) -> tuple[list[SampleItem], list[str]]:
     warnings: list[str] = []
     items: list[SampleItem] = []
     sample_dir = os.path.join(samples_root(paths), sample_id)
@@ -193,12 +195,23 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
             continue
         original = candidate["original_path"]
         try:
-            width, height, pillow_fmt, animated = mediaprobe.probe_image_size(original)
+            info = mediaprobe.probe_image_info(original)
         except (mediaprobe.ProbeError, OSError, ValueError) as exc:
             warnings.append(f"{candidate['relative_path']}：无法读取图片信息（{exc}）")
             continue
-        if animated:
+        if info.animated:
             continue
+        if is_lossless_preset(preset):
+            if candidate["kind"] == "JPEG":
+                if image_lossless_skip_reason(candidate["kind"], info.jpeg_quality):
+                    warnings.append(f"{candidate['relative_path']}：源 JPEG 已是高质量，无损预设跳过")
+                    continue
+            elif info.mode not in LOSSLESS_IMAGE_MODES:
+                warnings.append(
+                    f"{candidate['relative_path']}：无损预设不支持像素模式 {info.mode}，跳过"
+                )
+                continue
+        width, height, pillow_fmt = info.width, info.height, info.format
         signals = ImageQualitySignals(
             file_size_bytes=int(candidate["source_size"]), width=width, height=height,
             is_lossy=(candidate["kind"] == "JPEG"), format=pillow_fmt or candidate["kind"],
@@ -230,8 +243,7 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
         except Exception as exc:
             warnings.append(f"{candidate['relative_path']}：无法生成原图预览（{exc}）")
             continue
-        args = [tools.cwebp, "-quiet", "-q", str(effective), "-m", "4",
-                "-metadata", "all", "-mt", original, "-o", converted_path]
+        args = _image_encode_args(tools, original, converted_path, candidate["kind"], preset, effective)
         r = run_tool(args, 600)
         if r.returncode != 0 or not os.path.isfile(converted_path):
             warnings.append(f"{candidate['relative_path']}：cwebp 试样失败 "
@@ -244,6 +256,19 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
             except OSError:
                 pass
             continue
+        if is_lossless_preset(preset) and candidate["kind"] != "JPEG":
+            try:
+                _verify_lossless_webp_pixels(original, converted_path)
+            except Exception as exc:
+                warnings.append(f"{candidate['relative_path']}：{exc}")
+                try:
+                    if os.path.exists(original_path):
+                        os.unlink(original_path)
+                    if os.path.exists(converted_path):
+                        os.unlink(converted_path)
+                except OSError:
+                    pass
+                continue
         items.append(SampleItem(
             kind="image",
             relative_path=str(candidate["relative_path"]),
@@ -289,6 +314,18 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
         if reason:
             warnings.append(f"{candidate['relative_path']}：视频特性不支持（{reason}）")
             continue
+        if is_lossless_preset(preset):
+            v = probe.primary_video
+            q_signals = mediaprobe.video_quality_signals(probe)
+            q_assessment = evaluate_video(q_signals)
+            skip_code = video_lossless_skip_reason(
+                v.codec_name if v else "", v.pixel_format if v else "",
+                v.bit_depth if v else 0, q_assessment.bppf,
+                q_signals.bitrate_source in (BitrateSource.STREAM, BitrateSource.PACKET_ESTIMATE),
+            )
+            if skip_code:
+                warnings.append(f"{candidate['relative_path']}：无损预设跳过（{skip_code}）")
+                continue
         chosen = candidate
         chosen_probe = probe
         break
@@ -373,7 +410,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
 
 
 def create_sample(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
-                  preset: str = "recommended", baseline: int | None = None,
+                  preset: str = DEFAULT_PRESET, baseline: int | None = None,
                   adaptive: bool = True) -> SampleResult:
     mode = normalize_mode(mode)
     baseline_value = baseline_for(mode, preset, baseline)
@@ -408,7 +445,7 @@ def create_sample(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
     try:
         if mode == "image":
             items, warnings = _sample_images(paths, fs, tools, root, baseline_value,
-                                             bool(adaptive), sample_id)
+                                             bool(adaptive), sample_id, preset)
         else:
             items, warnings = _sample_video(paths, fs, tools, root, baseline_value,
                                             bool(adaptive), preset, sample_dir)

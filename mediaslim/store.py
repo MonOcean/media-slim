@@ -60,6 +60,7 @@ CREATE TABLE IF NOT EXISTS items (
     error_code TEXT,
     error_message TEXT,
     released_bytes INTEGER NOT NULL DEFAULT 0,
+    trash_path TEXT,
     extra_json TEXT,
     updated_at TEXT NOT NULL
 );
@@ -114,8 +115,8 @@ ITEM_COLUMNS = {
     "relative_path", "original_path", "final_output_path", "backup_path",
     "cleanup_target_path", "kind", "source_size", "source_mtime_ns", "source_digest",
     "source_tier", "source_quality_json", "effective_params_json", "state", "output_size",
-    "output_digest", "error_code", "error_message", "released_bytes", "extra_json",
-    "updated_at",
+    "output_digest", "error_code", "error_message", "released_bytes", "trash_path",
+    "extra_json", "updated_at",
 }
 
 
@@ -143,6 +144,8 @@ class JobStore:
              "ALTER TABLE jobs ADD COLUMN allow_metadata_loss INTEGER NOT NULL DEFAULT 0"),
             ("metadata_checks", "ignored_fields_json",
              "ALTER TABLE metadata_checks ADD COLUMN ignored_fields_json TEXT NOT NULL DEFAULT '[]'"),
+            ("items", "trash_path",
+             "ALTER TABLE items ADD COLUMN trash_path TEXT"),
         )
         for table, column, sql in additions:
             cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -252,6 +255,11 @@ class JobStore:
         ).fetchall()
         by = {r["state"]: r["n"] for r in rows}
         released = sum(int(r["rb"]) for r in rows)
+        trashed_row = self._conn().execute(
+            "SELECT COALESCE(SUM(source_size),0) AS tb FROM items "
+            "WHERE job_id=? AND state='CLEANED' AND trash_path IS NOT NULL", (job_id,)
+        ).fetchone()
+        trashed = int(trashed_row["tb"]) if trashed_row else 0
         converted_states = {"COMMITTED", "CLEANUP_PENDING", "CLEANING", "CLEANED", "CLEANUP_FAILED"}
         return {
             "converted": sum(by.get(s, 0) for s in converted_states),
@@ -262,6 +270,7 @@ class JobStore:
             "cleanup_failed": by.get("CLEANUP_FAILED", 0),
             "pending_cleanup": by.get("CLEANUP_PENDING", 0) + by.get("CLEANING", 0),
             "released_bytes": released,
+            "trashed_bytes": trashed,
             "total": sum(by.values()),
             "by_state": by,
         }

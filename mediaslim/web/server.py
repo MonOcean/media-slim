@@ -83,6 +83,7 @@ class Runtime:
             "after": "转换结束后统一清理",
             "oncommit": "成功后立即清理",
             "keep": "仅转换，保留源文件",
+            "trash": "转换结束后移入回收站",
         }.get(d.get("cleanup"), d.get("cleanup"))
         return d
 
@@ -109,6 +110,8 @@ class Runtime:
             d["state_label"] = file_state_label(FileState(item["state"]))
         except Exception:
             d["state_label"] = str(item.get("state"))
+        if item.get("state") == "CLEANED" and item.get("trash_path"):
+            d["state_label"] = "已移入回收站"
         d["file_name"] = os.path.basename(item.get("original_path") or "")
         d["tone"] = {
             "CLEANED": "good", "COMMITTED": "good", "SKIPPED": "warn",
@@ -312,7 +315,7 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
         try:
             mode = normalize_mode(body.get("mode") or "image")
             cleanup = normalize_cleanup(body.get("cleanup") or "after")
-            preset = str(body.get("preset") or "recommended")
+            preset = str(body.get("preset") or "general")
             baseline = body.get("baseline")
             baseline = baseline_for(mode, preset, int(baseline) if baseline is not None and baseline != "" else None)
             adaptive = bool(body.get("adaptive", True))
@@ -442,7 +445,7 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             return jsonify({"error": "请先选择目录"}), 400
         try:
             mode = normalize_mode(body.get("mode") or "image")
-            preset = str(body.get("preset") or "recommended")
+            preset = str(body.get("preset") or "general")
             raw_baseline = body.get("baseline")
             baseline = baseline_for(
                 mode, preset,

@@ -4,7 +4,7 @@
 
 ## 不可放宽的安全底线
 
-1. 只有 F8 可以删除源文件。删除目标必须是 `cleanupTargetPath`，且绝不等于 `finalOutputPath`。同名视频只删 `.orig` 备份；其他只删原 `originalPath`。
+1. 只有 F8 可以删除源文件（trash 模式下为移入同级 `分析目录-trash`）。清理目标必须是 `cleanupTargetPath`，且绝不等于 `finalOutputPath`。同名视频只处理 `.orig` 备份；其他只处理原 `originalPath`。不覆盖回收站已有文件。
 2. F4、F5、F6 全部成功之前不得入清理队列；F8 前必须再验证输出摘要、`metadata_checks.passed`、清理目标摘要和 journal 路径角色。不要用“同路径的当前文件”或“源没变”替代快照验证。
 3. 元数据缺失 / 被改写 / 无法验证是失败，不是警告。唯一例外：预扫时已检测到并在预检中列出的 WebP 容器不支持字段（IPTC/Photoshop/File:Comment），且任务级 `allow_metadata_loss=1` 明确许可时，才可按该字段集合忽略；必须把被忽略字段写入 `metadata_checks.ignored_fields_json` 与报告。预扫未列出的字段、其他 required 字段缺失/改写、源快照变化仍必须失败或跳过，都不得提交、不清理。不要新增 silently strip、`-map_metadata -1`、放宽 `MetadataComparer` 或把 missing field 当作 OK 的捷径。未许可的 `METADATA_UNSUPPORTED` → `SKIPPED`；F4 才发现 → `FAILED`，都不提交、不清理。运行中不再要求用户审批。
 4. 低收益门槛固定（图片 15% / 视频 20%）。自适应只能提高画质；不要为达到节省阈值降低已计算的有效 quality / CRF。
@@ -16,7 +16,7 @@
 
 ## 代码地图
 
-- `mediaslim/core/`：`quality-policy-v1`、路径角色与排除名、状态机、元数据比对。
+- `mediaslim/core/`：`quality-policy-v2`（预设表、视觉无损跳过规则）、路径角色与排除名、回收站路径、状态机、元数据比对。
 - `mediaslim/ports.py` + `platforms/`：`Filesystem` 端口与 Windows / macOS / POSIX 适配。
 - `mediaslim/engine.py`：扫描预检、F0–F8、暂停/取消/继续、并发。
 - `mediaslim/recovery.py`：journal 对账（F5 / F8 / 临时文件）。
@@ -45,7 +45,7 @@ python3 scripts/build_python_app.py     # 需要 PyInstaller
 - 不要把 `.tools/`、`.work/`、`bin/`、`obj/`、`build/`、`*.egg-info/`、`*.db`、测试临时目录或真实媒体提交到仓库。
 - 不要提交任何密钥、token、个人路径、真实用户名 / 邮箱或私有样本。测试路径必须是 `tempfile` 临时目录。
 - 提交前运行全部测试与 `git diff --check`；不要削弱或跳过失败测试来“修绿”。新增安全路径必须有测试。
-- 不改变 `quality-policy-v1` 常量或阈值而不同时更新 `docs/QUALITY_POLICY_V1.md` 与测试、策略版本。
+- 不改变 `quality-policy-v2` 常量、预设或阈值而不同时更新 `docs/QUALITY_POLICY_V2.md` 与测试、策略版本。
 - 不执行涉及用户真实媒体目录的清理命令；验证使用临时合成样本。
 
 ## 已知未完成（不要无依据声称已完成）

@@ -13,7 +13,7 @@ def _setup(tmp_path):
     paths = AppPaths(str(tmp_path / "data"))
     paths.ensure()
     store = JobStore(paths.jobs_db)
-    job = store.create_job(str(tmp_path), "image", "after", "recommended", 82, True, False, 1)
+    job = store.create_job(str(tmp_path), "image", "after", "general", 82, True, False, 1)
     return store, job
 
 
@@ -186,3 +186,77 @@ def test_committing_without_journal_fails_commit_unknown_and_preserves_scene(tmp
     assert original.read_bytes() == b"source"
     assert final.read_bytes() == b"maybe-output"
     assert store.get_job(job["id"])["status"] == "PAUSED"
+
+
+def test_trash_cleanup_journal_after_move_is_reconciled_once_without_released_bytes(tmp_path):
+    store, _ = _setup(tmp_path)
+    job = store.create_job(str(tmp_path), "image", "trash", "general", 82, True, False, 1)
+    fs = create_filesystem()
+    root = tmp_path / "A"
+    root.mkdir()
+    original = root / "a.jpg"
+    final = root / "a.webp"
+    final.write_bytes(b"output")
+    trash_dest = tmp_path / "A-trash" / "a.jpg"
+    trash_dest.parent.mkdir()
+    trash_dest.write_bytes(b"source-bytes-123")
+    item = _add_item(store, job, original, final, state="CLEANING")
+    store.save_journal(item["id"], "cleanup", "F8_INTENT", len(b"source-bytes-123"), 1, 6, "d",
+                       {"cleanup_target_path": str(original), "final_output_path": str(final),
+                        "move_to_trash": True, "trash_root": str(tmp_path / "A-trash"),
+                        "trash_destination": str(trash_dest)})
+    messages = recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert it["state"] == "CLEANED"
+    assert it["released_bytes"] == 0
+    assert it["trash_path"] == str(trash_dest)
+    assert store.get_journals() == []
+    assert any("回收站" in m for m in messages)
+    recover_incomplete(store, fs)
+    assert store.get_item(item["id"])["released_bytes"] == 0
+
+
+def test_trash_cleanup_journal_with_existing_target_never_moves_it(tmp_path):
+    store, _ = _setup(tmp_path)
+    job = store.create_job(str(tmp_path), "image", "trash", "general", 82, True, False, 1)
+    fs = create_filesystem()
+    root = tmp_path / "A"
+    root.mkdir()
+    original = root / "a.jpg"
+    original.write_bytes(b"source")
+    final = root / "a.webp"
+    final.write_bytes(b"output")
+    trash_dest = tmp_path / "A-trash" / "a.jpg"
+    item = _add_item(store, job, original, final, state="CLEANING")
+    store.save_journal(item["id"], "cleanup", "F8_INTENT", original.stat().st_size,
+                       original.stat().st_mtime_ns, 6, "d",
+                       {"cleanup_target_path": str(original), "final_output_path": str(final),
+                        "move_to_trash": True, "trash_destination": str(trash_dest)})
+    recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert original.exists()
+    assert not trash_dest.exists()
+    assert it["state"] == "COMMITTED"
+    assert it["released_bytes"] == 0
+    assert store.get_journals() == []
+
+
+def test_trash_cleanup_journal_missing_both_target_and_trash_fails_verification(tmp_path):
+    store, _ = _setup(tmp_path)
+    job = store.create_job(str(tmp_path), "image", "trash", "general", 82, True, False, 1)
+    fs = create_filesystem()
+    root = tmp_path / "A"
+    root.mkdir()
+    original = root / "a.jpg"
+    final = root / "a.webp"
+    final.write_bytes(b"output")
+    trash_dest = tmp_path / "A-trash" / "a.jpg"
+    item = _add_item(store, job, original, final, state="CLEANING")
+    store.save_journal(item["id"], "cleanup", "F8_INTENT", 100, 1, 6, "d",
+                       {"cleanup_target_path": str(original), "final_output_path": str(final),
+                        "move_to_trash": True, "trash_destination": str(trash_dest)})
+    recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert it["state"] == "FAILED"
+    assert it["error_code"] == ErrorCodes.CLEANUP_VERIFICATION_FAILED
+    assert store.get_journals() == []

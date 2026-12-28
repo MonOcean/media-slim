@@ -14,7 +14,7 @@ from enum import Enum
 
 #: Value of ``QualityPolicy.Version``.  Kept here so model defaults do not need
 #: a circular import of ``quality.py``.
-QUALITY_POLICY_VERSION = "quality-policy-v1"
+QUALITY_POLICY_VERSION = "quality-policy-v2"
 
 
 class _StrEnum(str, Enum):
@@ -63,10 +63,12 @@ class CleanupMode(_StrEnum):
     AFTER_CONVERSION = "AFTER_CONVERSION"
     ON_COMMIT = "ON_COMMIT"
     KEEP_SOURCE = "KEEP_SOURCE"
+    TRASH = "TRASH"
 
     AfterConversion = "AFTER_CONVERSION"
     OnCommit = "ON_COMMIT"
     KeepSource = "KEEP_SOURCE"
+    Trash = "TRASH"
 
 
 class JobStatus(_StrEnum):
@@ -202,6 +204,8 @@ class ErrorCodes:
     UNSUPPORTED = "UNSUPPORTED"
     UNSUPPORTED_FORMAT = "UNSUPPORTED_FORMAT"
     ALREADY_EFFICIENT = "ALREADY_EFFICIENT"
+    SOURCE_ALREADY_GOOD = "SOURCE_ALREADY_GOOD"
+    LOSSLESS_UNSUPPORTED = "LOSSLESS_UNSUPPORTED"
     DOLBY_VISION = "DOLBY_VISION"
     HDR_IMAGE_UNSUPPORTED = "HDR_IMAGE_UNSUPPORTED"
     RAW_UNSUPPORTED = "RAW_UNSUPPORTED"
@@ -252,6 +256,8 @@ class ErrorCodes:
     Unsupported = UNSUPPORTED
     UnsupportedFormat = UNSUPPORTED_FORMAT
     AlreadyEfficient = ALREADY_EFFICIENT
+    SourceAlreadyGood = SOURCE_ALREADY_GOOD
+    LosslessUnsupported = LOSSLESS_UNSUPPORTED
     DolbyVision = DOLBY_VISION
     HdrImageUnsupported = HDR_IMAGE_UNSUPPORTED
     RawUnsupported = RAW_UNSUPPORTED
@@ -438,6 +444,8 @@ class AudioStreamInfo:
     sample_rate: int = 0
     duration_seconds: float | None = None
     tags: dict[str, str] = field(default_factory=dict)
+    profile: str = ""
+    bit_rate: int | None = None
 
 
 @dataclass
@@ -504,6 +512,7 @@ class QualityPolicySnapshot:
     image_floors: dict[str, int] = field(default_factory=dict)
     video_caps: dict[str, int] = field(default_factory=dict)
     notes: str = ""
+    presets: dict[str, dict[str, int | None]] = field(default_factory=dict)
 
 
 @dataclass
@@ -518,6 +527,7 @@ class JobCounts:
     released_bytes: int = 0
     converted_source_bytes: int = 0
     pending_cleanup_bytes: int = 0
+    trashed_bytes: int = 0
 
 
 @dataclass

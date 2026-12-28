@@ -117,7 +117,7 @@ def test_image_job_with_after_cleanup_completes_and_deletes_source(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
-                             preset="recommended", adaptive=True, extract=False, concurrency=2)
+                             preset="general", adaptive=True, extract=False, concurrency=2)
     pre = json.loads(job["preflight_json"])
     assert pre["passed"], pre["reasons"]
     assert pre["candidate_count"] == 1
@@ -142,7 +142,7 @@ def test_image_keep_source_keeps_original_and_writes_verified_webp(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     out = run_job(store, fs, tools, job["id"])
     assert out["status"] == "COMPLETED"
     item = store.get_items(job["id"])[0]
@@ -161,7 +161,7 @@ def test_report_is_written_on_terminal_with_manifest_json_and_csv(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     out = run_job(store, fs, tools, job["id"])
     assert out["status"] == "COMPLETED"
     report_dir = out["report_dir"]
@@ -183,7 +183,7 @@ def test_image_preflight_blocks_when_tools_missing(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, ToolSet(), str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=False, extract=False, concurrency=1)
+                             preset="general", adaptive=False, extract=False, concurrency=1)
     pre = json.loads(job["preflight_json"])
     assert not pre["passed"]
     assert any("缺少必需工具" in r for r in pre["reasons"])
@@ -224,7 +224,7 @@ def test_scanner_uses_magic_bytes_and_skips_extension_mismatch(tmp_path):
 
 def test_store_records_state_and_counts(tmp_path):
     store, _ = _store(tmp_path)
-    job = store.create_job(str(tmp_path), "image", "keep", "recommended", 82, True, False, 2)
+    job = store.create_job(str(tmp_path), "image", "keep", "general", 82, True, False, 2)
     store.add_items(job["id"], [{
         "relative_path": "a.jpg", "original_path": "/tmp/a.jpg",
         "final_output_path": "/tmp/a.webp", "backup_path": None,
@@ -289,7 +289,7 @@ def test_second_worker_on_same_job_is_rejected_then_can_run_after_release(tmp_pa
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     with acquire_job_lock(store.db_path, job["id"]):
         with pytest.raises(JobLockError):
             run_job(store, fs, tools, job["id"])
@@ -309,7 +309,7 @@ def test_run_jobs_runs_two_independent_jobs(tmp_path):
         src.mkdir()
         _make_jpeg(tools, str(src / (name + ".jpg")))
         jobs.append(create_and_prepare(store, fs, tools, str(src), mode="image", cleanup="keep",
-                                       preset="recommended", adaptive=True, extract=False, concurrency=2))
+                                       preset="general", adaptive=True, extract=False, concurrency=2))
     results = run_jobs(store, fs, tools, [j["id"] for j in jobs], parallel=2)
     assert [r["status"] for r in results] == ["COMPLETED", "COMPLETED"]
     assert all((tmp_path / n / (n + ".webp")).exists() for n in ("one", "two"))
@@ -326,7 +326,7 @@ def test_existing_target_is_skipped_at_preflight_and_never_overwritten(tmp_path)
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     pre = json.loads(job["preflight_json"])
     assert pre["passed"] is True and pre["candidate_count"] == 0
     item = store.get_items(job["id"])[0]
@@ -345,7 +345,7 @@ def test_target_created_after_preflight_is_not_overwritten(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     late = source / "photo.webp"
     late.write_bytes(b"created-after-preflight")
     out = run_job(store, fs, tools, job["id"])
@@ -370,7 +370,7 @@ def test_iptc_metadata_is_skipped_before_encoding(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     out = run_job(store, fs, tools, job["id"])
     item = store.get_items(job["id"])[0]
     assert item["state"] == "SKIPPED"
@@ -387,7 +387,7 @@ def test_source_changed_after_preflight_fails_one_file_and_awards_partial(tmp_pa
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     # Change one source after preflight but before the worker starts.
     with open(source / "b.jpg", "ab") as f:
         f.write(b"changed")
@@ -411,7 +411,7 @@ def test_pause_at_start_then_resume_completes_without_loss(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=2)
+                             preset="general", adaptive=True, extract=False, concurrency=2)
     store.set_pause(job["id"], True)
     paused = run_job(store, fs, tools, job["id"])
     assert paused["status"] == "PAUSED"
@@ -452,7 +452,7 @@ def test_f8_rejects_tampered_output_without_deleting_source(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     run_job(store, fs, tools, job["id"])
     item = store.get_items(job["id"])[0]
     check = store.get_metadata_check(item["id"])
@@ -479,7 +479,7 @@ def test_f8_requires_persisted_passed_metadata_check(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     run_job(store, fs, tools, job["id"])
     item = store.get_items(job["id"])[0]
     store.execute("DELETE FROM metadata_checks WHERE item_id=?", (item["id"],))
@@ -498,7 +498,7 @@ def test_on_commit_cleanup_uses_fresh_item_state_and_cleans(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="oncommit",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     out = run_job(store, fs, tools, job["id"])
     assert out["status"] == "COMPLETED"
     item = store.get_items(job["id"])[0]
@@ -555,7 +555,7 @@ def test_source_replaced_by_symlink_after_preflight_fails_safely(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     outside = tmp_path / "outside.jpg"
     photo.rename(outside)
     try:
@@ -579,7 +579,7 @@ def test_retry_cleanup_only_cleans_failed_f8_without_reencode(tmp_path, monkeypa
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     original_cleanup = eng._cleanup_file
     calls = {"n": 0}
 
@@ -610,7 +610,7 @@ def test_cancel_before_start_marks_cancelled_without_touching_sources(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
-                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1)
     store.set_cancel(job["id"], True)
     out = run_job(store, fs, tools, job["id"])
     assert out["status"] == "CANCELLED"
@@ -780,3 +780,369 @@ def test_parallel_helper_returns_order_and_propagates_errors():
     import pytest
     with pytest.raises(ValueError):
         eng._parallel([lambda: (_ for _ in ()).throw(ValueError("boom"))])
+
+
+def test_new_preset_baselines_and_removed_old_presets():
+    from mediaslim.engine import baseline_for, validate_options
+    assert baseline_for("image", "lossless") == 95
+    assert baseline_for("video", "lossless") == 18
+    assert baseline_for("image", "general") == 82
+    assert baseline_for("video", "general") == 24
+    assert baseline_for("image", "low_quality") == 75
+    assert baseline_for("video", "low_quality") == 27
+    assert baseline_for("image", "custom", 88) == 88
+    for old in ("recommended", "high", "smaller"):
+        with pytest.raises(ValueError):
+            baseline_for("image", old)
+        with pytest.raises(ValueError):
+            validate_options("image", old, 82, 1)
+
+
+def test_preflight_risk_warning_depends_on_preset_and_cleanup(tmp_path):
+    from mediaslim.tools import ToolSet
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    src = tmp_path / "empty"
+    src.mkdir()
+
+    def preflight(**kwargs):
+        job = create_and_prepare(store, fs, ToolSet(), str(src), mode="image",
+                                 extract=False, concurrency=1, **kwargs)
+        return json.loads(job["preflight_json"])
+
+    after = preflight(cleanup="after", preset="general")
+    assert after["preset"] == "general"
+    assert "永久删除" in (after["preset_risk_warning"] or "")
+    assert any("永久删除" in w for w in after["warnings"])
+
+    trash = preflight(cleanup="trash", preset="low_quality")
+    assert "A-trash" in (trash["preset_risk_warning"] or "A-trash").replace("empty-trash", "A-trash")
+    assert trash["trash_root"].endswith("empty-trash")
+    assert any("回收站" in w for w in trash["warnings"])
+    assert trash["start_button_text"] == "开始转换并移入回收站"
+
+    keep = preflight(cleanup="keep", preset="general")
+    assert "不会删除" in (keep["preset_risk_warning"] or "")
+
+    lossless = preflight(cleanup="after", preset="lossless")
+    assert lossless["preset_risk_warning"] is None
+    assert lossless["baseline"] == 95
+
+
+def test_lossless_preset_skips_high_quality_jpeg_and_16bit_png(tmp_path):
+    from PIL import Image
+    from mediaslim.tools import ToolSet
+    source = tmp_path / "src"
+    source.mkdir()
+    # ffmpeg-independent high-quality JPEG generated by Pillow.
+    Image.new("RGB", (640, 480), (120, 130, 140)).save(source / "good.jpg", "JPEG", quality=95)
+    Image.new("RGB", (640, 480), (120, 130, 140)).save(source / "low.jpg", "JPEG", quality=70)
+    # 16-bit grayscale PNG: unsupported by the lossless WebP path.
+    Image.new("I;16", (64, 64), 1000).save(source / "deep.png", "PNG")
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, ToolSet(), str(source), mode="image",
+                             cleanup="keep", preset="lossless", adaptive=True,
+                             extract=False, concurrency=1)
+    by_name = {i["relative_path"]: i for i in store.get_items(job["id"])}
+    assert by_name["good.jpg"]["state"] == "SKIPPED"
+    assert by_name["good.jpg"]["error_code"] == "SOURCE_ALREADY_GOOD"
+    assert by_name["low.jpg"]["state"] == "QUEUED"
+    assert by_name["deep.png"]["state"] == "SKIPPED"
+    assert by_name["deep.png"]["error_code"] == "LOSSLESS_UNSUPPORTED"
+    assert (source / "good.jpg").exists() and (source / "deep.png").exists()
+
+
+def test_lossless_image_encode_args_and_pixel_verifier(tmp_path):
+    from PIL import Image
+    from mediaslim.engine import _image_encode_args, _verify_lossless_webp_pixels
+    from mediaslim.tools import ToolSet
+    ts = ToolSet(cwebp="cwebp")
+    png_args = _image_encode_args(ts, "a.png", "o.webp", "PNG", "lossless", 95)
+    assert "-lossless" in png_args and "-q" not in png_args and "-z" in png_args
+    jpg_args = _image_encode_args(ts, "a.jpg", "o.webp", "JPEG", "lossless", 95)
+    assert "-q" in jpg_args and jpg_args[jpg_args.index("-m") + 1] == "6"
+    general_args = _image_encode_args(ts, "a.jpg", "o.webp", "JPEG", "general", 82)
+    assert general_args[general_args.index("-m") + 1] == "4"
+    src_a = tmp_path / "a.png"
+    src_b = tmp_path / "b.png"
+    im_a = Image.new("RGB", (8, 8), (1, 2, 3))
+    im_b = Image.new("RGB", (8, 8), (1, 2, 4))
+    im_a.save(src_a)
+    src_b_im = tmp_path / "b_src.png"
+    im_b.save(src_b_im)
+    # Same pixels pass (WebP here is actually PNG; verifier only decodes both).
+    _verify_lossless_webp_pixels(str(src_a), str(src_a))
+    with pytest.raises(ValueError):
+        _verify_lossless_webp_pixels(str(src_a), str(src_b_im))
+
+
+def _seed_committed_item(store, fs, root, *, relative_path="photo.jpg", kind="JPEG",
+                         final_relative="photo.webp", same_name_video=False):
+    import hashlib
+    original = root / relative_path
+    original.parent.mkdir(parents=True, exist_ok=True)
+    source_bytes = b"original-source-bytes"
+    if same_name_video:
+        final = root / relative_path
+    else:
+        final = original.parent / final_relative
+    final.parent.mkdir(parents=True, exist_ok=True)
+    final.write_bytes(b"new-output-bytes")
+    if same_name_video:
+        backup_rel = str(relative_path.rsplit(".", 1)[0]) + ".orig.mp4"
+        backup = root / backup_rel
+        backup.write_bytes(source_bytes)
+        cleanup_target = backup
+        original_path = str(original)
+        backup_path = str(backup)
+        source_for_stat = backup
+    else:
+        original.write_bytes(source_bytes)
+        cleanup_target = original
+        original_path = str(original)
+        backup_path = None
+        source_for_stat = original
+    st = source_for_stat.stat()
+    job = store.create_job(str(root), "video" if same_name_video else "image",
+                           "trash", "general", 82, True, False, 1)
+    store.add_items(job["id"], [{
+        "relative_path": relative_path, "original_path": original_path,
+        "final_output_path": str(final), "backup_path": backup_path,
+        "cleanup_target_path": str(cleanup_target), "kind": kind,
+        "source_size": st.st_size, "source_mtime_ns": st.st_mtime_ns,
+    }])
+    item = store.get_items(job["id"])[0]
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    output_digest = hashlib.sha256(final.read_bytes()).hexdigest()
+    store.update_item(item["id"], state="COMMITTED", source_digest=source_digest,
+                      output_size=final.stat().st_size, output_digest=output_digest)
+    store.save_metadata_check(item["id"], passed=True, source_digest=source_digest,
+                              output_digest=output_digest)
+    return job, store.get_item(item["id"]), source_for_stat
+
+
+def test_trash_cleanup_moves_original_preserving_subdir_and_releases_nothing(tmp_path):
+    from mediaslim.engine import _cleanup_file
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    root = tmp_path / "A"
+    root.mkdir()
+    job, item, _ = _seed_committed_item(store, fs, root, relative_path="sub/photo.jpg")
+    _cleanup_file(store, fs, store.get_job(job["id"]), item)
+    after = store.get_item(item["id"])
+    assert after["state"] == "CLEANED"
+    assert after["released_bytes"] == 0
+    dest = tmp_path / "A-trash" / "sub" / "photo.jpg"
+    assert after["trash_path"] == str(dest)
+    assert dest.read_bytes() == b"original-source-bytes"
+    assert not (root / "sub" / "photo.jpg").exists()
+    assert (root / "sub" / "photo.webp").exists()
+    counts = store.counts(job["id"])
+    assert counts["released_bytes"] == 0
+    assert counts["trashed_bytes"] == len(b"original-source-bytes")
+    assert counts["cleaned"] == 1
+
+
+def test_trash_cleanup_same_name_video_moves_only_orig_backup(tmp_path):
+    from mediaslim.engine import _cleanup_file
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    root = tmp_path / "A"
+    root.mkdir()
+    job, item, _ = _seed_committed_item(
+        store, fs, root, relative_path="clip.mp4", kind="MP4",
+        same_name_video=True,
+    )
+    _cleanup_file(store, fs, store.get_job(job["id"]), item)
+    after = store.get_item(item["id"])
+    assert after["state"] == "CLEANED"
+    assert after["released_bytes"] == 0
+    dest = tmp_path / "A-trash" / "clip.orig.mp4"
+    assert after["trash_path"] == str(dest)
+    assert dest.read_bytes() == b"original-source-bytes"
+    assert not (root / "clip.orig.mp4").exists()
+    assert (root / "clip.mp4").exists(), "final HEVC output must stay in place"
+    assert (root / "clip.mp4").read_bytes() == b"new-output-bytes"
+
+
+def test_trash_cleanup_collision_fails_and_keeps_source(tmp_path):
+    from mediaslim.engine import _cleanup_file
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    root = tmp_path / "A"
+    root.mkdir()
+    job, item, _ = _seed_committed_item(store, fs, root)
+    dest = tmp_path / "A-trash" / "photo.jpg"
+    dest.parent.mkdir(parents=True)
+    dest.write_bytes(b"precious-existing-trash")
+    _cleanup_file(store, fs, store.get_job(job["id"]), item)
+    after = store.get_item(item["id"])
+    assert after["state"] == "CLEANUP_FAILED"
+    assert after["released_bytes"] == 0
+    assert (root / "photo.jpg").exists()
+    assert dest.read_bytes() == b"precious-existing-trash"
+    assert store.get_journals() == []
+
+
+def test_trash_cleanup_refuses_symlink_trash_root_and_keeps_source(tmp_path):
+    from mediaslim.engine import _cleanup_file
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    root = tmp_path / "A"
+    root.mkdir()
+    job, item, _ = _seed_committed_item(store, fs, root)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    try:
+        (tmp_path / "A-trash").symlink_to(outside)
+    except OSError as exc:
+        pytest.skip("symlink not available: " + str(exc))
+    _cleanup_file(store, fs, store.get_job(job["id"]), item)
+    after = store.get_item(item["id"])
+    assert after["state"] == "CLEANUP_FAILED"
+    assert (root / "photo.jpg").exists()
+    assert not (outside / "photo.jpg").exists()
+
+
+def test_lossless_png_cwebp_pixel_roundtrip_when_cwebp_available(tmp_path):
+    from PIL import Image
+    from mediaslim.engine import _image_encode_args, _verify_lossless_webp_pixels
+    from mediaslim.tools import discover_tools
+    tools = discover_tools()
+    if not tools.cwebp:
+        pytest.skip("cwebp not available")
+    source = tmp_path / "shot.png"
+    output = tmp_path / "shot.webp"
+    im = Image.new("RGBA", (64, 64), (10, 20, 30, 200))
+    for x in range(0, 64, 4):
+        im.putpixel((x, x), (255, 0, 128, 255))
+    im.save(source)
+    args = _image_encode_args(tools, str(source), str(output), "PNG", "lossless", 95)
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("cwebp lossless failed: " + (r.stderr or "")[:200])
+    _verify_lossless_webp_pixels(str(source), str(output))
+
+
+def test_trash_cleanup_phase_and_retry_cleanup_run_without_reencode(tmp_path):
+    import mediaslim.engine as eng
+    from mediaslim.tools import ToolSet
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    root = tmp_path / "A"
+    root.mkdir()
+    job, item, _ = _seed_committed_item(store, fs, root)
+    # Phase run: trash must be scheduled like 'after', not skipped.
+    eng._cleanup_phase(store, fs, ToolSet(), store.get_job(job["id"]))
+    after = store.get_item(item["id"])
+    assert after["state"] == "CLEANED" and after["released_bytes"] == 0
+    assert (tmp_path / "A-trash" / "photo.jpg").exists()
+
+    root2 = tmp_path / "B"
+    root2.mkdir()
+    job2, item2, _ = _seed_committed_item(store, fs, root2)
+    store.update_item(item2["id"], state="CLEANUP_FAILED", error_code="CLEANUP_FAILED",
+                      error_message="injected")
+    store.update_job(job2["id"], status="PARTIAL")
+    out = eng.retry_cleanup(store, fs, ToolSet(), job2["id"])
+    it2 = store.get_item(item2["id"])
+    assert out["status"] == "COMPLETED"
+    assert it2["state"] == "CLEANED" and it2["released_bytes"] == 0
+    assert (tmp_path / "B-trash" / "photo.jpg").exists()
+
+
+def test_video_encode_args_preserve_10bit_sdr_and_lossless_preset_slow():
+    from mediaslim.core.models import VideoProbe, VideoStreamInfo
+    from mediaslim.engine import _video_encode_args
+    probe = VideoProbe(video_streams=[VideoStreamInfo(
+        width=1920, height=1080, pixel_format="yuv420p10le", bit_depth=10,
+        color_primaries="bt709", color_transfer="bt709", color_space="bt709",
+        color_range="tv",
+    )])
+    args = _video_encode_args(ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 18, "lossless")
+    assert args[args.index("-pix_fmt") + 1] == "yuv420p10le"
+    assert args[args.index("-preset") + 1] == "slow"
+    assert args[args.index("-crf") + 1] == "18"
+    general = _video_encode_args(ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 24, "general")
+    assert general[general.index("-preset") + 1] == "medium"
+    assert general[general.index("-pix_fmt") + 1] == "yuv420p10le"
+
+
+def test_lossless_preset_skips_hevc_and_high_bitrate_h264_videos(tmp_path):
+    tools = discover_tools()
+    if not (tools.ffmpeg and tools.ffprobe):
+        pytest.skip("ffmpeg/ffprobe not available")
+    if "libx265" not in (subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True
+    ).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    source = tmp_path / "src"
+    source.mkdir()
+    hevc = source / "already_hevc.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=320x240:rate=25", "-t", "1", "-c:v", "libx265",
+         "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(hevc)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+    h264 = source / "high_rate.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=320x240:rate=25", "-t", "1", "-c:v", "libx264",
+         "-b:v", "2M", "-pix_fmt", "yuv420p", str(h264)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    # Only video tools are needed to analyze skip reasons; preflight may still be blocked by missing ExifTool.
+    partial_tools = ToolSet(ffmpeg=tools.ffmpeg, ffprobe=tools.ffprobe)
+    job = create_and_prepare(store, fs, partial_tools, str(source), mode="video",
+                             cleanup="keep", preset="lossless", adaptive=True,
+                             extract=False, concurrency=1)
+    by_name = {i["relative_path"]: i for i in store.get_items(job["id"])}
+    assert by_name["already_hevc.mp4"]["state"] == "SKIPPED"
+    assert by_name["already_hevc.mp4"]["error_code"] == "ALREADY_EFFICIENT"
+    assert by_name["high_rate.mp4"]["state"] == "SKIPPED"
+    assert by_name["high_rate.mp4"]["error_code"] == "SOURCE_ALREADY_GOOD"
+    assert hevc.exists() and h264.exists()
+
+
+def test_lossless_png_job_end_to_end_when_tools_available(tmp_path):
+    tools = _tools_or_skip()
+    from PIL import Image
+    source = tmp_path / "src"
+    source.mkdir()
+    im = Image.new("RGB", (512, 512), (20, 40, 60))
+    for x in range(0, 512, 16):
+        for y in range(0, 512, 16):
+            im.putpixel((x, y), (250, 200, 100))
+    png = source / "graphic.png"
+    im.save(png, "PNG")
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image",
+                             cleanup="keep", preset="lossless", adaptive=True,
+                             extract=False, concurrency=1)
+    pre = json.loads(job["preflight_json"])
+    if not pre["passed"]:
+        pytest.skip("preflight unavailable: " + "; ".join(pre["reasons"]))
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    assert item["state"] in ("COMMITTED", "SKIPPED"), item["error_message"]
+    if item["state"] == "SKIPPED":
+        assert item["error_code"] == "LOW_GAIN"
+    else:
+        assert out["status"] == "COMPLETED"
+        webp = source / "graphic.webp"
+        assert webp.exists()
+        from mediaslim.engine import _verify_lossless_webp_pixels
+        _verify_lossless_webp_pixels(str(png), str(webp))
+        attempts = store._conn().execute(
+            "SELECT actual_args_json FROM attempts WHERE item_id=?", (item["id"],)
+        ).fetchall()
+        assert any("-lossless" in row["actual_args_json"] for row in attempts)

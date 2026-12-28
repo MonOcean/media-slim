@@ -49,7 +49,11 @@ def is_excluded_directory_name(name: str | None) -> bool:
     if not name:
         return False
     folded = name.casefold()
-    return folded in EXCLUDED_DIRECTORY_NAMES or folded.startswith(".trash-")
+    return (
+        folded in EXCLUDED_DIRECTORY_NAMES
+        or folded.startswith(".trash-")
+        or folded.endswith("-trash")
+    )
 
 
 def is_temp_file_name(name: str | None) -> bool:
@@ -201,6 +205,58 @@ def get_output_paths(original_path: str, mode: MediaMode) -> OutputPaths:
     )
 
 
+def get_trash_root(root_path: str) -> str | None:
+    """Return the sibling ``<root>-trash`` directory, or None for a filesystem root."""
+    key = comparison_key(root_path)
+    if not key:
+        return None
+    parent, name = split_parent(key)
+    if not name:
+        return None
+    if parent in ("", "/"):
+        base = parent
+    else:
+        base = parent.rstrip("/")
+    return (base + "/" if base not in ("", "/") else base) + name + "-trash"
+
+
+def _validate_relative_path(relative_path: str) -> str:
+    rel = str(relative_path or "").replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel.startswith("/") or (len(rel) > 1 and rel[1] == ":"):
+        raise ValueError("相对路径无效")
+    parts = rel.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("相对路径包含无效路径段")
+    return rel
+
+
+def get_trash_destination(root_path: str, relative_path: str) -> str:
+    """Map a source-relative path into the sibling trash root."""
+    trash_root = get_trash_root(root_path)
+    if trash_root is None:
+        raise ValueError("磁盘根目录不能作为回收站模式的分析目录")
+    rel = _validate_relative_path(relative_path)
+    destination = trash_root.rstrip("/") + "/" + rel
+    if not is_within_or_equal(trash_root, destination):
+        raise ValueError("回收站目标不在回收站目录内")
+    return destination
+
+
+def trash_relative_path(root_path: str, target_path: str) -> str:
+    """Compute the cleanup target's path relative to the analyzed root."""
+    root_key = comparison_key(root_path)
+    target_key = comparison_key(target_path)
+    if not root_key or not target_key:
+        raise ValueError("路径为空，无法计算回收站相对路径")
+    prefix = root_key if root_key.endswith("/") else root_key + "/"
+    if not target_key.casefold().startswith(prefix.casefold()):
+        raise ValueError("清理目标不在分析目录内，拒绝移入回收站")
+    rel = target_key[len(prefix):]
+    return _validate_relative_path(rel)
+
+
 def create_temp_path(original_path: str, id: object | None = None) -> str:
     """Creates a temporary output path in the same directory as the original file."""
     directory = directory_of(original_path)
@@ -215,6 +271,8 @@ def start_button_text(mode: CleanupMode) -> str:
         mode = CleanupMode(mode)
     if mode is CleanupMode.KEEP_SOURCE:
         return "开始转换（保留源文件）"
+    if mode is CleanupMode.TRASH:
+        return "开始转换并移入回收站"
     return "开始转换并清理"
 
 
@@ -227,6 +285,8 @@ def cleanup_mode_name(mode: CleanupMode) -> str:
         return "成功后立即入队清理"
     if mode is CleanupMode.KEEP_SOURCE:
         return "仅转换，保留源文件"
+    if mode is CleanupMode.TRASH:
+        return "转换结束后移入回收站"
     return mode.csharp_name
 
 
@@ -245,6 +305,12 @@ def cleanup_mode_description(mode: CleanupMode) -> str:
         )
     if mode is CleanupMode.KEEP_SOURCE:
         return "仅生成压缩输出，不删除任何源文件，实际释放空间为 0。"
+    if mode is CleanupMode.TRASH:
+        return (
+            "转换队列清空后，成功文件的原档（同名视频为 .orig 备份）会移入同级目录 "
+            "<分析目录>-trash 并保持相对路径；失败、跳过和校验不通过的文件保留原位。"
+            "移入回收站不会立即释放磁盘空间，清空回收站后才会释放；工具不会自动清空。"
+        )
     return ""
 
 
@@ -270,6 +336,9 @@ class PathPolicy:
     GetFinalOutputPath = staticmethod(get_final_output_path)
     GetBackupPath = staticmethod(get_backup_path)
     GetOutputPaths = staticmethod(get_output_paths)
+    GetTrashRoot = staticmethod(get_trash_root)
+    GetTrashDestination = staticmethod(get_trash_destination)
+    TrashRelativePath = staticmethod(trash_relative_path)
     CreateTempPath = staticmethod(create_temp_path)
     StartButtonText = staticmethod(start_button_text)
     CleanupModeName = staticmethod(cleanup_mode_name)
@@ -291,6 +360,9 @@ class PathPolicy:
     get_final_output_path = staticmethod(get_final_output_path)
     get_backup_path = staticmethod(get_backup_path)
     get_output_paths = staticmethod(get_output_paths)
+    get_trash_root = staticmethod(get_trash_root)
+    get_trash_destination = staticmethod(get_trash_destination)
+    trash_relative_path = staticmethod(trash_relative_path)
     create_temp_path = staticmethod(create_temp_path)
     start_button_text = staticmethod(start_button_text)
     cleanup_mode_name = staticmethod(cleanup_mode_name)
@@ -313,6 +385,9 @@ StemOf = stem_of
 GetFinalOutputPath = get_final_output_path
 GetBackupPath = get_backup_path
 GetOutputPaths = get_output_paths
+GetTrashRoot = get_trash_root
+GetTrashDestination = get_trash_destination
+TrashRelativePath = trash_relative_path
 CreateTempPath = create_temp_path
 StartButtonText = start_button_text
 CleanupModeName = cleanup_mode_name
@@ -338,6 +413,9 @@ __all__ = [
     "get_final_output_path",
     "get_backup_path",
     "get_output_paths",
+    "get_trash_root",
+    "get_trash_destination",
+    "trash_relative_path",
     "create_temp_path",
     "start_button_text",
     "cleanup_mode_name",
@@ -361,6 +439,9 @@ __all__ = [
     "GetFinalOutputPath",
     "GetBackupPath",
     "GetOutputPaths",
+    "GetTrashRoot",
+    "GetTrashDestination",
+    "TrashRelativePath",
     "CreateTempPath",
     "StartButtonText",
     "CleanupModeName",

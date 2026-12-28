@@ -172,6 +172,7 @@ h2 { margin: 0; letter-spacing: -0.035em; font-size: 25px; font-weight: 730; }
 .hint { margin: 9px 0 0; color: var(--faint); font-size: 12px; line-height: 1.6; }
 .hint.center { text-align: center; }
 .warning-hint { color: var(--warn); }
+.warning-hint.is-risk { color: var(--danger); font-weight: 600; }
 .btn {
   border: 1px solid transparent; border-radius: 13px;
   padding: 11px 17px; cursor: pointer; white-space: nowrap;

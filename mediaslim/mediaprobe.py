@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from typing import Any
 
 from .core.models import (
@@ -20,14 +21,81 @@ class ProbeError(RuntimeError):
     pass
 
 
-def probe_image_size(path: str) -> tuple[int, int, str, bool]:
-    """Return (width, height, pillow_format, is_animated) from image headers."""
+# IJG Annex K luminance quantization table (natural order, matches Pillow's
+# Image.quantization[0]).
+_IJG_LUMA_QTABLE = (
+    16, 11, 10, 16, 24, 40, 51, 61,
+    12, 12, 14, 19, 26, 58, 60, 55,
+    14, 13, 16, 24, 40, 57, 69, 56,
+    14, 17, 22, 29, 51, 87, 80, 62,
+    18, 22, 37, 56, 68, 109, 103, 77,
+    24, 35, 55, 64, 81, 104, 113, 92,
+    49, 64, 78, 87, 103, 121, 120, 101,
+    72, 92, 95, 98, 112, 100, 103, 99,
+)
+_IJG_LUMA_SUM = float(sum(_IJG_LUMA_QTABLE))
+
+
+@dataclass
+class ImageInfo:
+    width: int
+    height: int
+    format: str = ""
+    animated: bool = False
+    mode: str = ""
+    jpeg_quality: int | None = None
+
+
+def estimate_jpeg_quality_from_quantization(qtables: Any) -> int | None:
+    """Estimate the IJG JPEG quality from Pillow's quantization tables."""
+    if not isinstance(qtables, dict) or not qtables:
+        return None
+    table = qtables.get(0)
+    if table is None:
+        try:
+            table = next(iter(qtables.values()))
+        except StopIteration:
+            return None
+    try:
+        values = [float(v) for v in table]
+    except (TypeError, ValueError):
+        return None
+    if len(values) < 64:
+        return None
+    scale = 100.0 * sum(values[:64]) / _IJG_LUMA_SUM
+    if scale <= 0:
+        return 100
+    if scale <= 100.0:
+        quality = (200.0 - scale) / 2.0
+    else:
+        quality = 5000.0 / scale
+    return max(1, min(100, int(round(quality))))
+
+
+def probe_image_info(path: str) -> ImageInfo:
+    """Read dimensions, format, animation, pixel mode and JPEG quality estimate."""
     try:
         from PIL import Image
         with Image.open(path) as im:
-            return int(im.width), int(im.height), (im.format or ""), bool(getattr(im, "is_animated", False))
+            fmt = im.format or ""
+            jpeg_quality = None
+            if fmt.upper() == "JPEG":
+                jpeg_quality = estimate_jpeg_quality_from_quantization(
+                    getattr(im, "quantization", None)
+                )
+            return ImageInfo(
+                width=int(im.width), height=int(im.height), format=fmt,
+                animated=bool(getattr(im, "is_animated", False)),
+                mode=str(im.mode or ""), jpeg_quality=jpeg_quality,
+            )
     except Exception as exc:  # Pillow raises many image-specific types
         raise ProbeError(str(exc)) from exc
+
+
+def probe_image_size(path: str) -> tuple[int, int, str, bool]:
+    """Return (width, height, pillow_format, is_animated) from image headers."""
+    info = probe_image_info(path)
+    return info.width, info.height, info.format, info.animated
 
 
 def _as_int(v: Any) -> int:
@@ -169,6 +237,8 @@ def parse_video_probe(data: dict, frame_data: dict | None = None) -> VideoProbe:
                 info_tag=str(s.get("codec_tag_string") or ""), channels=_as_int(s.get("channels")),
                 sample_rate=_as_int(s.get("sample_rate")),
                 duration_seconds=_as_float(s.get("duration")), tags=_tags(s),
+                profile=str(s.get("profile") or ""),
+                bit_rate=_as_bitrate(s.get("bit_rate")),
             ))
         elif ctype == "subtitle":
             subtitles.append(SubtitleStreamInfo(

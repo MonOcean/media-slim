@@ -72,3 +72,22 @@ def test_tool_candidates_follow_repo_root_layout():
     dirs = _candidate_dirs()
     assert str(root / ".tools" / "bin") in dirs
     assert str(root / "tools") in dirs
+
+
+def test_ensure_directory_creates_nested_and_refuses_file_or_symlink(tmp_path):
+    fs = create_filesystem()
+    target = tmp_path / "a" / "b" / "c"
+    fs.ensure_directory(str(target))
+    assert target.is_dir()
+    fs.ensure_directory(str(target))
+    file_path = tmp_path / "plain.txt"
+    file_path.write_text("x")
+    with pytest.raises(OSError):
+        fs.ensure_directory(str(file_path))
+    link = tmp_path / "link"
+    try:
+        link.symlink_to(tmp_path / "a")
+    except OSError:
+        pytest.skip("symlink not available")
+    with pytest.raises(OSError):
+        fs.ensure_directory(str(link / "d"))
