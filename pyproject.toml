@@ -17,6 +17,7 @@ dev = ["pytest>=7"]
 
 [project.scripts]
 mediaslim = "mediaslim.cli:main"
+mediaslim-gui = "mediaslim.gui:main"
 
 [tool.setuptools]
 package-dir = {"" = "python"}

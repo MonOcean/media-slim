@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 — 2026-12-28
+
+Python cross-platform main implementation.
+
+### Added
+
+- New Python 3.11+ package (`python/mediaslim`) replacing the .NET/WPF main line: pure quality/path/state/metadata core, SQLite `jobs-python.db` store, scan/preflight, image WebP + video HEVC pipeline, reports, journal recovery, and CLI.
+- Cross-platform filesystem adapters (Windows / macOS / POSIX) behind one port; real root write/delete probe instead of OS-specific .NET file calls.
+- Local Flask web UI: New task, Current task, History, Duplicate analysis. Preview → preflight → start, progress, per-file states, pause/resume/cancel, batch `run-jobs`.
+- Journal intents persisted before F5 commit and F8 delete; crash recovery reconciles completed commits/cleanups and restores source backups when needed; never starts a new delete automatically.
+- Per-job `manifest.json` + `manifest.csv` reports; real cwebp EXIF/XMP and ffmpeg 10-bit HDR HEVC capability self-tests.
+- Per-root `file-fp.db` feature catalog, read-only exact/image/video duplicate candidate analysis, JSON/CSV export, and a Duplicates tab.
+- Exclusive cross-process job lock (fcntl / msvcrt); bounded analysis, per-task file concurrency and multi-job `run-jobs --parallel`.
+- PyInstaller build script; macOS arm64 one-file `.app` built and smoke-tested, including a full prepare → convert → report run.
+- README/DEVELOPMENT switched to the Python implementation; old .NET/WPF remains temporarily as a migration reference.
+
+### Tests
+
+- **98 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests).
+
 ## 0.2.2 — 2026-12-27
 
 Startup robustness for unwritable data directories.

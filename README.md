@@ -11,7 +11,7 @@ Windows、macOS、Linux 共用同一套核心逻辑；Windows 属性、macOS 路
 - **Python 0.3.0 是新的主实现**：核心规则、SQLite 任务库、扫描/预检、图片 WebP / 视频 HEVC 转换、元数据复核、清理、journal 恢复、重复分析、报告、CLI 与本地 Web UI。
 - 支持 Python **3.11+**；需要 ffmpeg / ffprobe / cwebp / ExifTool。
 - 旧的 .NET / WPF 版本（0.2.x）暂时保留在 `src/` 与 GitHub Releases 中作为迁移对照；它使用的 `jobs.db` 与 Python 版 `jobs-python.db` 互不干扰。
-- 三平台独立可执行包尚未完成；请目前按下面的“从源码运行”使用。
+- 本机 macOS arm64 已用 PyInstaller 构建并实跑 `.app`；Windows / Linux 需在对应系统各自构建，尚未签名/公证。
 
 ## 从源码运行
 
@@ -35,6 +35,16 @@ python3 -m mediaslim ui
 - `ExifTool`（Windows 使用 `exiftool.exe`；Unix 可用 Perl 脚本 + `perl`）
 
 工具查找顺序：`MEDIASLIM_TOOL_DIR` → 程序同目录的 `tools/` → 项目开发目录 `.tools/bin` → `PATH`。也可以分别用 `MEDIASLIM_FFMPEG`、`MEDIASLIM_FFPROBE`、`MEDIASLIM_CWEBP`、`MEDIASLIM_EXIFTOOL`、`MEDIASLIM_PERL` 指定完整路径。预检会实际执行 cwebp 元数据往返和 ffmpeg HDR10 10-bit HEVC 编解码自检。
+
+## 构建独立应用
+
+```bash
+python3 -m pip install pyinstaller
+python3 scripts/build_python_app.py              # 无控制台窗口的桌面应用
+python3 scripts/build_python_app.py --console    # 保留终端日志，便于诊断
+```
+
+输出在 `artifacts/python/<平台>-<架构>/`：macOS 是 `MediaSlim.app`，Windows 是 `MediaSlim.exe`，Linux 是可执行文件。构建必须在本机进行，PyInstaller 不能交叉编译。独立应用会在启动时打开本地界面，并在系统数据目录创建任务库。Windows/macOS 的代码签名、公证与安装包尚未完成。
 
 ## 使用界面
 

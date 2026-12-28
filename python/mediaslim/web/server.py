@@ -455,6 +455,11 @@ def serve(paths: AppPaths | None = None, *, open_browser: bool = True, port: int
     url = f"http://127.0.0.1:{port}/"
     if open_browser:
         threading.Timer(0.7, lambda: __import__("webbrowser").open(url)).start()
-    print(f"MediaSlim 本地界面：{url}")
-    print("关闭此终端或按 Ctrl+C 退出。")
+    def emit(message: str) -> None:
+        try:
+            print(message, flush=True)
+        except Exception:
+            pass
+    emit(f"MediaSlim 本地界面：{url}")
+    emit("关闭此终端或按 Ctrl+C 退出。")
     app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)
