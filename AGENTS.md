@@ -6,7 +6,7 @@
 
 1. 只有 F8 可以删除源文件。删除目标必须是 `cleanupTargetPath`，且绝不等于 `finalOutputPath`。同名视频只删 `.orig` 备份；其他只删原 `originalPath`。
 2. F4、F5、F6 全部成功之前不得入清理队列；F8 前必须再验证输出摘要、`metadata_checks.passed`、清理目标摘要和 journal 路径角色。不要用“同路径的当前文件”或“源没变”替代快照验证。
-3. 元数据缺失 / 被改写 / 无法验证是失败，不是警告。不要新增 silently strip、`-map_metadata -1`、放宽 `MetadataComparer` 或把 missing field 当作 OK 的捷径。编码前已确认无法保留 → `SKIPPED METADATA_UNSUPPORTED`；F4 才发现 → `FAILED`，都不提交、不清理。
+3. 元数据缺失 / 被改写 / 无法验证是失败，不是警告。唯一例外：预扫时已检测到并在预检中列出的 WebP 容器不支持字段（IPTC/Photoshop/File:Comment），且任务级 `allow_metadata_loss=1` 明确许可时，才可按该字段集合忽略；必须把被忽略字段写入 `metadata_checks.ignored_fields_json` 与报告。预扫未列出的字段、其他 required 字段缺失/改写、源快照变化仍必须失败或跳过，都不得提交、不清理。不要新增 silently strip、`-map_metadata -1`、放宽 `MetadataComparer` 或把 missing field 当作 OK 的捷径。未许可的 `METADATA_UNSUPPORTED` → `SKIPPED`；F4 才发现 → `FAILED`，都不提交、不清理。运行中不再要求用户审批。
 4. 低收益门槛固定（图片 15% / 视频 20%）。自适应只能提高画质；不要为达到节省阈值降低已计算的有效 quality / CRF。
 5. 默认清理策略必须保留；开始按钮文案必须随策略变化：“开始转换并清理” / “开始转换（保留源文件）”。
 6. 不覆盖已有目标 / `.orig`，不自动加序号；临时输出只能叫 `.mediaslim.<uuid>.tmp`，永不成为正式输出。
@@ -21,9 +21,10 @@
 - `mediaslim/engine.py`：扫描预检、F0–F8、暂停/取消/继续、并发。
 - `mediaslim/recovery.py`：journal 对账（F5 / F8 / 临时文件）。
 - `mediaslim/features.py`：MD5、pHash、`file-fp.db` 特征库、只读重复分析。
+- `mediaslim/sample.py`：图片 top5 / 单视频 1 分钟试样对比，只写应用数据目录 `samples/` 缓存。
 - `mediaslim/tool_selftests.py`：cwebp EXIF/XMP、ffmpeg 10-bit HDR HEVC 真能力自检。
-- `mediaslim/web/`：本地 Flask UI；`mediaslim/gui.py`：独立应用入口。
-- `tests/`：核心、适配、引擎、恢复、特征、Web API 与工具自检。
+- `mediaslim/web/`：本地 Flask UI；`mediaslim/gui.py`：pywebview 原生窗口客户端入口。
+- `tests/`：核心、适配、引擎、恢复、特征、Web API、试样、客户端与工具自检。
 
 ## 开发命令
 
@@ -40,7 +41,7 @@ python3 scripts/build_python_app.py     # 需要 PyInstaller
 
 ## 编辑约定
 
-- 中文文档与 UI 字符串；Python 使用类型标注；除现有 Flask / Pillow 与测试依赖外尽量不加包。
+- 中文文档与 UI 字符串；Python 使用类型标注；除现有 Flask / Pillow / pywebview 与测试依赖外尽量不加包。
 - 不要把 `.tools/`、`.work/`、`bin/`、`obj/`、`build/`、`*.egg-info/`、`*.db`、测试临时目录或真实媒体提交到仓库。
 - 不要提交任何密钥、token、个人路径、真实用户名 / 邮箱或私有样本。测试路径必须是 `tempfile` 临时目录。
 - 提交前运行全部测试与 `git diff --check`；不要削弱或跳过失败测试来“修绿”。新增安全路径必须有测试。

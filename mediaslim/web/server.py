@@ -1,6 +1,7 @@
 """Local Flask UI for the Python MediaSlim implementation."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -10,12 +11,13 @@ import threading
 import time
 from typing import Any
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, jsonify, render_template, request, send_file
 
 from ..app_paths import AppPaths
 from ..core.models import FileState, JobStatus
 from ..core.state_machine import file_state_label, job_status_label
-from ..engine import create_and_prepare, run_job, run_jobs, normalize_mode, normalize_cleanup, baseline_for
+from ..engine import (create_and_prepare, run_job, run_jobs, normalize_mode, normalize_cleanup,
+                      baseline_for, set_metadata_policy)
 from ..filelock import JobLockError
 from ..platforms import create_filesystem
 from ..store import JobStore, utcnow
@@ -58,6 +60,11 @@ class Runtime:
         self.batch_threads: list[threading.Thread] = []
         self.recovery_messages: list[str] = []
         try:
+            from ..sample import cleanup_sample_cache
+            cleanup_sample_cache(self.paths)
+        except Exception:
+            pass
+        try:
             from ..recovery import recover_incomplete
             self.recovery_messages = recover_incomplete(self.store, self.fs)
         except Exception as exc:
@@ -66,7 +73,7 @@ class Runtime:
     # ---------- job serialization ----------
     def job_dict(self, job: dict) -> dict:
         d = dict(job)
-        for k in ("adaptive", "extract", "pause_requested", "cancel_requested"):
+        for k in ("adaptive", "extract", "pause_requested", "cancel_requested", "allow_metadata_loss"):
             d[k] = _bool(d.get(k))
         d["status"] = str(d.get("status") or "DRAFT")
         d["status_label"] = _status_label(d["status"])
@@ -311,11 +318,27 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             adaptive = bool(body.get("adaptive", True))
             extract = bool(body.get("extract", True))
             concurrency = int(body.get("concurrency", 2))
+            allow_metadata_loss = bool(body.get("allow_metadata_loss", False))
             job = create_and_prepare(rt().store, rt().fs, rt().tools, root, mode, cleanup, preset,
-                                     baseline, adaptive, extract, concurrency)
+                                     baseline, adaptive, extract, concurrency,
+                                     allow_metadata_loss=allow_metadata_loss)
             return jsonify(rt().detail(job["id"]))
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/jobs/<job_id>/metadata-policy")
+    def api_metadata_policy(job_id: str):
+        r = rt()
+        body = request.get_json(silent=True) or {}
+        if "allow" not in body or not isinstance(body.get("allow"), bool):
+            return jsonify({"error": "allow 必须是布尔值"}), 400
+        if r.store.get_job(job_id) is None:
+            return jsonify({"error": "任务不存在"}), 404
+        try:
+            set_metadata_policy(r.store, job_id, bool(body.get("allow")))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify(r.detail(job_id))
 
     @app.post("/api/jobs/<job_id>/start")
     def api_start(job_id: str):
@@ -409,6 +432,48 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             })
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/samples")
+    def api_samples_create():
+        r = rt()
+        body = request.get_json(silent=True) or {}
+        root = str(body.get("root_path") or "").strip()
+        if not root:
+            return jsonify({"error": "请先选择目录"}), 400
+        try:
+            mode = normalize_mode(body.get("mode") or "image")
+            preset = str(body.get("preset") or "recommended")
+            raw_baseline = body.get("baseline")
+            baseline = baseline_for(
+                mode, preset,
+                int(raw_baseline) if raw_baseline not in (None, "") else None,
+            )
+            adaptive = bool(body.get("adaptive", True))
+            from ..sample import create_sample
+            result = create_sample(r.paths, r.fs, r.tools, root, mode, preset,
+                                   baseline, adaptive)
+            return jsonify(dataclasses.asdict(result))
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.get("/api/samples/<sample_id>")
+    def api_sample_get(sample_id: str):
+        try:
+            from ..sample import load_sample
+            return jsonify(dataclasses.asdict(load_sample(rt().paths, sample_id)))
+        except (ValueError, OSError):
+            return jsonify({"error": "试样不存在"}), 404
+
+    @app.get("/api/samples/<sample_id>/file/<name>")
+    def api_sample_file(sample_id: str, name: str):
+        try:
+            from ..sample import sample_file_path
+            path = sample_file_path(rt().paths, sample_id, name)
+            if not os.path.isfile(path):
+                raise FileNotFoundError(path)
+            return send_file(path, conditional=True, max_age=0)
+        except (ValueError, OSError):
+            return jsonify({"error": "试样文件不存在"}), 404
 
     @app.get("/api/duplicates")
     def api_duplicates():

@@ -202,8 +202,18 @@ def parse_video_probe(data: dict, frame_data: dict | None = None) -> VideoProbe:
     )
     if frame_data and videos:
         frames = frame_data.get("frames") or []
-        if isinstance(frames, list) and frames and isinstance(frames[0], dict):
-            frame = frames[0]
+        frame = None
+        if isinstance(frames, list):
+            primary_index = videos[0].index
+            for candidate in frames:
+                if isinstance(candidate, dict) and candidate.get("stream_index") == primary_index:
+                    frame = candidate
+                    break
+            if (frame is None and frames and isinstance(frames[0], dict)
+                    and "stream_index" not in frames[0]
+                    and frames[0].get("media_type") == "video"):
+                frame = frames[0]
+        if frame is not None:
             mastering = ""
             cll = ""
             dv = videos[0].is_dolby_vision
@@ -234,25 +244,52 @@ def parse_video_probe(data: dict, frame_data: dict | None = None) -> VideoProbe:
     return probe
 
 
+def _primary_video_indices(data: dict) -> list:
+    streams = data.get("streams") if isinstance(data, dict) else None
+    indices = []
+    if isinstance(streams, list):
+        for stream in streams:
+            if not isinstance(stream, dict) or stream.get("codec_type") != "video":
+                continue
+            disp = stream.get("disposition") or {}
+            if isinstance(disp, dict) and int(disp.get("attached_pic") or 0) != 0:
+                continue
+            if stream.get("index") is not None:
+                indices.append(stream.get("index"))
+    return indices
+
+
 def probe_video(tools: ToolSet, path: str) -> VideoProbe:
     if not tools.ffprobe:
         raise ProbeError("缺少 ffprobe")
     r = run_tool([tools.ffprobe, "-v", "error", "-print_format", "json", "-show_format",
-                  "-show_streams", "-show_chapters", "--", path], 120)
+                  "-show_streams", "-show_chapters", "-read_intervals", "%+#1",
+                  "-show_frames", "--", path], 120)
     if r.returncode != 0:
         raise ProbeError(f"ffprobe failed: {(r.stderr or r.stdout or '').strip()[:800]}")
     try:
         data = json.loads(r.stdout or "{}")
     except json.JSONDecodeError as exc:
         raise ProbeError(f"ffprobe JSON 无法解析：{exc}") from exc
-    frame_data = None
-    try:
-        fr = run_tool([tools.ffprobe, "-v", "error", "-select_streams", "v:0",
-                       "-read_intervals", "%+#1", "-show_frames", "-print_format", "json", "--", path], 120)
-        if fr.returncode == 0 and fr.stdout:
-            frame_data = json.loads(fr.stdout)
-    except Exception:
-        frame_data = None
+    frame_data = data
+    video_indices = _primary_video_indices(data)
+    if video_indices:
+        primary_index = video_indices[0]
+        frames = data.get("frames") if isinstance(data, dict) else None
+        has_primary = isinstance(frames, list) and any(
+            isinstance(f, dict) and f.get("stream_index") == primary_index for f in frames
+        )
+        if not has_primary:
+            fr = run_tool([tools.ffprobe, "-v", "error", "-select_streams", "v:0",
+                           "-read_intervals", "%+#1", "-show_frames",
+                           "-print_format", "json", "--", path], 120)
+            if fr.returncode == 0 and fr.stdout:
+                try:
+                    candidate = json.loads(fr.stdout)
+                    if isinstance(candidate, dict):
+                        frame_data = candidate
+                except json.JSONDecodeError:
+                    frame_data = data
     return parse_video_probe(data, frame_data)
 
 

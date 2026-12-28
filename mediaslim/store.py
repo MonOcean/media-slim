@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     adaptive INTEGER NOT NULL,
     extract INTEGER NOT NULL,
     concurrency INTEGER NOT NULL,
+    allow_metadata_loss INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     created_at TEXT NOT NULL,
     started_at TEXT,
@@ -93,6 +94,7 @@ CREATE TABLE IF NOT EXISTS metadata_checks (
     required_fields_json TEXT NOT NULL DEFAULT '[]',
     missing_fields_json TEXT NOT NULL DEFAULT '[]',
     changed_fields_json TEXT NOT NULL DEFAULT '[]',
+    ignored_fields_json TEXT NOT NULL DEFAULT '[]',
     passed INTEGER NOT NULL,
     source_digest TEXT,
     output_digest TEXT,
@@ -104,8 +106,9 @@ INSERT OR IGNORE INTO meta(key,value) VALUES('app_id','mediaslim');
 
 JOBS_COLUMNS = {
     "root_path", "mode", "cleanup", "preset", "baseline", "adaptive", "extract",
-    "concurrency", "status", "created_at", "started_at", "finished_at",
-    "pause_requested", "cancel_requested", "preflight_json", "error_message", "report_dir",
+    "concurrency", "allow_metadata_loss", "status", "created_at", "started_at",
+    "finished_at", "pause_requested", "cancel_requested", "preflight_json",
+    "error_message", "report_dir",
 }
 ITEM_COLUMNS = {
     "relative_path", "original_path", "final_output_path", "backup_path",
@@ -129,8 +132,23 @@ class JobStore:
         self.db_path = db_path
         self._local = threading.local()
         self._conn().executescript(SCHEMA)
+        self._migrate()
         self._conn().execute("PRAGMA journal_mode=WAL")
         self._conn().commit()
+
+    def _migrate(self) -> None:
+        conn = self._conn()
+        additions = (
+            ("jobs", "allow_metadata_loss",
+             "ALTER TABLE jobs ADD COLUMN allow_metadata_loss INTEGER NOT NULL DEFAULT 0"),
+            ("metadata_checks", "ignored_fields_json",
+             "ALTER TABLE metadata_checks ADD COLUMN ignored_fields_json TEXT NOT NULL DEFAULT '[]'"),
+        )
+        for table, column, sql in additions:
+            cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+            if column not in cols:
+                conn.execute(sql)
+        conn.commit()
 
     def _conn(self) -> sqlite3.Connection:
         conn = getattr(self._local, "conn", None)
@@ -155,15 +173,15 @@ class JobStore:
 
     def create_job(self, root_path: str, mode: str, cleanup: str, preset: str, baseline: int,
                    adaptive: bool, extract: bool, concurrency: int, preflight_json: str | None = None,
-                   status: str = "DRAFT") -> dict:
+                   status: str = "DRAFT", allow_metadata_loss: bool = False) -> dict:
         job_id = time.strftime("%Y%m%d-%H%M%S-", time.gmtime()) + f"{time.time_ns() % 1_000_000:06d}"
         now = utcnow()
         with self._conn() as conn:
             conn.execute(
                 "INSERT INTO jobs(id,root_path,mode,cleanup,preset,baseline,adaptive,extract,concurrency,"
-                "status,created_at,preflight_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+                "allow_metadata_loss,status,created_at,preflight_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, root_path, mode, cleanup, preset, baseline, int(adaptive), int(extract),
-                 int(concurrency), status, now, preflight_json),
+                 int(concurrency), int(bool(allow_metadata_loss)), status, now, preflight_json),
             )
         return self.get_job(job_id) or {}
 
@@ -182,6 +200,7 @@ class JobStore:
             return
         if "adaptive" in fields: fields["adaptive"] = int(bool(fields["adaptive"]))
         if "extract" in fields: fields["extract"] = int(bool(fields["extract"]))
+        if "allow_metadata_loss" in fields: fields["allow_metadata_loss"] = int(bool(fields["allow_metadata_loss"]))
         if "pause_requested" in fields: fields["pause_requested"] = int(bool(fields["pause_requested"]))
         if "cancel_requested" in fields: fields["cancel_requested"] = int(bool(fields["cancel_requested"]))
         q = "UPDATE jobs SET " + ", ".join(f"{k}=?" for k in fields) + " WHERE id=?"
@@ -284,20 +303,23 @@ class JobStore:
 
     def save_metadata_check(self, item_id: int, *, passed: bool, required_fields: list | None = None,
                             missing_fields: list | None = None, changed_fields: list | None = None,
+                            ignored_fields: list | None = None,
                             source_digest: str | None = None, output_digest: str | None = None) -> None:
         with self._conn() as conn:
             conn.execute(
                 "INSERT INTO metadata_checks(item_id,required_fields_json,missing_fields_json,"
-                "changed_fields_json,passed,source_digest,output_digest,checked_at) "
-                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
+                "changed_fields_json,ignored_fields_json,passed,source_digest,output_digest,checked_at) "
+                "VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
                 "required_fields_json=excluded.required_fields_json,"
                 "missing_fields_json=excluded.missing_fields_json,"
-                "changed_fields_json=excluded.changed_fields_json,passed=excluded.passed,"
+                "changed_fields_json=excluded.changed_fields_json,"
+                "ignored_fields_json=excluded.ignored_fields_json,passed=excluded.passed,"
                 "source_digest=excluded.source_digest,output_digest=excluded.output_digest,"
                 "checked_at=excluded.checked_at",
                 (item_id, json.dumps(required_fields or [], ensure_ascii=False),
                  json.dumps(missing_fields or [], ensure_ascii=False),
                  json.dumps(changed_fields or [], ensure_ascii=False),
+                 json.dumps(ignored_fields or [], ensure_ascii=False),
                  1 if passed else 0, source_digest, output_digest, utcnow()),
             )
 

@@ -12,14 +12,27 @@
 | `mediaslim/engine.py` | 扫描预检、图片/视频转换、提交、清理、暂停/取消/继续、并发调度。 |
 | `mediaslim/recovery.py` | 启动时对账 F5 / F8 journal 与中断状态。 |
 | `mediaslim/features.py` | `file-fp.db` 特征库、增量提取、父库复用、只读重复分析。 |
+| `mediaslim/sample.py` | 图片 top5 / 视频 1 分钟试样选择、缓存编码与 manifest（只写应用数据目录）。 |
 | `mediaslim/scanner.py` / `probe.py` | 魔数识别、排除规则、源目录写删探针。 |
-| `mediaslim/web/` | 本地 Flask UI；`gui.py` / `launcher_gui.py` 为独立应用入口。 |
+| `mediaslim/web/` | 本地 Flask UI 与 API；`gui.py` / `launcher_gui.py` 为 pywebview 原生窗口入口（不打开浏览器）。 |
 
 ## 运行流程
 
-1. `create_and_prepare` 扫描目录，执行写删探针与工具能力自检（cwebp 元数据往返、ffmpeg HDR10 10-bit HEVC 编解码），分析质量与元数据基线，并写入 `READY` 或 `DRAFT` 状态。
-2. `run_job` 先取得跨进程 job 锁，再以有界线程池并发处理 `QUEUED` item。每个文件独立执行完整转换与复核流程。
+1. `create_and_prepare` 扫描目录，执行写删探针与工具能力自检（cwebp 元数据往返、ffmpeg HDR10 10-bit HEVC 编解码），分析质量与元数据基线，并写入 `READY` 或 `DRAFT` 状态。图片候选在预扫时用 ExifTool 计算 WebP 不兼容字段并写入 `items.extra_json`，预检 JSON 返回 `metadata_unsupported_count/items` 与 `allow_metadata_loss`。
+2. `run_job` 先取得跨进程 job 锁，再以有界线程池并发处理 `QUEUED` item。每个文件独立执行完整转换与复核流程；同一 job 内使用线程安全的 `ExifToolPool` 常驻会话，并对源/输出摘要、元数据/probe 做文件内并行。
 3. 提交前写入 F5 journal，清理前写入 F8 journal。终态由 `determine_terminal` 根据 item 状态计算。
+
+## 元数据预扫许可
+
+- 预检阶段一次性展示每个图片文件会丢失的 WebP 容器不支持字段（`IPTC:*`、`Photoshop:*`、`File:Comment`），任务级设置 `jobs.allow_metadata_loss` 默认为 0。
+- 用户许可（`set_metadata_policy` / `POST /api/jobs/<id>/metadata-policy` / `metadata-policy` CLI）后，`_convert_image` 只忽略预扫列出的字段；出现预扫未列出的字段、源快照变化或其他必需字段缺失/改写仍失败/跳过，不提交不清理。
+- 被忽略字段记录在 `metadata_checks.ignored_fields_json` 与 `reports/<job>/manifest.{json,csv}`；F8 前仍要求 `metadata_checks.passed=1`。
+
+## 试样模式
+
+- `create_sample` 只读扫描源目录：图片按大小取 top5；视频取最大 1 个可处理视频，抽取最多 1 分钟片段（流复制失败时回退 H.264 重编码片段），再用与正式转换相同的参数编码为对比片段。
+- 所有样例文件写在应用数据目录 `samples/<sampleId>/`，随新试样/启动清理；不创建 job/item/journal/metadata_checks，不触碰源目录、正式输出或清理流程。
+- 前端试样面板提供图片滑块对比、并排视频同步播放与静态帧对仗；调参可应用到新建任务表单，之后仍走正式预检与 F0–F8。
 
 ## 安全写作与清理
 
@@ -53,6 +66,6 @@
 
 ## 测试
 
-`tests/` 是唯一的 Python 测试集，当前 **121** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、Web API 与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
+`tests/` 是唯一的 Python 测试集，当前 **143** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
 
 CI：`.github/workflows/python.yml` 在 Ubuntu / macOS 安装真实 ffmpeg / webp / ExifTool 后跑完整测试；Windows 运行不依赖外部工具的测试，缺少工具的场景自动跳过。

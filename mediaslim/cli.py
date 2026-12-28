@@ -7,7 +7,7 @@ import os
 import sys
 
 from .app_paths import resolve_data_paths
-from .engine import create_and_prepare, retry_cleanup, run_job, run_jobs
+from .engine import create_and_prepare, retry_cleanup, run_job, run_jobs, set_metadata_policy
 from .platforms import create_filesystem
 from .store import JobStore
 from .tools import discover_tools, tool_versions
@@ -62,6 +62,7 @@ def cmd_prepare(args) -> int:
     job = create_and_prepare(
         store, fs, tools, args.root, mode=args.mode, cleanup=args.cleanup, preset=args.preset,
         baseline=args.baseline, adaptive=args.adaptive, extract=args.extract, concurrency=args.concurrency,
+        allow_metadata_loss=getattr(args, "allow_metadata_loss", False),
     )
     if args.json:
         _json(job)
@@ -70,6 +71,11 @@ def cmd_prepare(args) -> int:
         print(f"状态：{job['status']}")
         pf = json.loads(job.get("preflight_json") or "{}")
         print(f"候选：{pf.get('candidate_count', 0)}；已跳过：{pf.get('skipped_count', 0)}")
+        unsupported = int(pf.get("metadata_unsupported_count", 0) or 0)
+        if unsupported:
+            print(f"WebP 不兼容元数据：{unsupported} 个文件；当前"
+                  + ("允许丢弃并压缩" if pf.get("allow_metadata_loss") else "不许可（这些文件将单独跳过）")
+                  + f"。可用 metadata-policy {job['id']} --allow/--deny 调整。")
         print(f"开始按钮：{pf.get('start_button_text', '')}")
         if pf.get("reasons"):
             print("预检阻断：")
@@ -105,6 +111,7 @@ def cmd_convert(args) -> int:
     job = create_and_prepare(
         store, fs, tools, args.root, mode=args.mode, cleanup=args.cleanup, preset=args.preset,
         baseline=args.baseline, adaptive=args.adaptive, extract=args.extract, concurrency=args.concurrency,
+        allow_metadata_loss=getattr(args, "allow_metadata_loss", False),
     )
     pf = json.loads(job.get("preflight_json") or "{}")
     if not pf.get("passed"):
@@ -197,6 +204,21 @@ def cmd_cancel(args) -> int:
     return 0
 
 
+def cmd_metadata_policy(args) -> int:
+    store, _, _ = _store(args)
+    try:
+        job = set_metadata_policy(store, args.job_id, bool(args.allow))
+    except ValueError as exc:
+        print(f"设置元数据许可失败：{exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        _json(job)
+    else:
+        state = "允许丢弃并压缩" if job.get("allow_metadata_loss") else "不许可（不兼容文件单独跳过）"
+        print(f"任务 {job['id']}：{state}")
+    return 0
+
+
 def cmd_recover(args) -> int:
     store, fs, _ = _store(args)
     from .recovery import recover_incomplete
@@ -284,6 +306,8 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--adaptive", action=argparse.BooleanOptionalAction, default=True)
         sp.add_argument("--extract", action=argparse.BooleanOptionalAction, default=True)
         sp.add_argument("--concurrency", type=int, default=2)
+        sp.add_argument("--allow-metadata-loss", action="store_true",
+                        help="预检时允许丢弃 WebP 不兼容元数据并继续压缩")
 
     pr = sub.add_parser("prepare", help="创建任务 + 扫描 + 预检")
     add_job_options(pr)
@@ -323,6 +347,14 @@ def build_parser() -> argparse.ArgumentParser:
         sp = sub.add_parser(name, help=name)
         sp.add_argument("job_id")
         sp.set_defaults(func=fn)
+
+    mp = sub.add_parser("metadata-policy", help="设置预检阶段是否允许丢弃 WebP 不兼容元数据")
+    mp.add_argument("job_id")
+    mp_group = mp.add_mutually_exclusive_group(required=True)
+    mp_group.add_argument("--allow", dest="allow", action="store_true")
+    mp_group.add_argument("--deny", dest="allow", action="store_false")
+    mp.add_argument("--json", action="store_true")
+    mp.set_defaults(func=cmd_metadata_policy)
 
     rec = sub.add_parser("recover", help="对账崩溃后的 journal / 中断任务")
     rec.add_argument("--json", action="store_true")

@@ -696,3 +696,15 @@ def test_video_comparer_class_alias_surface():
     found, value = VideoMetadataComparer.TryGetTag({"TITLE": "x"}, "title")
     assert found and value == "x"
     assert isinstance(MetadataComparisonResult.ok(), MetadataComparisonResult)
+
+
+def test_ignored_fields_are_skipped_but_other_required_fields_still_fail():
+    source = ('[{"IFD0:Make":"Cam","IPTC:Keywords":"k","Photoshop:XResolution":300}]')
+    output = '[{"IFD0:Make":"Cam"}]'
+    assert not compare_images(source, output).passed
+    r = compare_images(source, output, ignored_fields=["IPTC:Keywords", "Photoshop:XResolution"])
+    assert r.passed, r.summary
+    assert compare_images(source, '[{"IFD0:Make":"Other"}]',
+                          ignored_fields=["IPTC:Keywords", "Photoshop:XResolution"]).changed_fields == ["IFD0:Make"]
+    # 只忽略列出的字段，其他 unsupported 字段仍失败
+    assert not compare_images(source, output, ignored_fields=["IPTC:Keywords"]).passed

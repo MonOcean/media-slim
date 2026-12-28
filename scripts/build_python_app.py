@@ -59,6 +59,7 @@ def main() -> int:
         "--console" if (args.console or sys.platform.startswith("linux")) else "--windowed",
         "--paths", str(root),
         "--collect-submodules", "mediaslim",
+        "--collect-all", "webview",
         "--add-data", f"{root / 'mediaslim' / 'web' / 'templates'}{os.pathsep}mediaslim/web/templates",
         "--add-data", f"{root / 'mediaslim' / 'web' / 'static'}{os.pathsep}mediaslim/web/static",
         "--distpath", str(dist_dir),

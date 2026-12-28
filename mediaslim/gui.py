@@ -1,30 +1,92 @@
-"""Frozen-application entry point: launch only the local media UI."""
-
+"""Native desktop client entry point (pywebview window around the local UI)."""
 from __future__ import annotations
 
 import os
+import socket
 import sys
+import threading
+import time
+
+from .app_paths import resolve_data_paths
+from .web.server import create_app, find_free_port
+
+
+def _show_error(message: str) -> None:
+    if sys.stderr is not None:
+        try:
+            print(message, file=sys.stderr)
+            return
+        except Exception:
+            pass
+    try:
+        import tkinter.messagebox
+        tkinter.messagebox.showerror("MediaSlim", message)
+    except Exception:
+        pass
+
+
+def _start_server(paths, port: int):
+    app = create_app(paths)
+
+    def run() -> None:
+        app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)
+
+    thread = threading.Thread(target=run, daemon=True, name="mediaslim-server")
+    thread.start()
+    return thread
+
+
+def _wait_for_server(port: int, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), 0.2):
+                return
+        except OSError:
+            time.sleep(0.05)
+    raise RuntimeError(f"本地界面服务启动超时（端口 {port}）")
+
+
+class _Api:
+    def __init__(self, webview_module) -> None:
+        self._webview = webview_module
+
+    def pick_folder(self) -> str | None:
+        try:
+            result = self._webview.create_file_dialog(self._webview.FOLDER_DIALOG)
+        except Exception:
+            return None
+        if not result:
+            return None
+        if isinstance(result, (list, tuple)):
+            return str(result[0]) if result else None
+        return str(result)
 
 
 def main() -> int:
     try:
-        from .app_paths import resolve_data_paths
-        from .web.server import serve
+        import webview
+    except Exception:
+        _show_error("MediaSlim 需要 pywebview 来打开原生窗口。请运行：python3 -m pip install pywebview")
+        return 1
+    try:
+        paths = resolve_data_paths()
         port_text = os.environ.get("MEDIASLIM_UI_PORT", "")
-        port = int(port_text) if port_text.isdigit() else None
-        serve(resolve_data_paths(), open_browser=not os.environ.get("MEDIASLIM_NO_BROWSER"),
-              port=port)
+        port = int(port_text) if port_text.isdigit() else find_free_port(8765)
+        _start_server(paths, port)
+        _wait_for_server(port)
+        webview.create_window(
+            "MediaSlim",
+            f"http://127.0.0.1:{port}/",
+            width=1280,
+            height=860,
+            min_size=(1024, 720),
+            js_api=_Api(webview),
+        )
+        webview.start()
         return 0
-    except Exception as exc:  # no console in windowed builds: show a native message if possible
-        message = f"MediaSlim 无法启动：\n\n{type(exc).__name__}: {exc}"
-        try:
-            import tkinter.messagebox
-            tkinter.messagebox.showerror("MediaSlim", message)
-        except Exception:
-            try:
-                print(message, file=sys.stderr)
-            except Exception:
-                pass
+    except Exception as exc:
+        _show_error(f"MediaSlim 无法启动：\n\n{type(exc).__name__}: {exc}")
         return 1
 
 

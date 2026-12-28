@@ -14,7 +14,7 @@ import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from email.utils import parsedate_to_datetime
-from typing import Any
+from typing import Any, Iterable
 
 from .models import MetadataComparisonResult, VideoProbe
 from .quality import display_dimensions, normalize_rotation
@@ -121,13 +121,15 @@ def required_field_keys(source_json: str) -> list[str]:
     return keys
 
 
-def compare_images(source_json: str, output_json: str) -> MetadataComparisonResult:
+def compare_images(source_json: str, output_json: str,
+                   ignored_fields: Iterable[str] | None = None) -> MetadataComparisonResult:
     source = parse_image_metadata(source_json)
     destination = parse_image_metadata(output_json)
+    ignored = set(ignored_fields or ())
     missing: list[str] = []
     changed: list[str] = []
     for key, value in source.items():
-        if not is_required_field(key) or not is_non_empty(value):
+        if key in ignored or not is_required_field(key) or not is_non_empty(value):
             continue
         if key not in destination or not is_non_empty(destination[key]):
             missing.append(key)

@@ -19,19 +19,16 @@ def write_report(store: JobStore, job_id: str) -> str:
     os.makedirs(report_dir, exist_ok=True)
     items = store.get_items(job_id)
     counts = store.counts(job_id)
-    manifest = {
-        "schema": "mediaslim-manifest-python-1",
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "job": {
-            "id": job["id"], "root_path": job["root_path"], "mode": job["mode"],
-            "cleanup": job["cleanup"], "preset": job["preset"], "baseline": job["baseline"],
-            "adaptive": bool(job["adaptive"]), "extract": bool(job["extract"]),
-            "concurrency": job["concurrency"], "status": job["status"],
-            "created_at": job["created_at"], "started_at": job["started_at"],
-            "finished_at": job["finished_at"], "error_message": job.get("error_message"),
-        },
-        "counts": counts,
-        "items": [{
+    report_items = []
+    for it in items:
+        check = store.get_metadata_check(it["id"])
+        try:
+            ignored = json.loads((check or {}).get("ignored_fields_json") or "[]")
+        except (TypeError, ValueError):
+            ignored = []
+        if not isinstance(ignored, list):
+            ignored = []
+        report_items.append({
             "id": it["id"], "relative_path": it["relative_path"],
             "original_path": it["original_path"], "final_output_path": it["final_output_path"],
             "backup_path": it.get("backup_path"), "cleanup_target_path": it["cleanup_target_path"],
@@ -40,8 +37,23 @@ def write_report(store: JobStore, job_id: str) -> str:
             "effective_params_json": it.get("effective_params_json"), "state": it["state"],
             "output_size": it.get("output_size"), "output_digest": it.get("output_digest"),
             "error_code": it.get("error_code"), "error_message": it.get("error_message"),
+            "ignored_fields": ignored,
             "released_bytes": it["released_bytes"], "updated_at": it["updated_at"],
-        } for it in items],
+        })
+    manifest = {
+        "schema": "mediaslim-manifest-python-1",
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "job": {
+            "id": job["id"], "root_path": job["root_path"], "mode": job["mode"],
+            "cleanup": job["cleanup"], "preset": job["preset"], "baseline": job["baseline"],
+            "adaptive": bool(job["adaptive"]), "extract": bool(job["extract"]),
+            "allow_metadata_loss": bool(job.get("allow_metadata_loss")),
+            "concurrency": job["concurrency"], "status": job["status"],
+            "created_at": job["created_at"], "started_at": job["started_at"],
+            "finished_at": job["finished_at"], "error_message": job.get("error_message"),
+        },
+        "counts": counts,
+        "items": report_items,
     }
     json_path = os.path.join(report_dir, "manifest.json")
     with open(json_path, "w", encoding="utf-8") as f:
@@ -50,12 +62,13 @@ def write_report(store: JobStore, job_id: str) -> str:
     columns = [
         "relative_path", "kind", "source_size", "output_size", "state", "released_bytes",
         "error_code", "error_message", "source_tier", "effective_params_json",
-        "original_path", "final_output_path", "cleanup_target_path",
+        "ignored_fields", "original_path", "final_output_path", "cleanup_target_path",
     ]
     with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.DictWriter(f, fieldnames=columns, extrasaction="ignore")
         w.writeheader()
-        for it in items:
-            w.writerow({k: it.get(k) for k in columns})
+        for it in report_items:
+            w.writerow({k: (json.dumps(it.get(k), ensure_ascii=False)
+                            if k == "ignored_fields" else it.get(k)) for k in columns})
     store.update_job(job_id, report_dir=report_dir)
     return report_dir

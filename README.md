@@ -32,11 +32,14 @@ python3 -m pip install -e .
 # 2. 确认外部工具可用
 python3 -m mediaslim tools
 
-# 3. 启动本地界面（自动打开浏览器）
+# 3. 启动原生客户端窗口（pywebview，不打开浏览器）
+python3 -m mediaslim-gui
+
+# 开发/排查时仍可使用浏览器界面
 python3 -m mediaslim ui
 ```
 
-界面地址是 `http://127.0.0.1:8765/`；端口被占用时会自动顺延。`--no-browser` 不自动打开浏览器，`--port` 可指定端口。
+`python3 -m mediaslim-gui`（或 `python3 -m mediaslim.gui`）使用 pywebview 打开独立桌面窗口，不再唤起系统浏览器；需要平台 WebView 运行时（macOS 内置 WKWebView，Windows 需 WebView2，Linux 需 WebKitGTK/Qt 系统库）。`mediaslim ui` 保留为浏览器模式/开发入口，界面地址是 `http://127.0.0.1:8765/`；端口被占用时会自动顺延。`--no-browser` 不自动打开浏览器，`--port` 可指定端口。
 
 外部工具要求：
 
@@ -69,11 +72,16 @@ python3 scripts/build_python_app.py --console    # 保留终端日志，便于�
 
 主流程只有三步：**选择目录 → 扫描并预检 → 开始转换**。预检会显示候选数量、预计空间、阻断原因和将要采用的清理策略。预检只在源目录创建并立即删除一个探测器文件，不会转换或删除媒体。
 
+新建任务页提供**试样对比**：图片取源文件最大的 5 张，视频取最大的 1 个并随机抽取 1 分钟（不足 1 分钟取全片）；只写入应用数据目录 `samples/` 缓存，不删除源文件、不占正式输出。可以左右对比并调整预设、quality/CRF、源质量自适应后把参数应用到任务表单。
+
+预检会列出各文件会丢失的 WebP 不兼容元数据字段：勾选允许则忽略这些字段并压缩（被忽略字段写入 `metadata_checks` 与报告），不勾选则这些文件单独跳过、其余文件照常处理；运行过程中不再询问。
+
 ## 安全规则
 
 - 只有清理步骤（F8）会删除源文件；**最终输出永远不是清理目标**。
 - 只有转换、元数据复核、提交都成功的文件才能进入清理队列。
 - 失败、跳过、低收益、元数据不匹配、目标已存在的文件都会保留原件。
+- 预检列出 WebP 无法保留的字段；仅当任务级明确许可时忽略预扫列出的字段，其他必需元数据仍严格校验并记录被忽略字段；不许可时这些文件单独跳过。
 - 删除不经过回收站，MediaSlim 无法撤销。
 - 有失败项时其他成功项仍可能被清理，任务终态为 `PARTIAL`，并明确标示失败原件保留。
 - 同名视频（`clip.mp4`）会先把源文件改名为 `clip.orig.mp4`，新输出占用 `clip.mp4`，清理时只删除 `.orig` 备份。
@@ -103,6 +111,9 @@ python3 scripts/build_python_app.py --console    # 保留终端日志，便于�
 ```bash
 python3 -m mediaslim scan "D:\Photos" --mode image
 python3 -m mediaslim prepare "D:\Photos" --mode image --cleanup keep
+python3 -m mediaslim prepare "D:\Photos" --mode image --allow-metadata-loss
+python3 -m mediaslim metadata-policy <jobId> --allow
+python3 -m mediaslim metadata-policy <jobId> --deny
 python3 -m mediaslim run-job <jobId>
 python3 -m mediaslim convert "D:\Photos" --mode image --cleanup after --concurrency 4
 python3 -m mediaslim run-jobs <jobId1> <jobId2> --parallel 2
@@ -123,7 +134,7 @@ python3 -m mediaslim retry-cleanup <jobId>
 - macOS：`~/Library/Application Support/MediaSlim/`
 - Linux：`$XDG_DATA_HOME/MediaSlim/` 或 `~/.local/share/MediaSlim/`
 
-任务数据库是 `jobs-python.db`，报告保存在 `reports/<jobId>/manifest.json` 和 `manifest.csv`。源目录的特征库是 `file-fp.db`（只在特征提取时写入；重复分析只读）。
+任务数据库是 `jobs-python.db`，报告保存在 `reports/<jobId>/manifest.json` 和 `manifest.csv`。源目录的特征库是 `file-fp.db`（只在特征提取时写入；重复分析只读）。试样缓存位于数据目录 `samples/`，启动时清理，不写源目录。
 
 ## 测试与开发
 
@@ -131,7 +142,7 @@ python3 -m mediaslim retry-cleanup <jobId>
 python3 -m pytest tests -q
 ```
 
-当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检与 Web API，共 **121** 个测试。测试只用系统临时目录与合成样本。
+当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检、Web API、试样模式、元数据预扫许可与 pywebview 客户端入口，共 **143** 个测试。测试只用系统临时目录与合成样本。
 
 ### CI / 发布
 
@@ -142,7 +153,7 @@ python3 -m pytest tests -q
 
 ## 已知限制
 
-- Windows / Linux 的独立构建和各平台安装包尚未完成；macOS arm64 已在本机构建验证。
+- Windows / Linux 的独立构建、pywebview 原生窗口与各平台安装包尚未验收；macOS arm64 已在本机构建验证。
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；但仍未与转换 lineage 回填联动。
 - 未启用硬件编码；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等会安全跳过。
 - Windows 真机验证、长路径、SMB 断线、托盘/通知等跨平台场景仍需补充。

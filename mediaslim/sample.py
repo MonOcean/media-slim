@@ -1,0 +1,421 @@
+"""Lightweight sample comparison: top-5 images or one 1-minute video clip.
+
+Sample outputs live only in the application data directory and never participate
+in jobs, journals, metadata proofs, formal output paths, or cleanup.
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import random
+import re
+import shutil
+import time
+import uuid
+from dataclasses import dataclass, field
+
+from . import exiftool, mediaprobe
+from .app_paths import AppPaths
+from .core.metadata_compare import find_fields_unsupported_by_webp
+from .core.models import ImageQualitySignals, MediaMode, VideoProbe
+from .core.quality import (
+    compute_effective_image, compute_effective_video, evaluate_image, evaluate_video,
+)
+from .engine import (
+    _unsupported_video_reason, _video_encode_args, baseline_for, normalize_mode,
+    validate_options,
+)
+from .scanner import scan_tree
+from .tools import ToolSet, run_tool
+
+
+@dataclass
+class SampleItem:
+    kind: str
+    relative_path: str
+    original_path: str
+    original_preview: str
+    converted_preview: str
+    source_size: int
+    output_size: int
+    effective: int
+    source_tier: str = ""
+    width: int = 0
+    height: int = 0
+    duration_seconds: float = 0.0
+    segment_start: float = 0.0
+    segment_end: float = 0.0
+    unsupported_metadata: list[str] = field(default_factory=list)
+    frames: list[dict[str, str]] = field(default_factory=list)
+
+
+@dataclass
+class SampleResult:
+    id: str
+    mode: str
+    root_path: str
+    created_at: str
+    preset: str
+    baseline: int
+    adaptive: bool
+    items: list[SampleItem]
+    warnings: list[str] = field(default_factory=list)
+
+
+_SAMPLE_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]*$")
+_BROWSER_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
+
+
+def samples_root(paths: AppPaths) -> str:
+    return os.path.join(paths.root, "samples")
+
+
+def _validate_sample_id(sample_id: str) -> str:
+    if not isinstance(sample_id, str) or not _SAMPLE_ID_RE.fullmatch(sample_id):
+        raise ValueError("非法的试样 id")
+    return sample_id
+
+
+def _sample_dir(paths: AppPaths, sample_id: str) -> str:
+    _validate_sample_id(sample_id)
+    return os.path.join(samples_root(paths), sample_id)
+
+
+def cleanup_sample_cache(paths: AppPaths) -> None:
+    root = samples_root(paths)
+    if not os.path.isdir(root):
+        return
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return
+    for name in entries:
+        p = os.path.join(root, name)
+        try:
+            if os.path.isdir(p) and not os.path.islink(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.unlink(p)
+        except OSError:
+            pass
+
+
+def _choose_segment(duration_seconds: float,
+                    rng: random.Random | None = None) -> tuple[float, float]:
+    duration = max(0.0, float(duration_seconds))
+    if duration <= 60.0:
+        return (0.0, duration)
+    r = rng if rng is not None else random.Random()
+    return (r.uniform(0.0, duration - 60.0), 60.0)
+
+
+def sample_file_path(paths: AppPaths, sample_id: str, name: str) -> str:
+    base = os.path.realpath(_sample_dir(paths, sample_id))
+    if (not isinstance(name, str) or not name or name in (".", "..")
+            or name != os.path.basename(name) or "/" in name or "\\" in name):
+        raise ValueError("非法的试样文件名")
+    candidate = os.path.realpath(os.path.join(base, name))
+    try:
+        inside = os.path.commonpath([base, candidate]) == base
+    except ValueError:
+        inside = False
+    if not inside or candidate == base:
+        raise ValueError("非法的试样文件路径")
+    return candidate
+
+
+def load_sample(paths: AppPaths, sample_id: str) -> SampleResult:
+    sample_dir = _sample_dir(paths, sample_id)
+    with open(os.path.join(sample_dir, "manifest.json"), encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("试样 manifest 格式错误")
+    item_fields = {f.name for f in dataclasses.fields(SampleItem)}
+    items = [
+        SampleItem(**{k: v for k, v in it.items() if k in item_fields})
+        for it in (data.get("items") or []) if isinstance(it, dict)
+    ]
+    return SampleResult(
+        id=str(data.get("id") or sample_id),
+        mode=str(data.get("mode") or "image"),
+        root_path=str(data.get("root_path") or ""),
+        created_at=str(data.get("created_at") or ""),
+        preset=str(data.get("preset") or "recommended"),
+        baseline=int(data.get("baseline") or 0),
+        adaptive=bool(data.get("adaptive")),
+        items=items,
+        warnings=list(data.get("warnings") or []),
+    )
+
+
+def _write_manifest(paths: AppPaths, result: SampleResult) -> None:
+    sample_dir = _sample_dir(paths, result.id)
+    os.makedirs(sample_dir, exist_ok=True)
+    with open(os.path.join(sample_dir, "manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(dataclasses.asdict(result), f, ensure_ascii=False, indent=2)
+
+
+def _extract_frame(tools: ToolSet, source: str, at: float, dest: str,
+                   warnings: list[str]) -> bool:
+    r = run_tool([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-ss", f"{at:.3f}", "-i", source, "-frames:v", "1", "-q:v", "2", dest,
+    ], 120)
+    if r.returncode != 0 or not os.path.isfile(dest) or os.path.getsize(dest) == 0:
+        warnings.append(f"抽取对比帧失败：{os.path.basename(dest)}")
+        try:
+            if os.path.exists(dest):
+                os.unlink(dest)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
+                   adaptive: bool, sample_id: str) -> tuple[list[SampleItem], list[str]]:
+    warnings: list[str] = []
+    items: list[SampleItem] = []
+    sample_dir = os.path.join(samples_root(paths), sample_id)
+    scan = scan_tree(fs, root, MediaMode.IMAGE)
+    candidates = sorted(
+        scan.items,
+        key=lambda it: (-int(it["source_size"]), str(it["relative_path"])),
+    )
+    for candidate in candidates:
+        if len(items) >= 5:
+            break
+        if candidate.get("backup_path"):
+            if fs.exists(candidate["backup_path"]):
+                continue
+        elif fs.exists(candidate["final_output_path"]):
+            continue
+        original = candidate["original_path"]
+        try:
+            width, height, pillow_fmt, animated = mediaprobe.probe_image_size(original)
+        except (mediaprobe.ProbeError, OSError, ValueError) as exc:
+            warnings.append(f"{candidate['relative_path']}：无法读取图片信息（{exc}）")
+            continue
+        if animated:
+            continue
+        signals = ImageQualitySignals(
+            file_size_bytes=int(candidate["source_size"]), width=width, height=height,
+            is_lossy=(candidate["kind"] == "JPEG"), format=pillow_fmt or candidate["kind"],
+        )
+        assessment = evaluate_image(signals)
+        effective_obj = compute_effective_image(baseline, assessment.tier, bool(adaptive))
+        effective = int(effective_obj.effective)
+        try:
+            meta = exiftool.read_image_metadata_json(tools, original)
+            unsupported = find_fields_unsupported_by_webp(meta)
+        except (exiftool.ExifToolError, ValueError, OSError) as exc:
+            warnings.append(f"{candidate['relative_path']}：无法读取元数据（{exc}）")
+            continue
+        idx = len(items)
+        suffix = os.path.splitext(original)[1].lower()
+        converted_name = f"img-{idx}-converted.webp"
+        converted_path = os.path.join(sample_dir, converted_name)
+        original_path = os.path.join(sample_dir, f"img-{idx}-original{suffix}")
+        try:
+            if suffix in _BROWSER_IMAGE_SUFFIXES:
+                shutil.copyfile(original, original_path)
+                original_name = os.path.basename(original_path)
+            else:
+                from PIL import Image
+                original_path = os.path.join(sample_dir, f"img-{idx}-original.png")
+                with Image.open(original) as im:
+                    im.save(original_path, format="PNG")
+                original_name = os.path.basename(original_path)
+        except Exception as exc:
+            warnings.append(f"{candidate['relative_path']}：无法生成原图预览（{exc}）")
+            continue
+        args = [tools.cwebp, "-quiet", "-q", str(effective), "-m", "4",
+                "-metadata", "all", "-mt", original, "-o", converted_path]
+        r = run_tool(args, 600)
+        if r.returncode != 0 or not os.path.isfile(converted_path):
+            warnings.append(f"{candidate['relative_path']}：cwebp 试样失败 "
+                            + (r.stderr or r.stdout or "").strip()[:160])
+            try:
+                if os.path.exists(original_path):
+                    os.unlink(original_path)
+                if os.path.exists(converted_path):
+                    os.unlink(converted_path)
+            except OSError:
+                pass
+            continue
+        items.append(SampleItem(
+            kind="image",
+            relative_path=str(candidate["relative_path"]),
+            original_path=original,
+            original_preview=original_name,
+            converted_preview=converted_name,
+            source_size=int(candidate["source_size"]) or os.path.getsize(original),
+            output_size=os.path.getsize(converted_path),
+            effective=effective,
+            source_tier=assessment.tier.value,
+            width=width,
+            height=height,
+            unsupported_metadata=unsupported,
+        ))
+    if not items:
+        warnings.append("没有可试样的图片")
+    return items, warnings
+
+
+def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
+                  adaptive: bool, preset: str, sample_dir: str
+                  ) -> tuple[list[SampleItem], list[str]]:
+    warnings: list[str] = []
+    scan = scan_tree(fs, root, MediaMode.VIDEO)
+    candidates = sorted(
+        scan.items,
+        key=lambda it: (-int(it["source_size"]), str(it["relative_path"])),
+    )
+    chosen = None
+    chosen_probe: VideoProbe | None = None
+    for candidate in candidates:
+        if candidate.get("backup_path"):
+            if fs.exists(candidate["backup_path"]):
+                continue
+        elif fs.exists(candidate["final_output_path"]):
+            continue
+        try:
+            probe = mediaprobe.probe_video(tools, candidate["original_path"])
+        except (mediaprobe.ProbeError, OSError, ValueError) as exc:
+            warnings.append(f"{candidate['relative_path']}：无法读取视频信息（{exc}）")
+            continue
+        reason = _unsupported_video_reason(probe)
+        if reason:
+            warnings.append(f"{candidate['relative_path']}：视频特性不支持（{reason}）")
+            continue
+        chosen = candidate
+        chosen_probe = probe
+        break
+    if chosen is None or chosen_probe is None:
+        raise ValueError("没有可试样的视频")
+
+    original = chosen["original_path"]
+    duration = chosen_probe.duration_seconds
+    if duration <= 0:
+        raise ValueError("无法确定视频时长")
+    start, length = _choose_segment(duration)
+    if length <= 0:
+        raise ValueError("视频试样时长为 0")
+    original_clip = os.path.join(sample_dir, "video-original.mp4")
+    converted_clip = os.path.join(sample_dir, "video-converted.mp4")
+    r = run_tool([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-ss", f"{start:.3f}", "-i", original, "-t", f"{length:.3f}",
+        "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero",
+        "-movflags", "+faststart", original_clip,
+    ], 600)
+    if r.returncode != 0 or not os.path.isfile(original_clip):
+        warnings.append("视频片段流复制失败，改用重编码生成对比原片")
+        try:
+            if os.path.exists(original_clip):
+                os.unlink(original_clip)
+        except OSError:
+            pass
+        r2 = run_tool([
+            tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-ss", f"{start:.3f}", "-i", original, "-t", f"{length:.3f}",
+            "-map", "0", "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
+            "-movflags", "+faststart", original_clip,
+        ], 1800)
+        if r2.returncode != 0 or not os.path.isfile(original_clip):
+            raise ValueError("无法生成视频试样片段："
+                             + (r2.stderr or r2.stdout or "").strip()[:300])
+
+    clip_probe = mediaprobe.probe_video(tools, original_clip)
+    signals = mediaprobe.video_quality_signals(chosen_probe)
+    assessment = evaluate_video(signals)
+    effective_obj = compute_effective_video(baseline, assessment.tier, bool(adaptive))
+    effective = int(effective_obj.effective)
+    args = _video_encode_args(tools, original_clip, converted_clip, clip_probe,
+                              effective, preset)
+    enc = run_tool(args, 3600)
+    if enc.returncode != 0 or not os.path.isfile(converted_clip):
+        raise ValueError("视频试样编码失败："
+                         + (enc.stderr or enc.stdout or "").strip()[:300])
+
+    frames: list[dict[str, str]] = []
+    for i, fraction in enumerate((0.25, 0.5, 0.75)):
+        at = length * fraction
+        original_frame = f"video-frame-{i}-original.jpg"
+        converted_frame = f"video-frame-{i}-converted.jpg"
+        if (_extract_frame(tools, original_clip, at,
+                           os.path.join(sample_dir, original_frame), warnings)
+                and _extract_frame(tools, converted_clip, at,
+                                   os.path.join(sample_dir, converted_frame), warnings)):
+            frames.append({"original": original_frame, "converted": converted_frame})
+
+    primary = clip_probe.primary_video
+    item = SampleItem(
+        kind="video",
+        relative_path=str(chosen["relative_path"]),
+        original_path=original,
+        original_preview="video-original.mp4",
+        converted_preview="video-converted.mp4",
+        source_size=int(chosen["source_size"]) or os.path.getsize(original),
+        output_size=os.path.getsize(converted_clip),
+        effective=effective,
+        source_tier=assessment.tier.value,
+        width=int(primary.width) if primary else 0,
+        height=int(primary.height) if primary else 0,
+        duration_seconds=length,
+        segment_start=start,
+        segment_end=start + length,
+        frames=frames,
+    )
+    return [item], warnings
+
+
+def create_sample(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
+                  preset: str = "recommended", baseline: int | None = None,
+                  adaptive: bool = True) -> SampleResult:
+    mode = normalize_mode(mode)
+    baseline_value = baseline_for(mode, preset, baseline)
+    validate_options(mode, preset, baseline_value, 1)
+    root = fs.normalize(root)
+    if not fs.is_dir(root):
+        raise ValueError(f"源目录不存在或不可访问：{root}")
+    missing: list[str] = []
+    if mode == "image":
+        if not tools.cwebp:
+            missing.append("cwebp")
+        if not tools.exiftool:
+            missing.append("exiftool")
+    else:
+        if not tools.ffmpeg:
+            missing.append("ffmpeg")
+        if not tools.ffprobe:
+            missing.append("ffprobe")
+    if missing:
+        raise ValueError("缺少必需工具：" + ", ".join(missing))
+
+    cleanup_sample_cache(paths)
+    sample_id = (time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-"
+                 + uuid.uuid4().hex[:8])
+    sample_dir = os.path.join(samples_root(paths), sample_id)
+    os.makedirs(sample_dir, exist_ok=False)
+    result = SampleResult(
+        id=sample_id, mode=mode, root_path=root,
+        created_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        preset=preset, baseline=baseline_value, adaptive=bool(adaptive), items=[],
+    )
+    try:
+        if mode == "image":
+            items, warnings = _sample_images(paths, fs, tools, root, baseline_value,
+                                             bool(adaptive), sample_id)
+        else:
+            items, warnings = _sample_video(paths, fs, tools, root, baseline_value,
+                                            bool(adaptive), preset, sample_dir)
+        result.items = items
+        result.warnings = warnings
+        _write_manifest(paths, result)
+        return result
+    except Exception:
+        shutil.rmtree(sample_dir, ignore_errors=True)
+        raise

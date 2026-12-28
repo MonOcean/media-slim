@@ -24,6 +24,9 @@
     activeJobId: null,
     detailSig: "",
     pollBusy: false,
+    sample: null,
+    sampleParams: null,
+    sampleLoading: false,
   };
 
   let initialPreflightHTML = "";
@@ -95,8 +98,14 @@
     $("#newTaskFromActive").addEventListener("click", () => switchView("new"));
     $("#refreshHistory").addEventListener("click", async () => { await refreshJobs(); if (S.view === "history") renderHistory(); });
     $("#prepareBtn").addEventListener("click", () => prepare());
+    $("#sampleBtn").addEventListener("click", () => startSample());
     $("#pickFolder").addEventListener("click", () => pickFolder());
     $("#rootPath").addEventListener("input", () => invalidatePrepared());
+    $("#preflightPanel").addEventListener("change", async (event) => {
+      if (event.target && event.target.id === "allowMetadataLoss") {
+        await setMetadataPolicy(event.target.checked);
+      }
+    });
     $("#baseline").addEventListener("input", onBaselineInput);
     ["concurrency", "adaptive", "extract"].forEach((id) => {
       $("#" + id).addEventListener("change", () => invalidatePrepared());
@@ -209,6 +218,7 @@
       adaptive: $("#adaptive").checked,
       extract: $("#extract").checked,
       concurrency: Number($("#concurrency").value || 2),
+      allow_metadata_loss: false,
     };
   }
 
@@ -216,6 +226,12 @@
     if (S.newDetail) {
       S.newDetail = null;
       renderPreflight();
+    }
+    if (S.sample || S.sampleLoading) {
+      S.sample = null;
+      S.sampleParams = null;
+      S.sampleLoading = false;
+      renderSample();
     }
     updatePrepareButton();
   }
@@ -260,7 +276,13 @@
     const old = btn.textContent;
     btn.disabled = true;
     btn.textContent = "选择中…";
-    fetchJSON("/api/pick-folder").then((r) => {
+    let pickPromise;
+    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.pick_folder === "function") {
+      pickPromise = Promise.resolve(window.pywebview.api.pick_folder()).then((path) => ({ path: path || "" }));
+    } else {
+      pickPromise = fetchJSON("/api/pick-folder");
+    }
+    pickPromise.then((r) => {
       if (r.path) {
         $("#rootPath").value = r.path;
         invalidatePrepared();
@@ -297,6 +319,25 @@
     if (warnings.length) {
       html += "<ul class=\"reason-list warn\" style=\"margin-top:10px\">" + warnings.slice(0, 5).map((w) => "<li>· " + esc(w) + "</li>").join("") + "</ul>";
     }
+    const metaCount = Number(pf.metadata_unsupported_count || 0);
+    if (metaCount > 0) {
+      const metaItems = pf.metadata_unsupported_items || [];
+      html += "<div class=\"panel-box metadata-warn\"><h3>需要确认的元数据损失</h3>";
+      html += "<p>以下文件包含 WebP 无法保留的字段：</p>";
+      html += "<ul class=\"reason-list metadata-list\">";
+      html += metaItems.map((m) => {
+        const fields = m.fields || [];
+        const shown = fields.slice(0, 20).map((f) => esc(f)).join("、");
+        const tail = fields.length > 20 ? " …（共 " + fields.length + " 项）" : "";
+        return "<li><div class=\"metadata-file\">" + esc(m.relative_path) + "</div>" +
+          "<div class=\"metadata-fields\">" + shown + tail + "</div></li>";
+      }).join("");
+      html += "</ul>";
+      html += "<label class=\"check-row\"><input type=\"checkbox\" id=\"allowMetadataLoss\"" +
+        (pf.allow_metadata_loss ? " checked" : "") +
+        "><span>允许丢弃这些不兼容字段并继续压缩</span></label>";
+      html += "<p class=\"hint\">不勾选时，这些文件会被单独跳过并保留源文件；其余文件照常处理。运行过程中不再询问。</p></div>";
+    }
     if (passed) {
       html += "<div class=\"preflight-actions\"><button class=\"btn primary\" type=\"button\" data-action=\"start-prepared\" data-job-id=\"" + esc(j.id) + "\">" + esc(pf.start_button_text || "开始转换") + " →</button></div>";
       html += "<p class=\"hint center\" style=\"margin-top:12px\">开始后按所选清理策略执行；清理删除不可恢复。</p>";
@@ -311,6 +352,253 @@
     const panel = $("#preflightPanel");
     panel.innerHTML = preflightHTML();
     updatePrepareButton();
+  }
+
+  async function setMetadataPolicy(allow) {
+    if (!S.newDetail) return;
+    const jobId = S.newDetail.job.id;
+    try {
+      const d = await postJSON("/api/jobs/" + encodeURIComponent(jobId) + "/metadata-policy",
+                               { allow: !!allow });
+      S.newDetail = d;
+      renderPreflight();
+    } catch (err) { toast(err.message); renderPreflight(); }
+  }
+
+  function readSampleParamsFromForm() {
+    return {
+      preset: S.preset,
+      baseline: Number($("#baseline").value || 0),
+      adaptive: $("#adaptive").checked,
+    };
+  }
+
+  function startSample() {
+    const root = $("#rootPath").value.trim();
+    if (!root) { toast("请先选择或输入一个目录"); $("#rootPath").focus(); return; }
+    S.sampleParams = readSampleParamsFromForm();
+    S.sample = null;
+    generateSample();
+  }
+
+  async function generateSample() {
+    if (S.sampleLoading) return;
+    const root = $("#rootPath").value.trim();
+    if (!root) { toast("请先选择或输入一个目录"); $("#rootPath").focus(); return; }
+    const p = S.sampleParams || readSampleParamsFromForm();
+    S.sampleParams = p;
+    S.sampleLoading = true;
+    renderSample();
+    try {
+      const r = await postJSON("/api/samples", {
+        root_path: root,
+        mode: S.mode,
+        preset: p.preset,
+        baseline: Number(p.baseline),
+        adaptive: !!p.adaptive,
+      });
+      S.sample = r;
+    } catch (err) {
+      toast(err.message);
+    } finally {
+      S.sampleLoading = false;
+      renderSample();
+    }
+  }
+
+  function sampleMode() {
+    return S.sample ? S.sample.mode : S.mode;
+  }
+
+  function bindSampleVideoSync() {
+    const a = $("#sampleVideoOriginal");
+    const b = $("#sampleVideoConverted");
+    if (!a || !b) return;
+    let syncing = false;
+    const runSync = (fn) => {
+      if (syncing) return;
+      syncing = true;
+      try { fn(); } finally { syncing = false; }
+    };
+    a.addEventListener("play", () => runSync(() => { b.play().catch(() => {}); }));
+    b.addEventListener("play", () => runSync(() => { a.play().catch(() => {}); }));
+    a.addEventListener("pause", () => runSync(() => b.pause()));
+    b.addEventListener("pause", () => runSync(() => a.pause()));
+    a.addEventListener("seeking", () => runSync(() => {
+      if (Math.abs(b.currentTime - a.currentTime) > 0.15) b.currentTime = a.currentTime;
+    }));
+    b.addEventListener("seeking", () => runSync(() => {
+      if (Math.abs(a.currentTime - b.currentTime) > 0.15) a.currentTime = b.currentTime;
+    }));
+    a.addEventListener("timeupdate", () => {
+      if (!syncing && !b.paused && Math.abs(a.currentTime - b.currentTime) > 0.35) b.currentTime = a.currentTime;
+    });
+    b.addEventListener("timeupdate", () => {
+      if (!syncing && !a.paused && Math.abs(a.currentTime - b.currentTime) > 0.35) a.currentTime = b.currentTime;
+    });
+  }
+
+  function bindSampleEvents(mode) {
+    const panel = $("#samplePanel");
+    $$("[data-sample-preset]", panel).forEach((b) => b.addEventListener("click", () => {
+      if (S.sampleLoading) return;
+      const p = S.sampleParams || readSampleParamsFromForm();
+      p.preset = b.dataset.samplePreset;
+      const def = PRESETS[p.preset] ? PRESETS[p.preset][mode] : null;
+      if (def != null) p.baseline = def;
+      S.sampleParams = p;
+      renderSample();
+    }));
+    const baseline = $("#sampleBaseline");
+    if (baseline) baseline.addEventListener("input", () => {
+      const p = S.sampleParams || readSampleParamsFromForm();
+      const v = Number(baseline.value || 0);
+      p.baseline = Math.max(0, Math.min(mode === "image" ? 100 : 51, v));
+      const def = PRESETS[p.preset] ? PRESETS[p.preset][mode] : null;
+      if (def != null && p.baseline !== def) p.preset = "custom";
+      S.sampleParams = p;
+      $$("[data-sample-preset]", panel).forEach((b) =>
+        b.classList.toggle("is-active", b.dataset.samplePreset === p.preset));
+    });
+    const adaptive = $("#sampleAdaptive");
+    if (adaptive) adaptive.addEventListener("change", () => {
+      const p = S.sampleParams || readSampleParamsFromForm();
+      p.adaptive = adaptive.checked;
+      S.sampleParams = p;
+    });
+    const retry = $("#sampleRetryBtn");
+    if (retry) retry.addEventListener("click", () => generateSample());
+    const apply = $("#sampleApplyBtn");
+    if (apply) apply.addEventListener("click", () => applySampleParams());
+    const close = $("#sampleCloseBtn");
+    if (close) close.addEventListener("click", () => {
+      S.sample = null;
+      S.sampleParams = null;
+      renderSample();
+    });
+    $$(".compare-range", panel).forEach((input) => {
+      input.addEventListener("input", () => {
+        const wrap = input.closest(".compare-wrap");
+        const top = wrap ? wrap.querySelector(".compare-top") : null;
+        if (top) top.style.clipPath = "inset(0 0 0 " + input.value + "%)";
+      });
+    });
+    bindSampleVideoSync();
+  }
+
+  function applySampleParams() {
+    const p = S.sampleParams || readSampleParamsFromForm();
+    const mode = sampleMode();
+    S.preset = PRESETS[p.preset] ? p.preset : "custom";
+    $$("#presetGroup .preset-btn").forEach((b) =>
+      b.classList.toggle("is-active", b.dataset.preset === S.preset));
+    const baseline = $("#baseline");
+    baseline.value = Number(p.baseline || 0);
+    baseline.min = "0";
+    baseline.max = mode === "image" ? "100" : "51";
+    $("#adaptive").checked = !!p.adaptive;
+    updateModeCopy();
+    S.sample = null;
+    S.sampleParams = null;
+    invalidatePrepared();
+    renderSample();
+    toast("已应用试样参数，点击“扫描并预检”继续。");
+  }
+
+  function renderSample() {
+    const panel = $("#samplePanel");
+    if (!panel) return;
+    if (!S.sample && !S.sampleLoading) {
+      panel.hidden = true;
+      panel.innerHTML = "";
+      return;
+    }
+    panel.hidden = false;
+    const p = S.sampleParams || readSampleParamsFromForm();
+    const mode = sampleMode();
+    const max = mode === "image" ? 100 : 51;
+    const unit = mode === "image" ? "quality" : "CRF";
+    const sample = S.sample;
+    let html = '<div class="card-head"><div><p class="panel-kicker">SAMPLE</p><h2>试样对比</h2></div>' +
+      '<div class="sample-head-actions"><button class="btn quiet sm" id="sampleCloseBtn" type="button">收起</button></div></div>';
+    html += '<div class="sample-controls">';
+    html += '<div class="preset-row" id="samplePresetGroup" role="group" aria-label="试样质量预设">';
+    ["recommended", "high", "smaller", "custom"].forEach((name) => {
+      const labels = { recommended: "推荐", high: "高质量", smaller: "更小", custom: "自定义" };
+      html += '<button type="button" class="preset-btn' + (p.preset === name ? " is-active" : "") +
+        '" data-sample-preset="' + name + '">' + labels[name] + '</button>';
+    });
+    html += '</div>';
+    html += '<label class="mini-field">' + (mode === "image" ? "图片 quality" : "视频 CRF") +
+      '<input id="sampleBaseline" class="text-input number-input" type="number" min="0" max="' + max +
+      '" value="' + Number(p.baseline || 0) + '"></label>';
+    html += '<label class="check-row"><input id="sampleAdaptive" type="checkbox"' +
+      (p.adaptive ? " checked" : "") + '><span>源质量自适应</span></label>';
+    html += '<div class="sample-actions">' +
+      '<button class="btn primary" id="sampleRetryBtn" type="button"' + (S.sampleLoading ? " disabled" : "") + '>' +
+      (S.sampleLoading ? "正在试样…" : "重新试样") + '</button>' +
+      '<button class="btn quiet" id="sampleApplyBtn" type="button">应用参数到任务</button></div>';
+    html += '</div>';
+    if (sample && sample.warnings && sample.warnings.length) {
+      html += '<ul class="reason-list warn sample-warnings">' +
+        sample.warnings.slice(0, 8).map((w) => "<li>· " + esc(w) + "</li>").join("") + '</ul>';
+    }
+    if (S.sampleLoading && !sample) {
+      html += '<div class="empty-state"><b>正在生成试样对比</b>图片取 top5，视频取 1 分钟片段，写入应用数据目录缓存。</div>';
+    }
+    if (sample) {
+      const baseUrl = "/api/samples/" + encodeURIComponent(sample.id) + "/file/";
+      html += '<div class="sample-list">';
+      (sample.items || []).forEach((item) => {
+        const saving = item.source_size ? Math.max(0, 100 - (item.output_size / item.source_size * 100)) : 0;
+        html += '<div class="sample-item">';
+        html += '<div class="sample-item-head"><b>' + esc(item.relative_path) + '</b>' +
+          '<span>' + esc(fmtBytes(item.source_size)) + " → " + esc(fmtBytes(item.output_size)) +
+          "（节省 " + saving.toFixed(1) + "%） · " + unit + " " + esc(item.effective) + '</span></div>';
+        if (item.unsupported_metadata && item.unsupported_metadata.length) {
+          html += '<div class="hint sample-note">该文件含 WebP 不兼容元数据：' +
+            esc(item.unsupported_metadata.slice(0, 8).join("、")) +
+            (item.unsupported_metadata.length > 8 ? " …" : "") + '（仅预览提示）</div>';
+        }
+        if (item.kind === "image") {
+          html += '<div class="compare-wrap">';
+          html += '<img class="compare-base" src="' + esc(baseUrl + encodeURIComponent(item.original_preview)) + '" alt="原图">';
+          html += '<img class="compare-top" src="' + esc(baseUrl + encodeURIComponent(item.converted_preview)) + '" alt="压缩后" style="clip-path: inset(0 0 0 50%)">';
+          html += '<span class="compare-tag left">原图</span><span class="compare-tag right">压缩后</span>';
+          html += '<input type="range" class="compare-range" min="0" max="100" value="50" aria-label="左右对比滑块">';
+          html += '</div>';
+        } else {
+          const start = Number(item.segment_start || 0);
+          const end = Number(item.segment_end || 0);
+          html += '<div class="hint sample-note">片段 ' + start.toFixed(1) + "s – " + end.toFixed(1) +
+            "s（分段时长 " + Number(item.duration_seconds || 0).toFixed(1) + "s）</div>";
+          html += '<div class="sample-video-grid">';
+          html += '<div><div class="hint">原片</div><video id="sampleVideoOriginal" controls preload="metadata" src="' +
+            esc(baseUrl + encodeURIComponent(item.original_preview)) + '"></video></div>';
+          html += '<div><div class="hint">压缩后</div><video id="sampleVideoConverted" controls preload="metadata" src="' +
+            esc(baseUrl + encodeURIComponent(item.converted_preview)) + '"></video></div>';
+          html += '</div>';
+          if (item.frames && item.frames.length) {
+            html += '<div class="sample-frames">';
+            item.frames.forEach((fr) => {
+              html += '<div class="sample-frame-pair">' +
+                '<img src="' + esc(baseUrl + encodeURIComponent(fr.original)) + '" alt="原片帧">' +
+                '<img src="' + esc(baseUrl + encodeURIComponent(fr.converted)) + '" alt="压缩后帧">' +
+                '</div>';
+            });
+            html += '</div>';
+          }
+        }
+        html += '</div>';
+      });
+      html += '</div>';
+      if (!(sample.items || []).length) {
+        html += '<div class="empty-state"><b>没有可试样的素材</b>' +
+          esc((sample.warnings || []).join("；") || "请更换目录或模式后重试。") + '</div>';
+      }
+    }
+    panel.innerHTML = html;
+    bindSampleEvents(mode);
   }
 
   function jobRow(j) {

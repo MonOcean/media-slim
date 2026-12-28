@@ -1,0 +1,62 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## 项目概要
+
+MediaSlim 是 Python 3.11+ 的本地图片 / 视频压缩工具：图片转 WebP，视频转 HEVC MP4，逐文件校验元数据后按清理策略删除源文件。Windows / macOS / Linux 共用核心逻辑，系统差异封装在 `mediaslim/platforms/`。
+
+先读 `AGENTS.md`（安全底线）、`docs/ARCHITECTURE.md`（运行流程）与 `docs/DEVELOPMENT.md`。
+
+## 常用命令
+
+```bash
+python3 -m pip install -e .              # 安装开发依赖（pytest 可选: pip install -e ".[dev]"）
+python3 -m mediaslim tools               # 检查 ffmpeg/ffprobe/cwebp/ExifTool 及真能力自检
+python3 -m pytest tests -q               # 全部测试
+python3 -m pytest tests/test_recovery.py -q                     # 单文件
+python3 -m pytest tests/test_recovery.py::test_cleanup_journal_with_existing_target_never_deletes_it -q  # 单个测试
+python3 -m mediaslim-gui                 # pywebview 原生客户端窗口（不打开浏览器）
+python3 -m mediaslim.gui                 # 同上（模块入口）
+python3 -m mediaslim ui                  # 浏览器界面模式（开发/排查；127.0.0.1:8765）
+python3 scripts/build_python_app.py      # PyInstaller 打包（需先 pip install pyinstaller；不能交叉编译）
+git diff --check                         # 提交前检查
+```
+
+外部工具查找顺序：`MEDIASLIM_TOOL_DIR` → 程序同目录 `tools/` → `.tools/bin` → `PATH`。单个工具可用环境变量覆盖：`MEDIASLIM_FFMPEG`、`MEDIASLIM_FFPROBE`、`MEDIASLIM_CWEBP`、`MEDIASLIM_EXIFTOOL`、`MEDIASLIM_PERL`、`MEDIASLIM_DATA_DIR`。缺少外部工具时相关测试自动跳过；绝不要通过跳过或削弱测试来“修绿”。
+
+CLI 主要子命令：`tools`、`scan`、`prepare`、`convert`、`run-job`、`run-jobs`、`retry-cleanup`、`jobs`、`status`、`metadata-policy`、`recover`、`extract`、`duplicates`、`ui`。`prepare`/`convert` 支持 `--allow-metadata-loss`，`metadata-policy <jobId> --allow/--deny` 在预检阶段设置许可；`--data-dir` 覆盖数据目录，`--json` 输出机器可读结果。
+
+## 架构要点
+
+- **纯领域层 `mediaslim/core/`**：无 UI / 外部进程依赖。`quality.py` 实现 `quality-policy-v1`（阈值、有效 quality/CRF、低收益门槛 15% / 20%）；`path_policy.py` 计算路径角色与清理目标；`state_machine.py` 定义终态；`metadata_compare.py` 逐字段比对元数据。
+- **文件系统端口 `ports.py` + `platforms/`**：引擎只依赖 `Filesystem` 协议；Windows / macOS / POSIX 适配器分别处理隐藏属性、大小写、Unicode、reparse/symlink 等差异。
+- **引擎 `engine.py`**：`create_and_prepare` 扫描 + 源目录写删探针 + 工具能力自检 + 质量/元数据基线 + WebP 不兼容元数据预扫；`run_job` 获取跨进程 job 锁后，以有界线程池处理 `QUEUED` item。每个文件独占 F0–F8 全流程（预检、编码、校验、提交、清理）。提交前写 F5 `commit` journal，删除前写 F8 `cleanup` journal。图片使用线程安全的 `ExifToolPool` 常驻会话，源/输出摘要、元数据与 probe/解码校验做文件内并行；`probe_video` 默认合并为单次 ffprobe 调用，若首帧不是主视频流（如音频流在前的文件）再回退一次 `-select_streams v:0` 取主视频首帧 side data，保持 HDR mastering/CLL 字段等价。
+- **任务库 `store.py`**：SQLite `jobs-python.db`（jobs / items / attempts / metadata_checks / journal），WAL + `busy_timeout`，**每线程连接**；绝不可让多个线程共享同一连接并发访问。`jobs.allow_metadata_loss` 与 `metadata_checks.ignored_fields_json` 由启动时增量迁移添加。
+- **试样 `sample.py`**：图片取最大 5 张、视频取最大 1 个的 ≤1 分钟片段，输出只写应用数据目录 `samples/<id>/` 缓存；不创建 job/item/journal/proof，不写源目录。
+- **锁与并发**：每个 job 有独立 OS 文件锁（`filelock.py`），同一 job 只能有一个调度器。`--concurrency N` 是单任务内文件并发（默认 2，1–16）；`run-jobs --parallel N` 同时运行多个独立任务。暂停 / 取消在文件边界生效，等待在途任务到安全边界后判定终态；取消永不触发新的清理。
+- **恢复 `recovery.py`**：启动/显式 `recover` 时对账 F5 / F8 journal。`CLEANING` 但目标仍存在 → 回到 `COMMITTED`；目标已删且输出仍在 → 补记 `CLEANED` 且 `released_bytes` 只记一次；目标仍存在时恢复永不自动删除；`COMMITTING` 无 journal → `FAILED COMMIT_UNKNOWN` 保留现场；`ENCODING`/`VERIFYING` 无 journal → 清临时文件并重新排队。
+- **特征库 `features.py`**：源目录 `file-fp.db`（SQLite rollback journal）。`extract` 写入 MD5 / pHash（图片 64-bit DCT；视频 5 代表帧）；`duplicates` 只读分析，缺失库不隐式创建，必须排除同 lineage、待对账行，绝不提供删除入口。
+- **入口与 UI**：`cli.py` 是命令行入口；`web/server.py` 是本地 Flask UI/API（新建任务 / 当前任务 / 历史 / 重复分析 / 试样对比与预检许可），`gui.py` / `launcher_gui.py` 用 pywebview 打开原生窗口加载该 UI（不用系统浏览器，前端优先调用 pywebview 文件夹对话框）。
+
+## 不可违反的安全规则
+
+这些规则有专门测试覆盖，修改 `engine.py` / `recovery.py` / `path_policy.py` / `metadata_compare.py` 时必须逐条确认：
+
+1. 只有 F8 的 `_cleanup_file` 可删除源文件；删除目标必须是重新计算出的 `cleanupTargetPath`，且绝不等于 `finalOutputPath`。同名视频只删 `.orig` 备份，其他只删原 `originalPath`。
+2. F4/F5/F6 全部成功前不得入清理队列；F8 删除前必须重新验证 metadata proof、输出与清理目标摘要、源大小/mtime、路径角色与 symlink/reparse 属性。不得用“当前文件未变”替代快照验证。
+3. 元数据缺失 / 被改写 / 无法验证是失败而非警告；唯一例外是预扫已列出且任务级 `allow_metadata_loss=1` 明确许可的 WebP 不支持字段（IPTC/Photoshop/File:Comment），此时才可按预扫字段集合忽略并记入 `metadata_checks.ignored_fields_json` 与报告。预扫未列出的字段、其他 required 字段缺失/改写、源快照变化仍须失败/跳过。不得新增静默 strip、`-map_metadata -1`、放宽 `MetadataComparer` 或把 missing field 当 OK。未许可的 `METADATA_UNSUPPORTED` → `SKIPPED`；F4 才发现 → `FAILED`，均不提交、不清理。
+4. 低收益门槛固定：图片 15% / 视频 20%。自适应只能提高画质，不得降低已计算的有效 quality / CRF。
+5. 默认清理策略保留；开始按钮文案必须随策略变化（“开始转换并清理” / “开始转换（保留源文件）”）。
+6. 不覆盖已有目标 / `.orig`，不自动加序号；临时输出只能叫 `.mediaslim.<uuid>.tmp`，永不成为正式输出。
+7. 跳过 / 失败 / 取消时不删除源；`released_bytes` 只在 F8 成功落账后计且只计一次；崩溃恢复不自动发起新的 F8。
+8. 特征库只读分析不得建库 / 补算 / 改媒体；同 lineage 的源/输出配对与待对账行必须排除。
+9. 并发不改变单文件安全条件；不绕过 job 锁，不共享 SQLite 连接。
+
+## 编辑约定
+
+- 中文文档与 UI 字符串；Python 使用类型标注；除现有 Flask / Pillow / pywebview 与测试依赖外尽量不加包。
+- 修改 `quality-policy-v1` 常量或阈值时必须同步更新 `docs/QUALITY_POLICY_V1.md`、相关测试与策略版本。
+- 新增安全路径必须有测试；测试只使用 `tempfile` 临时目录与合成样本，不触碰真实媒体目录，不提交 `.tools/`、`.work/`、`artifacts/`、`*.db` 或任何密钥/个人路径。
+- 不创建未获许可的简化实现或用模拟数据绕过问题；遇到难以修复的问题应汇报而非降级健壮性。
+- 不无依据声称已知未完成项（三平台签名/安装包、Windows 真机 SMB/长路径/占用验收、硬件编码校准、真实样本阈值标定、lineage 回填、托盘/通知、视频关键帧缩略图）已完成。

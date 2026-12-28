@@ -766,3 +766,17 @@ def test_hdr10_hevc_source_stays_10bit_hdr_and_metadata_check_passes(tmp_path):
     assert v.pixel_format == "yuv420p10le"
     assert v.is_hdr and v.has_mastering_display_metadata and v.has_content_light_level
     assert (source / "hdr.orig.mp4").exists() and clip.exists()
+
+
+def test_parallel_helper_returns_order_and_propagates_errors():
+    import mediaslim.engine as eng
+    import time
+
+    def slow():
+        time.sleep(0.02)
+        return 2
+
+    assert eng._parallel([lambda: 1, slow]) == [1, 2]
+    import pytest
+    with pytest.raises(ValueError):
+        eng._parallel([lambda: (_ for _ in ()).throw(ValueError("boom"))])

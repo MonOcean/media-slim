@@ -124,6 +124,9 @@
         </details>
 
         <button id="prepareBtn" class="btn primary big" type="button">扫描并预检 <span class="arrow">→</span></button>
+        <div class="sample-actions">
+          <button id="sampleBtn" class="btn quiet" type="button">试样对比（图片 top5 / 视频 1 分钟）</button>
+        </div>
         <p class="hint center">预检会在源目录创建一个临时探针并立即删除；不会转换或删除媒体。</p>
       </article>
 
@@ -141,6 +144,8 @@
         </div>
       </aside>
     </div>
+
+    <section id="samplePanel" class="card sample-panel" hidden></section>
 
     <section class="recent-section">
       <div class="section-head">

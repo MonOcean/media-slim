@@ -12,6 +12,7 @@ import os
 import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from typing import Any, Callable, Sequence
 
 from . import exiftool, mediaprobe
 from .core import path_policy
@@ -106,6 +107,23 @@ def _sha256_file(path: str) -> str:
     return h.hexdigest()
 
 
+def _parallel(functions: Sequence[Callable[[], Any]]) -> list[Any]:
+    if not functions:
+        return []
+    if len(functions) == 1:
+        return [functions[0]()]
+    with ThreadPoolExecutor(max_workers=len(functions)) as pool:
+        futures = [pool.submit(fn) for fn in functions]
+        return [fut.result() for fut in futures]
+
+
+def _read_metadata(tools: ToolSet, path: str,
+                   exif_pool: exiftool.ExifToolPool | None = None) -> str:
+    if exif_pool is not None:
+        return exif_pool.read_image_metadata_json(path)
+    return exiftool.read_image_metadata_json(tools, path)
+
+
 def _skip_item(store: JobStore, item: dict, code: str, message: str) -> None:
     store.update_item(item["id"], state=FileState.SKIPPED.value, error_code=code,
                       error_message=message[:500])
@@ -126,6 +144,14 @@ def _load_effective(item: dict) -> int:
 def _load_quality(item: dict) -> dict:
     try:
         return json.loads(item.get("source_quality_json") or "{}")
+    except Exception:
+        return {}
+
+
+def _load_extra(item: dict) -> dict:
+    try:
+        data = json.loads(item.get("extra_json") or "{}")
+        return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
@@ -157,7 +183,8 @@ def _unsupported_video_reason(probe: VideoProbe) -> str | None:
     return None
 
 
-def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict) -> bool:
+def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
+                  exif_pool: exiftool.ExifToolPool | None = None) -> bool:
     """Fill source quality + effective params. Return True when the item stays a candidate."""
     mode = job["mode"]
     # F0 conflict: target and same-name backup already exist. Never overwrite.
@@ -195,11 +222,25 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict) ->
         _skip_item(store, item, ErrorCodes.SOURCE_UNREADABLE, f"无法读取源文件信息：{exc}")
         return False
 
-    store.update_item(
-        item["id"], source_tier=assessment.tier.value,
-        source_quality_json=_j(dataclasses.asdict(assessment)),
-        effective_params_json=_j(dataclasses.asdict(effective)),
-    )
+    extra = None
+    if mode == "image" and tools.exiftool:
+        try:
+            meta = _read_metadata(tools, item["original_path"], exif_pool)
+            unsupported = find_fields_unsupported_by_webp(meta)
+        except (exiftool.ExifToolError, ValueError, OSError) as exc:
+            _skip_item(store, item, ErrorCodes.METADATA_READ_FAILED,
+                       f"无法读取图片元数据：{exc}")
+            return False
+        extra = {"metadata_unsupported": unsupported}
+
+    updates = {
+        "source_tier": assessment.tier.value,
+        "source_quality_json": _j(dataclasses.asdict(assessment)),
+        "effective_params_json": _j(dataclasses.asdict(effective)),
+    }
+    if extra is not None:
+        updates["extra_json"] = _j(extra)
+    store.update_item(item["id"], **updates)
     return True
 
 
@@ -223,12 +264,25 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         warnings.append("无法读取所选卷的可用空间，未执行空间检查。")
     if queued:
         warnings.append("根目录写/删探针只证明根目录当前权限；子目录和运行中写删仍由逐文件校验处理。")
+    metadata_unsupported_items = []
+    for i in queued:
+        fields = _load_extra(i).get("metadata_unsupported") or []
+        if fields:
+            metadata_unsupported_items.append({
+                "item_id": i["id"],
+                "relative_path": i["relative_path"],
+                "fields": sorted(str(f) for f in fields),
+            })
+    metadata_unsupported_items.sort(key=lambda e: e["relative_path"])
     return {
         "passed": len(reasons) == 0,
         "reasons": reasons,
         "warnings": warnings,
         "probe": result_to_dict(probe_result),
         "candidate_count": len(queued),
+        "metadata_unsupported_count": len(metadata_unsupported_items),
+        "metadata_unsupported_items": metadata_unsupported_items,
+        "allow_metadata_loss": bool(job.get("allow_metadata_loss")),
         "skipped_count": sum(1 for i in items if i["state"] == FileState.SKIPPED.value),
         "skipped_by_reason": scan_skipped,
         "scan_issues": scan_issues[:50],
@@ -250,7 +304,7 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
 def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str = "image",
                        cleanup: str = "after", preset: str = "recommended",
                        baseline: int | None = None, adaptive: bool = True, extract: bool = True,
-                       concurrency: int = 2) -> dict:
+                       concurrency: int = 2, allow_metadata_loss: bool = False) -> dict:
     """Create a job, scan + analyse + preflight it, and return the job row."""
     mode = normalize_mode(mode)
     cleanup = normalize_cleanup(cleanup)
@@ -260,7 +314,8 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
     if not fs.is_dir(root):
         raise ValueError(f"源目录不存在或不可访问：{root}")
 
-    job = store.create_job(root, mode, cleanup, preset, baseline, adaptive, extract, concurrency)
+    job = store.create_job(root, mode, cleanup, preset, baseline, adaptive, extract, concurrency,
+                           allow_metadata_loss=allow_metadata_loss)
     job_id = job["id"]
     store.update_job(job_id, status="PREFLIGHTING")
     try:
@@ -271,13 +326,21 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
         # bounded parallelism as conversion so a large video folder does not scan serially.
         candidates = [it for it in store.get_items(job_id) if it["state"] == "QUEUED"]
         if candidates:
-            def analyze_one(it):
-                try:
-                    _analyze_item(store, fs, tools, job, it)
-                except Exception as exc:
-                    _fail_item(store, it, ErrorCodes.SOURCE_UNREADABLE, f"分析失败：{exc}")
-            with ThreadPoolExecutor(max_workers=max(1, min(8, int(concurrency)))) as pool:
-                list(pool.map(analyze_one, candidates))
+            exif_pool = (
+                exiftool.ExifToolPool(tools)
+                if mode == "image" and tools.exiftool else None
+            )
+            try:
+                def analyze_one(it):
+                    try:
+                        _analyze_item(store, fs, tools, job, it, exif_pool)
+                    except Exception as exc:
+                        _fail_item(store, it, ErrorCodes.SOURCE_UNREADABLE, f"分析失败：{exc}")
+                with ThreadPoolExecutor(max_workers=max(1, min(8, int(concurrency)))) as pool:
+                    list(pool.map(analyze_one, candidates))
+            finally:
+                if exif_pool is not None:
+                    exif_pool.close()
 
         reasons: list[str] = []
         warnings: list[str] = []
@@ -310,6 +373,23 @@ def _current_job(store: JobStore, job_id: str) -> dict:
     if job is None:
         raise ValueError(f"任务不存在：{job_id}")
     return job
+
+
+def set_metadata_policy(store: JobStore, job_id: str, allow: bool) -> dict:
+    job = store.get_job(job_id)
+    if job is None:
+        raise ValueError(f"任务不存在：{job_id}")
+    if job.get("status") not in ("DRAFT", "READY"):
+        raise ValueError("只有预检阶段（DRAFT/READY）的任务可以修改元数据许可")
+    store.update_job(job_id, allow_metadata_loss=bool(allow))
+    try:
+        pf = json.loads(job.get("preflight_json") or "{}")
+    except Exception:
+        pf = {}
+    if isinstance(pf, dict) and pf:
+        pf["allow_metadata_loss"] = bool(allow)
+        store.update_job(job_id, preflight_json=_j(pf))
+    return store.get_job(job_id) or {}
 
 
 def _cleanup_file(store: JobStore, fs, job: dict, item: dict) -> None:
@@ -345,9 +425,13 @@ def _cleanup_file(store: JobStore, fs, job: dict, item: dict) -> None:
             raise ValueError("元数据复核记录的输出摘要与提交记录不一致，拒绝清理")
         if not item.get("source_digest") or check.get("source_digest") != item.get("source_digest"):
             raise ValueError("元数据复核记录的源摘要与源快照不一致，拒绝清理")
-        if _sha256_file(item["final_output_path"]) != item["output_digest"]:
+        final_digest, target_digest = _parallel([
+            lambda: _sha256_file(item["final_output_path"]),
+            lambda: _sha256_file(target),
+        ])
+        if final_digest != item["output_digest"]:
             raise ValueError("最终输出内容摘要与提交记录不一致，拒绝清理")
-        if _sha256_file(target) != item["source_digest"]:
+        if target_digest != item["source_digest"]:
             raise ValueError("清理目标内容摘要与源快照不一致，拒绝删除")
         # F8 intent: persisted before the destructive syscall. Recovery can distinguish
         # "target missing because deleted" from "cleanup never started".
@@ -425,10 +509,9 @@ def _commit_temp_output(store: JobStore, fs, item: dict, temp: str,
     store.clear_journal(item["id"])
 
 
-def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict) -> None:
+def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
+                  exif_pool: exiftool.ExifToolPool | None = None) -> None:
     original = item["original_path"]
-    final = item["final_output_path"]
-    cleanup = job["cleanup"]
     mode = normalize_mode(job["mode"])
     temp = path_policy.create_temp_path(original, uuid.uuid4())
     try:
@@ -439,13 +522,32 @@ def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict) ->
         if st.size != int(item["source_size"]) or st.mtime_ns != int(item["source_mtime_ns"]):
             _fail_item(store, item, ErrorCodes.SOURCE_CHANGED, "源文件在预检后发生变化，保留原件")
             return
-        source_digest = _sha256_file(original)
+        if mode == "image":
+            source_digest, base_meta = _parallel([
+                lambda: _sha256_file(original),
+                lambda: _read_metadata(tools, original, exif_pool),
+            ])
+            source_probe = None
+        else:
+            source_digest, source_probe = _parallel([
+                lambda: _sha256_file(original),
+                lambda: mediaprobe.probe_video(tools, original),
+            ])
+            base_meta = None
+        st2 = fs.entry(original)
+        if (st2.is_symlink or st2.is_reparse
+                or st2.size != int(item["source_size"])
+                or st2.mtime_ns != int(item["source_mtime_ns"])):
+            _fail_item(store, item, ErrorCodes.SOURCE_CHANGED, "源文件在预检后发生变化，保留原件")
+            return
         item["source_digest"] = source_digest
         store.update_item(item["id"], state=FileState.ENCODING.value, source_digest=source_digest)
         if mode == "image":
-            _convert_image(store, fs, tools, job, item, temp)
+            _convert_image(store, fs, tools, job, item, temp, exif_pool=exif_pool,
+                           base_meta=base_meta, source_digest=source_digest)
         else:
-            _convert_video(store, fs, tools, job, item, temp)
+            _convert_video(store, fs, tools, job, item, temp,
+                           source_probe=source_probe, source_digest=source_digest)
     except Exception as exc:
         _delete_temp(fs, temp)
         _fail_item(store, item, ErrorCodes.ENCODE_FAILED, str(exc))
@@ -454,17 +556,32 @@ def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict) ->
             _delete_temp(fs, temp)
 
 
-def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, temp: str) -> None:
+def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, temp: str,
+                   exif_pool: exiftool.ExifToolPool | None = None,
+                   base_meta: str | None = None,
+                   source_digest: str | None = None) -> None:
     original = item["original_path"]
     final = item["final_output_path"]
     source_size = int(item["source_size"])
     effective = _load_effective(item)
-    base_meta = exiftool.read_image_metadata_json(tools, original)
-    unsupported = find_fields_unsupported_by_webp(base_meta)
-    if unsupported:
-        _skip_item(store, item, ErrorCodes.METADATA_UNSUPPORTED,
-                   "WebP 无法保留以下元数据：" + ", ".join(unsupported[:12]))
-        return
+    if base_meta is None:
+        base_meta = _read_metadata(tools, original, exif_pool)
+    if source_digest is not None:
+        item["source_digest"] = source_digest
+    current = find_fields_unsupported_by_webp(base_meta)
+    ignored_fields: list[str] = []
+    if current:
+        if not bool(job.get("allow_metadata_loss")):
+            _skip_item(store, item, ErrorCodes.METADATA_UNSUPPORTED,
+                       "WebP 无法保留以下元数据：" + ", ".join(current[:12]))
+            return
+        pre_fields = _load_extra(item).get("metadata_unsupported") or []
+        unapproved = sorted(set(current) - set(pre_fields))
+        if unapproved:
+            _fail_item(store, item, ErrorCodes.METADATA_UNSUPPORTED,
+                       "预检未许可的 WebP 不兼容元数据：" + ", ".join(unapproved[:12]))
+            return
+        ignored_fields = sorted(current)
     args = [tools.cwebp, "-quiet", "-q", str(effective), "-m", "4", "-metadata", "all", "-mt", original, "-o", temp]
     r = run_tool(args, 600)
     store.add_attempt(item["id"], "cwebp", _j(args[1:]), r.returncode, (r.stderr or "")[-2000:],
@@ -473,22 +590,27 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
         _fail_item(store, item, ErrorCodes.ENCODE_FAILED, (r.stderr or r.stdout or "cwebp 失败")[:500])
         return
     store.update_item(item["id"], state=FileState.VERIFYING.value)
-    out_meta = exiftool.read_image_metadata_json(tools, temp)
-    cmp = compare_images(base_meta, out_meta)
+    out_meta, probe_result, out_digest, out_entry = _parallel([
+        lambda: _read_metadata(tools, temp, exif_pool),
+        lambda: mediaprobe.probe_image_size(temp),
+        lambda: _sha256_file(temp),
+        lambda: fs.entry(temp),
+    ])
+    cmp = compare_images(base_meta, out_meta, ignored_fields=ignored_fields)
     if not cmp.passed:
         _fail_item(store, item, ErrorCodes.METADATA_MISMATCH,
                    "元数据校验失败：" + cmp.summary[:300])
         return
     src_q = _load_quality(item)
     expected = (src_q.get("metrics") or {})
-    w, h, _, _ = mediaprobe.probe_image_size(temp)
+    w, h, _, _ = probe_result
     if expected.get("width") and (w != int(expected["width"]) or h != int(expected["height"])):
         _fail_item(store, item, ErrorCodes.OUTPUT_MISMATCH, "输出尺寸与源图不一致")
         return
-    out_size = fs.entry(temp).size
-    out_digest = _sha256_file(temp)
+    out_size = int(out_entry.size)
     store.save_metadata_check(item["id"], passed=True, missing_fields=list(cmp.missing_fields),
                               changed_fields=list(cmp.changed_fields),
+                              ignored_fields=ignored_fields,
                               source_digest=item.get("source_digest"), output_digest=out_digest)
     if not meets_low_gain_threshold(MediaMode.IMAGE, source_size, out_size):
         _skip_item(store, item, ErrorCodes.LOW_GAIN, "图片节省不足 15%，跳过并保留源文件")
@@ -526,15 +648,21 @@ def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe
     return args
 
 
-def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, temp: str) -> None:
+def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, temp: str,
+                   source_probe: VideoProbe | None = None,
+                   source_digest: str | None = None) -> None:
     original = item["original_path"]
     final = item["final_output_path"]
     backup = item.get("backup_path")
     source_size = int(item["source_size"])
     effective = _load_effective(item)
-    source_probe = mediaprobe.probe_video(tools, original)
-    if _unsupported_video_reason(source_probe):
-        _skip_item(store, item, _unsupported_video_reason(source_probe) or "UNSUPPORTED", "视频特性不支持")
+    if source_digest is not None:
+        item["source_digest"] = source_digest
+    if source_probe is None:
+        source_probe = mediaprobe.probe_video(tools, original)
+    reason = _unsupported_video_reason(source_probe)
+    if reason:
+        _skip_item(store, item, reason, "视频特性不支持")
         return
     args = _video_encode_args(tools, original, temp, source_probe, effective, job["preset"])
     r = run_tool(args, 3600)
@@ -544,18 +672,30 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
         _fail_item(store, item, ErrorCodes.ENCODE_FAILED, (r.stderr or r.stdout or "ffmpeg 失败")[:500])
         return
     store.update_item(item["id"], state=FileState.VERIFYING.value)
-    dec = run_tool([tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror", "-nostdin",
-                    "-i", temp, "-f", "null", "-"], 1800)
+
+    def probe_out():
+        try:
+            return mediaprobe.probe_video(tools, temp)
+        except Exception as exc:  # surfaced after decode status is checked
+            return exc
+
+    dec, out_probe, out_digest, out_entry = _parallel([
+        lambda: run_tool([tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror",
+                          "-nostdin", "-i", temp, "-f", "null", "-"], 1800),
+        probe_out,
+        lambda: _sha256_file(temp),
+        lambda: fs.entry(temp),
+    ])
     if dec.returncode != 0 or (dec.stderr or "").strip():
         _fail_item(store, item, ErrorCodes.DECODE_FAILED, "输出解码校验失败：" + (dec.stderr or "")[:500])
         return
-    out_probe = mediaprobe.probe_video(tools, temp)
+    if isinstance(out_probe, BaseException):
+        raise out_probe
     cmp = compare_videos(source_probe, out_probe)
     if not cmp.passed:
         _fail_item(store, item, ErrorCodes.METADATA_MISMATCH, "视频元数据校验失败：" + cmp.summary[:300])
         return
-    out_size = fs.entry(temp).size
-    out_digest = _sha256_file(temp)
+    out_size = int(out_entry.size)
     store.save_metadata_check(item["id"], passed=True, missing_fields=list(cmp.missing_fields),
                               changed_fields=list(cmp.changed_fields),
                               source_digest=item.get("source_digest"), output_digest=out_digest)
@@ -603,6 +743,10 @@ def _run_job_locked(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
     max_workers = max(1, min(16, int(job["concurrency"])))
     active: dict = {}
     stop_reason: str | None = None
+    exif_pool = (
+        exiftool.ExifToolPool(tools)
+        if job["mode"] == "image" and tools.exiftool else None
+    )
     try:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
             while True:
@@ -626,7 +770,7 @@ def _run_job_locked(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
                     break
                 while pending and len(active) < max_workers:
                     it = pending.pop(0)
-                    active[pool.submit(_convert_item, store, fs, tools, job, it)] = it
+                    active[pool.submit(_convert_item, store, fs, tools, job, it, exif_pool)] = it
                 if not active and not pending:
                     break
                 done, _ = wait(list(active), timeout=0.25, return_when=FIRST_COMPLETED)
@@ -640,6 +784,9 @@ def _run_job_locked(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
                 _cleanup_phase(store, fs, tools, job)
     except Exception as exc:
         store.update_job(job_id, error_message=f"运行失败：{exc}")
+    finally:
+        if exif_pool is not None:
+            exif_pool.close()
 
     job = _current_job(store, job_id)
     if stop_reason == "cancel" or job["cancel_requested"]:
