@@ -10,7 +10,7 @@ import subprocess
 import pytest
 
 from mediaslim.app_paths import AppPaths
-from mediaslim.engine import create_and_prepare, run_job
+from mediaslim.engine import create_and_prepare, run_job, run_jobs
 from mediaslim.platforms import create_filesystem
 from mediaslim.probe import probe_root
 from mediaslim.scanner import scan_tree
@@ -260,3 +260,20 @@ def test_second_worker_on_same_job_is_rejected_then_can_run_after_release(tmp_pa
         assert (source / "photo.jpg").exists()
     out = run_job(store, fs, tools, job["id"])
     assert out["status"] == "COMPLETED"
+
+
+def test_run_jobs_runs_two_independent_jobs(tmp_path):
+    tools = _tools_or_skip()
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    jobs = []
+    for name in ("one", "two"):
+        src = tmp_path / name
+        src.mkdir()
+        _make_jpeg(tools, str(src / (name + ".jpg")))
+        jobs.append(create_and_prepare(store, fs, tools, str(src), mode="image", cleanup="keep",
+                                       preset="recommended", adaptive=True, extract=False, concurrency=2))
+    results = run_jobs(store, fs, tools, [j["id"] for j in jobs], parallel=2)
+    assert [r["status"] for r in results] == ["COMPLETED", "COMPLETED"]
+    assert all((tmp_path / n / (n + ".webp")).exists() for n in ("one", "two"))
+    assert all(store.get_job(j["id"])["status"] == "COMPLETED" for j in jobs)

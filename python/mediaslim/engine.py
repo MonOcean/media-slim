@@ -647,3 +647,39 @@ def _write_report_safely(store: JobStore, job_id: str) -> None:
         job = store.get_job(job_id)
         prior = (job or {}).get("error_message") or ""
         store.update_job(job_id, error_message=(prior + "；报告生成失败：" + str(exc)).strip("；")[:1000])
+
+
+def run_jobs(store: JobStore, fs, tools: ToolSet, job_ids: list[str], parallel: int = 2) -> list[dict]:
+    """Run several independent jobs with bounded task-level parallelism.
+
+    Each job still uses its own run_job lock and its own per-file concurrency snapshot.
+    A PAUSED job in the list is explicitly resumed (pause flag cleared), matching the old
+    CLI run-jobs semantics.
+    """
+    ids: list[str] = []
+    for jid in job_ids:
+        if jid not in ids:
+            ids.append(jid)
+    results: dict[str, dict] = {}
+    valid: list[str] = []
+    for jid in ids:
+        job = store.get_job(jid)
+        if job is None:
+            results[jid] = {"jobId": jid, "error": "任务不存在"}
+            continue
+        if job["status"] == "PAUSED":
+            store.set_pause(jid, False)
+        valid.append(jid)
+
+    def one(jid: str) -> tuple[str, dict]:
+        try:
+            out = run_job(store, fs, tools, jid)
+            return jid, {"jobId": jid, "status": out["status"], "counts": store.counts(jid)}
+        except Exception as exc:
+            return jid, {"jobId": jid, "error": str(exc)}
+
+    if valid:
+        with ThreadPoolExecutor(max_workers=max(1, min(16, int(parallel)))) as pool:
+            for jid, result in pool.map(one, valid):
+                results[jid] = result
+    return [results[jid] for jid in ids]

@@ -112,6 +112,7 @@
     });
     $("#dupExtract").addEventListener("click", () => extractDupFeatures());
     $("#dupAnalyze").addEventListener("click", () => analyzeDup());
+    $("#runReadyJobs").addEventListener("click", () => runReadyJobs());
 
     // Delegated job row clicks + action buttons.
     document.addEventListener("click", async (event) => {
@@ -338,6 +339,26 @@
       return;
     }
     el.innerHTML = '<div class="job-list">' + S.jobs.map(jobRow).join("") + '</div>';
+    const ready = S.jobs.filter((j) => j.status === "READY" || j.status === "PAUSED").length;
+    $("#readyHint").textContent = ready ? ready + " 个任务可并行运行" : "没有待开始或已暂停的任务";
+  }
+
+  async function runReadyJobs() {
+    const ids = S.jobs.filter((j) => j.status === "READY" || j.status === "PAUSED").map((j) => j.id);
+    if (!ids.length) { toast("没有待开始或已暂停的任务"); return; }
+    const btn = $("#runReadyJobs");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const old = btn.textContent;
+    btn.textContent = "正在启动…";
+    try {
+      const parallel = Math.max(1, Math.min(16, Number($("#parallelJobs").value || 2)));
+      const r = await postJSON("/api/jobs/run-many", { job_ids: ids, parallel });
+      toast("已开始 " + r.jobIds.length + " 个任务，最多同时 " + r.parallel + " 个");
+      await refreshJobs();
+      if (r.jobIds.length) await selectJob(r.jobIds[0]);
+    } catch (err) { toast(err.message); }
+    finally { btn.disabled = false; btn.textContent = old; }
   }
 
   function runCardHTML(d) {

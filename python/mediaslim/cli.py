@@ -7,7 +7,7 @@ import os
 import sys
 
 from .app_paths import resolve_data_paths
-from .engine import create_and_prepare, run_job
+from .engine import create_and_prepare, run_job, run_jobs
 from .platforms import create_filesystem
 from .store import JobStore
 from .tools import discover_tools, tool_versions
@@ -123,6 +123,24 @@ def cmd_convert(args) -> int:
         print(f"任务 {out['id']}：{out['status']}")
         print(f"已转换 {counts['converted']}，已清理 {counts['cleaned']}，跳过 {counts['skipped']}，失败 {counts['failed']}，释放 {counts['released_bytes']} 字节")
     return 0 if out["status"] == "COMPLETED" else (1 if out["status"] in ("PARTIAL", "FAILED") else 3)
+
+
+def cmd_run_jobs(args) -> int:
+    store, fs, tools = _store(args)
+    if not args.job_ids:
+        print("至少需要一个 jobId", file=sys.stderr)
+        return 2
+    results = run_jobs(store, fs, tools, list(args.job_ids), args.parallel)
+    if args.json:
+        _json(results)
+    else:
+        for r in results:
+            if r.get("error"):
+                print(f"{r['jobId']}  错误：{r['error']}")
+            else:
+                c = r.get("counts", {})
+                print(f"{r['jobId']}  {r.get('status')}  转换 {c.get('converted', 0)} / 清理 {c.get('cleaned', 0)} / 跳过 {c.get('skipped', 0)} / 失败 {c.get('failed', 0)}")
+    return 0 if all(r.get("status") == "COMPLETED" for r in results) else 1
 
 
 def cmd_jobs(args) -> int:
@@ -270,6 +288,12 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("job_id")
     r.add_argument("--json", action="store_true")
     r.set_defaults(func=cmd_run)
+
+    rj = sub.add_parser("run-jobs", help="并行运行多个已预检通过的任务")
+    rj.add_argument("job_ids", nargs="+")
+    rj.add_argument("--parallel", type=int, default=2)
+    rj.add_argument("--json", action="store_true")
+    rj.set_defaults(func=cmd_run_jobs)
 
     js = sub.add_parser("jobs", help="列出任务")
     js.add_argument("--json", action="store_true")

@@ -15,7 +15,7 @@ from flask import Flask, jsonify, render_template, request
 from ..app_paths import AppPaths
 from ..core.models import FileState, JobStatus
 from ..core.state_machine import file_state_label, job_status_label
-from ..engine import create_and_prepare, run_job, normalize_mode, normalize_cleanup, baseline_for
+from ..engine import create_and_prepare, run_job, run_jobs, normalize_mode, normalize_cleanup, baseline_for
 from ..filelock import JobLockError
 from ..platforms import create_filesystem
 from ..store import JobStore, utcnow
@@ -55,6 +55,7 @@ class Runtime:
         self.tools: ToolSet = discover_tools()
         self.active: dict[str, threading.Thread] = {}
         self.lock = threading.Lock()
+        self.batch_threads: list[threading.Thread] = []
         self.recovery_messages: list[str] = []
         try:
             from ..recovery import recover_incomplete
@@ -172,6 +173,47 @@ class Runtime:
             self.active[job_id] = t
             t.start()
         return self.detail(job_id), None
+
+    def start_many(self, job_ids: list[str], parallel: int = 2) -> list[str]:
+        """Start READY/PAUSED jobs through one bounded run-jobs batch thread."""
+        with self.lock:
+            valid = []
+            for jid in dict.fromkeys(job_ids):
+                job = self.store.get_job(jid)
+                if job is None or job["status"] not in ("READY", "PAUSED"):
+                    continue
+                if job["status"] == "PAUSED":
+                    self.store.set_pause(jid, False)
+                if job["status"] == "READY":
+                    pf = json.loads(job.get("preflight_json") or "{}")
+                    if not pf.get("passed"):
+                        continue
+                self.store.update_job(jid, status="RUNNING", started_at=job.get("started_at") or utcnow(),
+                                      finished_at=None, error_message=None)
+                valid.append(jid)
+            if not valid:
+                return []
+
+            def batch() -> None:
+                try:
+                    run_jobs(self.store, self.fs, self.tools, valid, parallel)
+                except Exception as exc:
+                    for jid in valid:
+                        j = self.store.get_job(jid)
+                        if j and j["status"] == "RUNNING":
+                            self.store.update_job(jid, status="FAILED", finished_at=utcnow(),
+                                                  error_message=f"批量运行失败：{exc}")
+                finally:
+                    with self.lock:
+                        try:
+                            self.batch_threads.remove(threading.current_thread())
+                        except ValueError:
+                            pass
+
+            t = threading.Thread(target=batch, daemon=True, name="mediaslim-batch")
+            self.batch_threads.append(t)
+            t.start()
+        return valid
 
 
 def _pick_folder() -> str | None:
@@ -326,6 +368,22 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             else:
                 r.store.update_job(job_id, status="CANCELLED", finished_at=utcnow())
         return jsonify(r.detail(job_id))
+
+    @app.post("/api/jobs/run-many")
+    def api_run_many():
+        r = rt()
+        body = request.get_json(silent=True) or {}
+        ids = body.get("job_ids") or []
+        if not isinstance(ids, list) or not ids:
+            return jsonify({"error": "job_ids 不能为空"}), 400
+        try:
+            parallel = max(1, min(16, int(body.get("parallel", 2))))
+        except (TypeError, ValueError):
+            parallel = 2
+        started = r.start_many([str(x) for x in ids], parallel)
+        if not started:
+            return jsonify({"error": "没有可运行的待开始 / 已暂停任务"}), 400
+        return jsonify({"jobIds": started, "parallel": parallel})
 
     @app.get("/api/pick-folder")
     def api_pick_folder():
