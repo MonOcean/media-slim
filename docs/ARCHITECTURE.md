@@ -1,6 +1,6 @@
 # MediaSlim 架构与实现说明
 
-本文说明代码如何实现 [PROJECT_PLAN.md](../PROJECT_PLAN.md) 的关键安全规则。规划文本是规格来源；如果本文与规划冲突，以规划的安全底线为准，并应先修代码与测试，而不是放宽门槛。
+本文说明 MediaSlim 的关键安全规则与实现约束。安全不变量以 [AGENTS.md](../AGENTS.md) 与现有 Python 测试为准；如果实现与本文冲突，应先修代码与测试，而不是放宽门槛。旧的 .NET 文件映射是迁移对照，Python 主实现的地图见 [DEVELOPMENT.md](DEVELOPMENT.md)。
 
 ## 进程与模块
 

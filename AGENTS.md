@@ -1,6 +1,6 @@
 # AGENTS.md — 给代码代理 / 贡献者的约束
 
-本仓库实现 `PROJECT_PLAN.md` 的 MediaSlim。先读规划与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，再改代码。
+本仓库实现 MediaSlim。当前主实现是 Python 3.11+（`python/mediaslim`）；旧 .NET/WPF 0.2.x 代码保留作迁移对照，不再作为主实现开发。先读 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，再改代码。
 
 ## 不可放宽的安全底线
 
@@ -16,23 +16,23 @@
 
 ## 代码地图
 
-- `src/MediaSlim.Core/QualityPolicy.cs`：`quality-policy-v1` 阈值 / 有效参数 / 低收益。
-- `src/MediaSlim.Core/PathPolicy.cs`：路径角色（original/final/backup/cleanupTarget）、命名、排除名。
-- `src/MediaSlim.Core/JobStateMachine.cs`：终态、清理资格、计数。
-- `src/MediaSlim.Core/MetadataComparer.cs`：ExifTool JSON 与 ffprobe 视频对比硬门槛。
-- `src/MediaSlim.Worker/Jobs/JobRunner.cs`：F0–F8、暂停 / 取消 / 重试清理。
-- `src/MediaSlim.Worker/Jobs/RecoveryService.cs`：journal 对账（F5 / F8 / 临时文件）。
-- `src/MediaSlim.Worker/Features/*`：MD5、pHash、特征库、父子库复用、重复分析。
-- `src/MediaSlim.Worker/Tools/ToolSelfTests.cs`：预检的真实能力自检（cwebp EXIF/XMP、ffmpeg 10-bit HDR HEVC）；`scripts/smoke-windows.ps1`：Windows 发布目录 GUI 启动冒烟。
-- `src/MediaSlim.App/ViewModels/MainViewModel.cs`：WPF 交互与 worker 进程调用。
-- `tests/MediaSlim.Tests`：纯逻辑 + 真实工具集成（合成媒体）测试。
+- `python/mediaslim/core/`：`quality-policy-v1`、路径角色与排除名、状态机、元数据比对（旧 C# 规则的 Python 移植）。
+- `python/mediaslim/ports.py` + `platforms/`：`Filesystem` 端口与 Windows / macOS / POSIX 适配。
+- `python/mediaslim/engine.py`：扫描预检、F0–F8、暂停/取消/继续、并发。
+- `python/mediaslim/recovery.py`：journal 对账（F5 / F8 / 临时文件）。
+- `python/mediaslim/features.py`：MD5、pHash、`file-fp.db` 特征库、只读重复分析。
+- `python/mediaslim/tool_selftests.py`：cwebp EXIF/XMP、ffmpeg 10-bit HDR HEVC 真能力自检。
+- `python/mediaslim/web/`：本地 Flask UI；`python/mediaslim/gui.py`：独立应用入口。
+- `python/tests/`：核心、适配、引擎、恢复、特征、Web API 与工具自检。
+- `src/` 与 `tests/MediaSlim.Tests`：旧 .NET/WPF 实现与旧测试，仅作迁移参照。
 
 ## 开发命令
 
 ```bash
-dotnet build MediaSlim.slnx
-dotnet test tests/MediaSlim.Tests/MediaSlim.Tests.csproj
-./scripts/test.sh          # 自动导出 macOS 本地 .tools 路径
+python3 -m pip install -e .
+python3 -m mediaslim tools
+python3 -m pytest python/tests -q
+python3 scripts/build_python_app.py     # 需要 PyInstaller
 ```
 
 并发入口：`--concurrency N`（单任务文件并发，默认 2，1–16）、`run-jobs <id>... --parallel N`（多任务并行）。`CONCURRENCY` 使用 job 持久化值；不要让它与同一 job 的第二调度器并行。
@@ -41,13 +41,13 @@ dotnet test tests/MediaSlim.Tests/MediaSlim.Tests.csproj
 
 ## 编辑约定
 
-- 中文文档与 UI 字符串；C# 使用 nullable enabled。无外部依赖除 `Microsoft.Data.Sqlite` 与 xUnit 外尽量不加包。
-- 不要把 `.tools/`、`.work/`、`bin/`、`obj/`、`*.db`、测试临时目录或真实媒体提交到仓库。
-- 不要提交任何密钥、token、个人路径、真实用户名 / 邮箱或私有样本。测试路径必须是 `Path.GetTempPath()`。
+- 中文文档与 UI 字符串；Python 使用类型标注；除现有 Flask / Pillow 与测试依赖外尽量不加包。
+- 不要把 `.tools/`、`.work/`、`bin/`、`obj/`、`build/`、`*.egg-info/`、`*.db`、测试临时目录或真实媒体提交到仓库。
+- 不要提交任何密钥、token、个人路径、真实用户名 / 邮箱或私有样本。测试路径必须是 `tempfile` 临时目录。
 - 提交前运行全部测试与 `git diff --check`；不要削弱或跳过失败测试来“修绿”。新增安全路径必须有测试。
 - 不改变 `quality-policy-v1` 常量或阈值而不同时更新 `docs/QUALITY_POLICY_V1.md` 与测试、策略版本。
 - 不执行涉及用户真实媒体目录的清理命令；验证使用临时合成样本。
 
 ## 已知未完成（不要无依据声称已完成）
 
-Windows 真机托盘 / 通知 / SMB / 长路径 / 文件占用验收、安装包构建验收、硬件编码校准、真实样本质量阈值标定、盘符→UNC 规范化、视频关键帧缩略图。
+三平台可执行包与签名/安装包、Windows 真机 SMB / 长路径 / 文件占用验收、硬件编码校准、真实样本质量阈值标定、特征 lineage 回填与父子库复用、托盘 / 系统通知、视频关键帧缩略图。

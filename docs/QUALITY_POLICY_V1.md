@@ -1,6 +1,6 @@
 # quality-policy-v1
 
-本策略对应 PROJECT_PLAN.md 4.4.2。实现：`src/MediaSlim.Core/QualityPolicy.cs`；测试：`tests/MediaSlim.Tests/QualityPolicyTests.cs` 与集成测试。
+实现（Python 主实现）：`python/mediaslim/core/quality.py`；测试：`python/tests/test_quality_policy.py` 与集成测试。旧 .NET 对照：`src/MediaSlim.Core/QualityPolicy.cs`。
 
 版本字符串 `quality-policy-v1`；每个任务在创建时冻结策略版本、阈值快照、图像下限 / 视频上限。运行中不随全局设置变化；策略版本变化只影响新任务或重新分析。
 

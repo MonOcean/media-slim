@@ -14,6 +14,6 @@
 
 注意：
 
-- FFmpeg、x265、HEVC 专利、ExifTool/Perl 的许可证必须在发布安装包前逐项审查（PROJECT_PLAN.md 7.3）。
+- FFmpeg、x265、HEVC 专利、ExifTool/Perl 的许可证必须在发布安装包前逐项审查。
 - 不要把上述二进制直接提交到公开仓库；用打包脚本在可信任环境中下载 / 校验并随安装包分发，同时附带对应的许可证文本与源码链接。
 - WebP / ICC / XMP / MakerNotes 等元数据能力由具体 cwebp / ffmpeg 版本决定；仓库的测试依赖合成样本验证了当前路径，不代表所有真实设备容器限制已被覆盖。
