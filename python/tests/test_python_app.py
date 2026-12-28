@@ -178,11 +178,29 @@ def test_scanner_skips_application_temp_and_excluded_dirs(tmp_path):
     (root / "normal" / ".mediaslim.x.tmp").write_bytes(b"x")
     (root / "normal" / ".hidden.jpg").write_bytes(b"x")
     (root / "normal" / "file-fp.db").write_bytes(b"x")
+    (root / "normal" / "photo.xmp").write_text("x")
     (root / "normal" / "junk.txt").write_text("x")
     res = scan_tree(fs, str(root), "image")
     assert res.items == []
     assert res.skipped.get("EXCLUDED_DIRECTORY", 0) == 1
     assert res.skipped.get("APPLICATION_TEMP", 0) == 1
+    assert res.skipped.get("SIDECAR", 0) == 1
+
+
+def test_scanner_uses_magic_bytes_and_skips_extension_mismatch(tmp_path):
+    tools = _tools_or_skip()
+    fs = create_filesystem()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    (source / "photo.jpg").rename(source / "misleading.png")
+    res = scan_tree(fs, str(source), "image")
+    # Content wins: a JPEG under a .png extension is still parsed as JPEG; the output
+    # path uses the WebP extension, so the wrong source suffix is never a target.
+    assert len(res.items) == 1
+    assert res.items[0]["kind"] == "JPEG"
+    assert res.items[0]["final_output_path"].endswith("misleading.webp")
+    assert not (source / "misleading.webp").exists()
 
 
 def test_store_records_state_and_counts(tmp_path):
@@ -609,3 +627,103 @@ def test_feature_extraction_is_incremental_idempotent_and_analysis_is_read_only(
             "SELECT * FROM catalog WHERE full_path=?", (str(b),)).fetchall()]
         assert any(x["state"] == "missing" for x in rows)
     assert analyze_duplicates(str(source))["exactGroups"] == []
+
+
+def test_rotated_video_keeps_rotation_metadata_through_hevc_and_cleanup(tmp_path):
+    tools = _tools_or_skip()
+    if "libx265" not in (subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True
+    ).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    source = tmp_path / "src"
+    source.mkdir()
+    clip = source / "clip.mp4"
+    base = source / "clip.base.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=640x360:rate=30", "-f", "lavfi", "-i",
+         "sine=frequency=440:sample_rate=48000", "-t", "1", "-c:v", "libx264",
+         "-preset", "veryfast", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac",
+         "-metadata", "title=Video Title", "-metadata", "creation_time=2024-01-02T03:04:05Z",
+         "-metadata", "location=+31.2304+121.4737/", "-movflags", "+faststart", str(base)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+    rotated = source / "clip.rot.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-display_rotation", "90",
+         "-i", str(base), "-map_metadata", "0", "-c", "copy", str(rotated)],
+        capture_output=True, text=True,
+    )
+    base.unlink()
+    if r.returncode != 0:
+        pytest.skip("rotation remux failed: " + r.stderr[:200])
+    rotated.replace(clip)
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="after",
+                             preset="custom", baseline=40, adaptive=False, extract=False, concurrency=1)
+    pre = json.loads(job["preflight_json"])
+    if not pre["passed"]:
+        pytest.skip("preflight did not pass: " + "; ".join(pre["reasons"]))
+    item = store.get_items(job["id"])[0]
+    q = json.loads(item["source_quality_json"])
+    assert q["metrics"]["width"] == 360 and q["metrics"]["height"] == 640
+    assert q["metrics"]["rotation"] == 90
+    assert item["backup_path"].endswith(".orig.mp4")
+    assert item["cleanup_target_path"] == item["backup_path"]
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    if item["error_code"] in ("ENCODE_FAILED", "LOW_GAIN"):
+        pytest.skip("fixture did not produce a gain: " + str(item["error_code"]))
+    assert out["status"] == "COMPLETED", item["error_message"]
+    assert item["state"] == "CLEANED"
+    assert clip.exists() and not (source / "clip.orig.mp4").exists()
+    from mediaslim.mediaprobe import probe_video
+    op = probe_video(tools, str(clip))
+    v = op.primary_video
+    assert v.codec_name == "hevc" and v.codec_tag == "hvc1"
+    assert v.rotation == 90
+    assert op.tags.get("title") == "Video Title"
+    assert store.get_metadata_check(item["id"])["passed"] == 1
+
+
+def test_hdr10_hevc_source_stays_10bit_hdr_and_metadata_check_passes(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    clip = source / "hdr.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=320x240:rate=25", "-t", "1", "-c:v", "libx265",
+         "-preset", "ultrafast", "-pix_fmt", "yuv420p10le", "-color_primaries", "bt2020",
+         "-color_trc", "smpte2084", "-colorspace", "bt2020nc",
+         "-x265-params",
+         "hdr10=1:repeat-headers=1:master-display=G(13250,34500)B(7500,3000)R(34000,16000)WP(15635,16450)L(10000000,1):max-cll=1000,400:log-level=error",
+         str(clip)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0 or not clip.exists():
+        pytest.skip("ffmpeg build lacks 10-bit x265")
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                             preset="custom", baseline=30, adaptive=False, extract=False, concurrency=1)
+    pre = json.loads(job["preflight_json"])
+    assert pre["passed"], pre["reasons"]
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "QUEUED"
+    assert json.loads(item["source_quality_json"])["tier"] == "VERY_LOW"
+    assert json.loads(item["effective_params_json"])["effective"] == 30
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    assert out["status"] == "COMPLETED", item["error_message"]
+    assert item["state"] == "COMMITTED"
+    assert store.get_metadata_check(item["id"])["passed"] == 1
+    from mediaslim.mediaprobe import probe_video
+    v = probe_video(tools, item["final_output_path"]).primary_video
+    assert v.codec_name == "hevc" and v.codec_tag == "hvc1"
+    assert v.pixel_format == "yuv420p10le"
+    assert v.is_hdr and v.has_mastering_display_metadata and v.has_content_light_level
+    assert (source / "hdr.orig.mp4").exists() and clip.exists()
