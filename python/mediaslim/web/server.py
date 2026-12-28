@@ -403,7 +403,8 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
                 "rootPath": summary.root, "databasePath": summary.database_path,
                 "scope": summary.scope, "filesSeen": summary.files_seen,
                 "computed": summary.computed, "unchanged": summary.unchanged,
-                "failed": summary.failed, "missing": summary.missing,
+                "failed": summary.failed, "missing": summary.missing, "reused": summary.reused,
+                "donorDatabases": summary.donor_databases,
                 "errors": summary.errors[:20],
             })
         except Exception as exc:

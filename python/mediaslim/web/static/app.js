@@ -460,7 +460,7 @@
     $("#dupStatus").textContent = "正在计算 MD5 / pHash / 代表帧并写入 file-fp.db…";
     try {
       const r = await postJSON("/api/features/extract", { root_path: root, mode: "both" });
-      $("#dupStatus").textContent = "特征库已更新：扫描 " + r.filesSeen + "，计算 " + r.computed + "，未变 " + r.unchanged + "，失败 " + r.failed;
+      $("#dupStatus").textContent = "特征库已更新：扫描 " + r.filesSeen + "，计算 " + r.computed + "，复用父库 " + (r.reused || 0) + "，未变 " + r.unchanged + "，失败 " + r.failed;
       if (r.errors && r.errors.length) toast("有 " + r.failed + " 个文件特征提取失败：" + r.errors[0]);
       await analyzeDup();
     } catch (err) {

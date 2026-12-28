@@ -73,6 +73,7 @@ CREATE TABLE IF NOT EXISTS catalog (
     state TEXT NOT NULL DEFAULT 'active',
     feature_state TEXT NOT NULL DEFAULT 'missing',
     feature_origin TEXT NOT NULL DEFAULT 'computed',
+    feature_source_db TEXT,
     lineage_id TEXT,
     needs_reconciliation INTEGER NOT NULL DEFAULT 0,
     low_information INTEGER NOT NULL DEFAULT 0,
@@ -119,6 +120,9 @@ class FingerprintStore:
                 self._conn.close()
                 raise FeatureStoreError("file-fp.db 不是 MediaSlim 特征库，拒绝覆盖")
             self._conn.executescript(_SCHEMA)
+            cols = {r[1] for r in self._conn.execute("PRAGMA table_info(catalog)")}
+            if "feature_source_db" not in cols:
+                self._conn.execute("ALTER TABLE catalog ADD COLUMN feature_source_db TEXT")
             self._conn.commit()
         else:
             from pathlib import Path
@@ -193,7 +197,7 @@ class FingerprintStore:
 
     def add_snapshot(self, row: dict) -> int:
         fields = ["full_path", "content_md5", "size", "mtime_ns", "media_type", "state",
-                  "feature_state", "feature_origin", "lineage_id", "needs_reconciliation",
+                  "feature_state", "feature_origin", "feature_source_db", "lineage_id", "needs_reconciliation",
                   "low_information", "width", "height", "phash", "duration_ms",
                   "keyframe_count", "algo_version", "updated_at"]
         vals = [row.get(k) for k in fields]
@@ -219,6 +223,14 @@ class FingerprintStore:
         return [dict(r) for r in self._conn.execute(
             "SELECT * FROM catalog WHERE state='active' ORDER BY id"
         )]
+
+    def find_donor(self, content_md5: str, size: int, media_type: str) -> dict | None:
+        r = self._conn.execute(
+            "SELECT * FROM catalog WHERE state='active' AND feature_state='ok' "
+            "AND needs_reconciliation=0 AND content_md5=? AND size=? AND media_type=? "
+            "ORDER BY id LIMIT 1", (content_md5, int(size), media_type),
+        ).fetchone()
+        return dict(r) if r else None
 
     def get_keyframes(self, file_id: int) -> list[dict]:
         return [dict(r) for r in self._conn.execute(
@@ -375,7 +387,23 @@ class ExtractSummary:
     changed: int = 0
     failed: int = 0
     missing: int = 0
+    reused: int = 0
+    donor_databases: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
+
+
+def _ancestor_feature_dbs(root: str, child_db: str) -> list[str]:
+    donors: list[str] = []
+    current = os.path.dirname(os.path.abspath(root))
+    while True:
+        candidate = os.path.join(current, "file-fp.db")
+        if os.path.abspath(candidate) != os.path.abspath(child_db) and os.path.isfile(candidate):
+            donors.append(candidate)
+        parent = os.path.dirname(current)
+        if parent == current:
+            break
+        current = parent
+    return donors
 
 
 def extract_features(fs, tools: ToolSet, root: str, scope: str = "both") -> ExtractSummary:
@@ -389,6 +417,17 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both") -> Extr
     store = FingerprintStore(path)  # refuses foreign db
     summary = ExtractSummary(root=root, database_path=path, scope=scope)
     seen: set[str] = set()
+    donor_stores: list[tuple[str, FingerprintStore]] = []
+    for donor_path in _ancestor_feature_dbs(root, path):
+        try:
+            d = FingerprintStore(donor_path, read_only=True)
+            if d.is_initialized():
+                donor_stores.append((donor_path, d))
+                summary.donor_databases.append(donor_path)
+            else:
+                d.close()
+        except (sqlite3.Error, OSError):
+            continue
     modes = ["image", "video"] if scope == "both" else [scope]
     try:
         for mode in modes:
@@ -409,13 +448,38 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both") -> Extr
                     if store.active_at_path(full) is not None:
                         summary.changed += 1
                     store.supersede_path(full)
+                    donor = None
+                    donor_store: FingerprintStore | None = None
+                    donor_source = ""
+                    for donor_path, dstore in donor_stores:
+                        row = dstore.find_donor(md5, os.path.getsize(full), "image" if mode == "image" else "video")
+                        if row and row.get("algo_version") == (PHASH_ALGO if mode == "image" else KEYFRAME_ALGO):
+                            donor, donor_store, donor_source = row, dstore, donor_path
+                            break
+                    if donor is not None:
+                        row = {
+                            "full_path": full, "content_md5": md5, "size": os.path.getsize(full),
+                            "mtime_ns": os.stat(full).st_mtime_ns, "media_type": mode,
+                            "state": "active", "feature_state": "ok", "feature_origin": "reused",
+                            "feature_source_db": donor_source, "lineage_id": None,
+                            "needs_reconciliation": 0, "low_information": int(donor.get("low_information") or 0),
+                            "width": donor.get("width"), "height": donor.get("height"),
+                            "phash": donor.get("phash"), "duration_ms": donor.get("duration_ms"),
+                            "keyframe_count": donor.get("keyframe_count"),
+                            "algo_version": donor.get("algo_version"), "updated_at": utcnow(),
+                        }
+                        fid = store.add_snapshot(row)
+                        if mode == "video":
+                            store.set_keyframes(fid, donor_store.get_keyframes(donor["id"]))
+                        summary.reused += 1
+                        continue
                     if mode == "image":
                         feat = compute_image_features(full)
                         row = {
                             "full_path": full, "content_md5": md5, "size": os.path.getsize(full),
                             "mtime_ns": os.stat(full).st_mtime_ns, "media_type": "image",
                             "state": "active", "feature_state": "ok", "feature_origin": "computed",
-                            "lineage_id": None, "needs_reconciliation": 0,
+                            "feature_source_db": None, "lineage_id": None, "needs_reconciliation": 0,
                             "low_information": int(feat["low_information"]), "width": feat["width"],
                             "height": feat["height"], "phash": feat["phash"], "duration_ms": None,
                             "keyframe_count": None, "algo_version": PHASH_ALGO, "updated_at": utcnow(),
@@ -427,7 +491,7 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both") -> Extr
                             "full_path": full, "content_md5": md5, "size": os.path.getsize(full),
                             "mtime_ns": os.stat(full).st_mtime_ns, "media_type": "video",
                             "state": "active", "feature_state": "ok", "feature_origin": "computed",
-                            "lineage_id": None, "needs_reconciliation": 0,
+                            "feature_source_db": None, "lineage_id": None, "needs_reconciliation": 0,
                             "low_information": int(feat["low_information"]), "width": feat["width"],
                             "height": feat["height"], "phash": None, "duration_ms": feat["duration_ms"],
                             "keyframe_count": feat["keyframe_count"], "algo_version": KEYFRAME_ALGO,
@@ -451,6 +515,8 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both") -> Extr
         return summary
     finally:
         store.close()
+        for _, d in donor_stores:
+            d.close()
 
 
 # ---------------------------------------------------------------------------
@@ -462,6 +528,7 @@ def _file_info(row: dict) -> dict:
         "fileId": row["id"], "fullPath": row["full_path"], "contentMd5": row["content_md5"],
         "size": row["size"], "mediaType": row["media_type"], "state": row["state"],
         "featureState": row["feature_state"], "featureOrigin": row["feature_origin"],
+        "featureSourceDb": row.get("feature_source_db"),
         "role": "source", "lineageId": row.get("lineage_id"),
         "needsReconciliation": bool(row["needs_reconciliation"]),
         "width": row.get("width"), "height": row.get("height"),

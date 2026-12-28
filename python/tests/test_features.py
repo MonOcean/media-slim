@@ -162,3 +162,30 @@ def test_extract_images_then_duplicates_finds_identical_copies(tmp_path):
     scan_files = {i["relative_path"] for i in __import__("mediaslim.scanner", fromlist=["scan_tree"]).scan_tree(
         create_filesystem(), str(src), "image").items}
     assert "file-fp.db" not in scan_files
+
+
+def test_child_extraction_reuses_feature_rows_from_parent_database(tmp_path):
+    tools = discover_tools()
+    if not tools.is_complete:
+        pytest.skip("external tools not available")
+    from tests_helpers import make_jpeg
+    child = tmp_path / "child"
+    child.mkdir()
+    make_jpeg(tools, str(child / "photo.jpg"))
+    fs = create_filesystem()
+    parent = extract_features(fs, tools, str(tmp_path), "image")
+    assert parent.computed == 1
+    parent_db = db_path_for_root(str(tmp_path))
+    child_summary = extract_features(fs, tools, str(child), "image")
+    assert child_summary.files_seen == 1
+    assert child_summary.reused == 1 and child_summary.computed == 0
+    assert parent_db in child_summary.donor_databases
+    child_db = db_path_for_root(str(child))
+    with FingerprintStore(child_db, read_only=True) as st:
+        rows = st.get_active_rows()
+        assert len(rows) == 1
+        row = rows[0]
+        assert row["feature_origin"] == "reused"
+        assert row["feature_source_db"] == parent_db
+        assert row["feature_state"] == "ok" and row["phash"]
+        assert row["width"] > 0 and row["height"] > 0

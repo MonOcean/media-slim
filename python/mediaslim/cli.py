@@ -225,7 +225,7 @@ def cmd_extract(args) -> int:
         import dataclasses
         _json(dataclasses.asdict(summary))
     else:
-        print(f"已扫描 {summary.files_seen} 个文件；计算 {summary.computed}；未变 {summary.unchanged}；失败 {summary.failed}")
+        print(f"已扫描 {summary.files_seen} 个文件；计算 {summary.computed}；复用父库 {summary.reused}；未变 {summary.unchanged}；失败 {summary.failed}")
         for e in summary.errors[:10]:
             print("  " + e)
     return 0 if summary.failed == 0 else 1
