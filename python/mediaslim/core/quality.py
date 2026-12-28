@@ -1,0 +1,699 @@
+"""Port of ``src/MediaSlim.Core/QualityPolicy.cs`` (quality-policy-v1).
+
+Thresholds, precedence, strict less-than comparisons and the "adaptive may only
+raise quality" rule are reproduced exactly.  The public API is snake_case, with
+PascalCase names exposed on :class:`QualityPolicy` for parity with the C# code.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Iterable
+
+from .models import (
+    BitrateSource,
+    CleanupMode,
+    EffectiveQuality,
+    ImageQualitySignals,
+    MediaMode,
+    QualityPolicySnapshot,
+    SourceQualityAssessment,
+    SourceQualityTier,
+    SpaceEstimate,
+    SpaceEstimateItem,
+    VideoQualitySignals,
+)
+
+
+VERSION = "quality-policy-v1"
+
+DEFAULT_IMAGE_QUALITY = 82
+DEFAULT_VIDEO_CRF = 24
+
+KIB = 1024.0
+MIB = 1024.0 * 1024.0
+
+# Image thresholds: a condition triggers when the value is strictly below the limit.
+VERY_LOW_MAX_JPEG_BYTES = 0.5 * MIB
+VERY_LOW_MAX_LONG_EDGE_EXCLUSIVE = 1280.0
+VERY_LOW_MAX_BPP = 0.25
+LOW_MAX_JPEG_BYTES = 1.0 * MIB
+LOW_MAX_LONG_EDGE_EXCLUSIVE = 1920.0
+LOW_MAX_BPP = 0.5
+
+# Video thresholds. Pixel counts use the display orientation.
+VERY_LOW_MAX_PIXELS_EXCLUSIVE = 921_600.0
+LOW_MAX_PIXELS_EXCLUSIVE = 2_073_600.0
+VERY_LOW_MAX_BPPF = 0.03
+LOW_MAX_BPPF = 0.06
+
+VERY_LOW_IMAGE_QUALITY_FLOOR = 93
+LOW_IMAGE_QUALITY_FLOOR = 90
+VERY_LOW_VIDEO_CRF_CAP = 18
+LOW_VIDEO_CRF_CAP = 20
+
+IMAGE_LOW_GAIN_THRESHOLD = 0.15
+VIDEO_LOW_GAIN_THRESHOLD = 0.20
+
+SIGNAL_SMALL_JPEG = "SMALL_JPEG"
+SIGNAL_SMALL_DIMENSION = "SMALL_IMAGE_DIMENSION"
+SIGNAL_LOW_BPP = "LOW_BPP"
+SIGNAL_SMALL_PIXEL_COUNT = "SMALL_VIDEO_PIXEL_COUNT"
+SIGNAL_LOW_VIDEO_BITRATE = "LOW_VIDEO_BITRATE"
+SIGNAL_TOTAL_UPPER_BOUND = "TOTAL_BITRATE_UPPER_BOUND"
+SIGNAL_APPROXIMATE = "APPROXIMATE_VIDEO_BITRATE"
+
+
+def _format_number(value: float) -> str:
+    """C# ``value.ToString("0.###", InvariantCulture)`` for non-negative values."""
+    text = f"{float(value):.3f}".rstrip("0").rstrip(".")
+    return text if text else "0"
+
+
+def _coerce_tier(tier: object) -> SourceQualityTier:
+    if isinstance(tier, SourceQualityTier):
+        return tier
+    try:
+        return SourceQualityTier(tier)
+    except (ValueError, TypeError):
+        return SourceQualityTier.NORMAL
+
+
+def _coerce_mode(mode: object) -> MediaMode:
+    if isinstance(mode, MediaMode):
+        return mode
+    try:
+        return MediaMode(mode)
+    except (ValueError, TypeError):
+        # C# treats every non-Image value as Video.
+        return MediaMode.VIDEO
+
+
+def _coerce_bitrate_source(source: object) -> BitrateSource:
+    if isinstance(source, BitrateSource):
+        return source
+    try:
+        return BitrateSource(source)
+    except (ValueError, TypeError):
+        return BitrateSource.NONE
+
+
+def _distinct(values: Iterable[str]) -> list[str]:
+    """Order-preserving distinct, matching LINQ ``Distinct()``."""
+    return list(dict.fromkeys(values))
+
+
+def _signal_details(
+    signals: ImageQualitySignals, long_edge: float, bpp: float
+) -> str:
+    parts = [f"longEdge={_format_number(long_edge)}"]
+    if signals.is_lossy:
+        parts.append(f"size={_format_number(signals.file_size_bytes / MIB)}MiB")
+        parts.append(f"bpp={_format_number(bpp)}")
+    return ", ".join(parts)
+
+
+def evaluate_image(signals: ImageQualitySignals) -> SourceQualityAssessment:
+    if signals.width <= 0 or signals.height <= 0:
+        raise ValueError("Image dimensions must be positive.")
+    if signals.file_size_bytes < 0:
+        raise ValueError("File size must be non-negative.")
+
+    pixels = float(signals.width) * signals.height
+    long_edge = max(signals.width, signals.height)
+    bpp = signals.file_size_bytes * 8.0 / pixels
+
+    signal_codes: list[str] = []
+    very_low = False
+    low = False
+
+    if signals.is_lossy:
+        if signals.file_size_bytes < VERY_LOW_MAX_JPEG_BYTES:
+            very_low = True
+            signal_codes.append(SIGNAL_SMALL_JPEG)
+        elif signals.file_size_bytes < LOW_MAX_JPEG_BYTES:
+            low = True
+            signal_codes.append(SIGNAL_SMALL_JPEG)
+
+        if bpp < VERY_LOW_MAX_BPP:
+            very_low = True
+            signal_codes.append(SIGNAL_LOW_BPP)
+        elif bpp < LOW_MAX_BPP:
+            low = True
+            signal_codes.append(SIGNAL_LOW_BPP)
+
+    # Lossless sources are judged only by their resolution. Their size/bpp does not
+    # indicate visual quality, so PNG/BMP/TIFF must never be tiered by those signals.
+    if long_edge < VERY_LOW_MAX_LONG_EDGE_EXCLUSIVE:
+        very_low = True
+        signal_codes.append(SIGNAL_SMALL_DIMENSION)
+    elif long_edge < LOW_MAX_LONG_EDGE_EXCLUSIVE:
+        low = True
+        signal_codes.append(SIGNAL_SMALL_DIMENSION)
+
+    if very_low:
+        tier = SourceQualityTier.VERY_LOW
+    elif low:
+        tier = SourceQualityTier.LOW
+    else:
+        tier = SourceQualityTier.NORMAL
+
+    metrics: dict[str, float] = {
+        "fileSizeBytes": float(signals.file_size_bytes),
+        "width": float(signals.width),
+        "height": float(signals.height),
+        "longEdge": float(long_edge),
+        "pixelCount": pixels,
+        "bpp": round(bpp, 6),
+        "isLossy": 1.0 if signals.is_lossy else 0.0,
+    }
+
+    if tier is SourceQualityTier.VERY_LOW:
+        explanation = (
+            f"very_low: {', '.join(signal_codes)} "
+            f"({_signal_details(signals, long_edge, bpp)})"
+        )
+    elif tier is SourceQualityTier.LOW:
+        explanation = (
+            f"low: {', '.join(signal_codes)} "
+            f"({_signal_details(signals, long_edge, bpp)})"
+        )
+    else:
+        explanation = f"normal: long edge {int(long_edge)}px, {_format_number(bpp)} bpp"
+        if not signals.is_lossy:
+            explanation += " (lossless: size/bpp signals ignored)"
+
+    return SourceQualityAssessment(
+        tier=tier,
+        signals=_distinct(signal_codes),
+        metrics=metrics,
+        explanation=explanation,
+        bpp=bpp,
+    )
+
+
+def normalize_rotation(rotation: int) -> int:
+    r = rotation % 360
+    if r < 0:
+        r += 360
+    return r
+
+
+def display_dimensions(width: int, height: int, rotation: int) -> tuple[int, int]:
+    r = normalize_rotation(rotation)
+    if r in (90, 270):
+        return height, width
+    return width, height
+
+
+def evaluate_video(signals: VideoQualitySignals) -> SourceQualityAssessment:
+    if signals.width <= 0 or signals.height <= 0:
+        raise ValueError("Video dimensions must be positive.")
+
+    display_width, display_height = display_dimensions(
+        signals.width, signals.height, signals.rotation
+    )
+    pixels = float(display_width) * display_height
+    fps = (
+        signals.average_frame_rate
+        if signals.average_frame_rate is not None
+        and signals.average_frame_rate > 0
+        else None
+    )
+
+    signal_codes: list[str] = []
+    very_low = pixels < VERY_LOW_MAX_PIXELS_EXCLUSIVE
+    low = not very_low and pixels < LOW_MAX_PIXELS_EXCLUSIVE
+    if very_low or low:
+        signal_codes.append(SIGNAL_SMALL_PIXEL_COUNT)
+
+    source = _coerce_bitrate_source(signals.bitrate_source)
+    has_video_rate = (
+        signals.video_bitrate_bps is not None
+        and signals.video_bitrate_bps > 0
+        and fps is not None
+        and source in (BitrateSource.STREAM, BitrateSource.PACKET_ESTIMATE)
+    )
+    # Whenever no usable video-stream bitrate exists, the container total bitrate is
+    # still an upper bound for the video stream. It is never treated as a precise value.
+    has_total_rate = (
+        not has_video_rate
+        and signals.total_bitrate_bps is not None
+        and signals.total_bitrate_bps > 0
+        and fps is not None
+    )
+
+    bppf: float | None = None
+    approximate = False
+    bitrate_source = source.csharp_name
+
+    if has_video_rate:
+        bppf = signals.video_bitrate_bps / (pixels * fps)  # type: ignore[operator]
+        if bppf < VERY_LOW_MAX_BPPF:
+            very_low = True
+            signal_codes.append(SIGNAL_LOW_VIDEO_BITRATE)
+        elif bppf < LOW_MAX_BPPF:
+            low = True
+            signal_codes.append(SIGNAL_LOW_VIDEO_BITRATE)
+
+        if source is BitrateSource.PACKET_ESTIMATE:
+            approximate = True
+            signal_codes.append(SIGNAL_APPROXIMATE)
+    elif has_total_rate:
+        # The total container bitrate includes audio, subtitles and mux overhead. It is
+        # only an upper bound for the video stream bitrate. A value below a threshold proves
+        # the video stream is at most that low. A value above a threshold proves
+        # nothing, so the tier is conservatively kept at least low.
+        bppf = signals.total_bitrate_bps / (pixels * fps)  # type: ignore[operator]
+        approximate = True
+        signal_codes.append(SIGNAL_TOTAL_UPPER_BOUND)
+        signal_codes.append(SIGNAL_APPROXIMATE)
+        bitrate_source = BitrateSource.TOTAL_UPPER_BOUND.csharp_name
+        if not very_low and bppf < VERY_LOW_MAX_BPPF:
+            very_low = True
+        elif not very_low and bppf < LOW_MAX_BPPF:
+            low = True
+        elif not very_low:
+            low = True
+    else:
+        # Without a video-stream bitrate estimate, normal can never be proven.
+        if not very_low:
+            low = True
+        approximate = True
+        signal_codes.append(SIGNAL_APPROXIMATE)
+
+    if very_low:
+        tier = SourceQualityTier.VERY_LOW
+    elif low:
+        tier = SourceQualityTier.LOW
+    else:
+        tier = SourceQualityTier.NORMAL
+
+    metrics: dict[str, float] = {
+        "width": float(display_width),
+        "height": float(display_height),
+        "pixelCount": pixels,
+        "rotation": float(normalize_rotation(signals.rotation)),
+    }
+    if fps is not None:
+        metrics["fps"] = round(fps, 6)
+    if bppf is not None:
+        metrics["bppf"] = round(bppf, 6)
+    if signals.video_bitrate_bps is not None:
+        metrics["videoBitrateBps"] = float(signals.video_bitrate_bps)
+    if signals.total_bitrate_bps is not None:
+        metrics["totalBitrateBps"] = float(signals.total_bitrate_bps)
+
+    distinct_signals = _distinct(signal_codes)
+    bppf_text = "n/a" if bppf is None else _format_number(bppf)
+    fps_text = "n/a" if fps is None else _format_number(fps)
+    explanation = (
+        f"{tier_name(tier)}: pixels={display_width}x{display_height}, "
+        f"fps={fps_text}, bppf={bppf_text}, bitrateSource={bitrate_source}"
+    )
+    if distinct_signals:
+        explanation += ", signals=" + ",".join(distinct_signals)
+    if approximate:
+        explanation += ", approximate"
+
+    return SourceQualityAssessment(
+        tier=tier,
+        signals=distinct_signals,
+        metrics=metrics,
+        explanation=explanation,
+        approximate=approximate,
+        bitrate_source_label=bitrate_source,
+        display_width=display_width,
+        display_height=display_height,
+        bppf=bppf,
+    )
+
+
+def tier_name(tier: SourceQualityTier) -> str:
+    tier = _coerce_tier(tier)
+    if tier is SourceQualityTier.VERY_LOW:
+        return "very_low"
+    if tier is SourceQualityTier.LOW:
+        return "low"
+    return "normal"
+
+
+def compute_effective(
+    mode: MediaMode, baseline: int, tier: SourceQualityTier, adaptive: bool
+) -> EffectiveQuality:
+    if _coerce_mode(mode) is MediaMode.IMAGE:
+        return compute_effective_image(baseline, tier, adaptive)
+    return compute_effective_video(baseline, tier, adaptive)
+
+
+def compute_effective_image(
+    baseline: int, tier: SourceQualityTier, adaptive: bool
+) -> EffectiveQuality:
+    if baseline < 0 or baseline > 100:
+        raise ValueError("baseline")
+    tier = _coerce_tier(tier)
+    if tier is SourceQualityTier.VERY_LOW:
+        floor: int | None = VERY_LOW_IMAGE_QUALITY_FLOOR
+    elif tier is SourceQualityTier.LOW:
+        floor = LOW_IMAGE_QUALITY_FLOOR
+    else:
+        floor = None
+
+    if not adaptive or floor is None:
+        return EffectiveQuality(
+            mode=MediaMode.IMAGE,
+            baseline=baseline,
+            effective=baseline,
+            adaptive_enabled=adaptive,
+            tier=tier,
+            tier_bound=None,
+            reason=(
+                f"normal tier: quality stays at baseline {baseline}"
+                if adaptive
+                else f"adaptive off: quality stays at baseline {baseline}; "
+                f"tier floor is not applied"
+            ),
+        )
+
+    effective = min(100, max(baseline, floor))
+    return EffectiveQuality(
+        mode=MediaMode.IMAGE,
+        baseline=baseline,
+        effective=effective,
+        adaptive_enabled=adaptive,
+        tier=tier,
+        tier_bound=floor,
+        reason=f"baseline {baseline}, {tier_name(tier)} floor {floor} -> max = {effective}",
+    )
+
+
+def compute_effective_video(
+    baseline_crf: int, tier: SourceQualityTier, adaptive: bool
+) -> EffectiveQuality:
+    if baseline_crf < 0 or baseline_crf > 51:
+        raise ValueError("baselineCrf")
+    tier = _coerce_tier(tier)
+    if tier is SourceQualityTier.VERY_LOW:
+        cap: int | None = VERY_LOW_VIDEO_CRF_CAP
+    elif tier is SourceQualityTier.LOW:
+        cap = LOW_VIDEO_CRF_CAP
+    else:
+        cap = None
+
+    if not adaptive or cap is None:
+        return EffectiveQuality(
+            mode=MediaMode.VIDEO,
+            baseline=baseline_crf,
+            effective=baseline_crf,
+            adaptive_enabled=adaptive,
+            tier=tier,
+            tier_bound=None,
+            reason=(
+                f"normal tier: CRF stays at baseline {baseline_crf}"
+                if adaptive
+                else f"adaptive off: CRF stays at baseline {baseline_crf}; "
+                f"tier cap is not applied"
+            ),
+        )
+
+    effective = max(0, min(baseline_crf, cap))
+    return EffectiveQuality(
+        mode=MediaMode.VIDEO,
+        baseline=baseline_crf,
+        effective=effective,
+        adaptive_enabled=adaptive,
+        tier=tier,
+        tier_bound=cap,
+        reason=(
+            f"baseline CRF {baseline_crf}, {tier_name(tier)} cap {cap} "
+            f"-> min = {effective} (lower CRF = higher quality)"
+        ),
+    )
+
+
+def low_gain_threshold(mode: MediaMode) -> float:
+    return (
+        IMAGE_LOW_GAIN_THRESHOLD
+        if _coerce_mode(mode) is MediaMode.IMAGE
+        else VIDEO_LOW_GAIN_THRESHOLD
+    )
+
+
+def saving_ratio(source_bytes: int, output_bytes: int) -> float:
+    """Actual saving ratio relative to the source file. Negative when output is larger."""
+    if source_bytes <= 0:
+        return 0.0
+    return (source_bytes - output_bytes) / float(source_bytes)
+
+
+def meets_low_gain_threshold(
+    mode: MediaMode, source_bytes: int, output_bytes: int
+) -> bool:
+    return output_bytes < source_bytes and saving_ratio(
+        source_bytes, output_bytes
+    ) >= low_gain_threshold(mode)
+
+
+def create_snapshot() -> QualityPolicySnapshot:
+    return QualityPolicySnapshot(
+        version=VERSION,
+        thresholds={
+            "image.veryLowMaxJpegBytesExclusive": VERY_LOW_MAX_JPEG_BYTES,
+            "image.veryLowMaxLongEdgeExclusive": VERY_LOW_MAX_LONG_EDGE_EXCLUSIVE,
+            "image.veryLowMaxBpp": VERY_LOW_MAX_BPP,
+            "image.lowMaxJpegBytesExclusive": LOW_MAX_JPEG_BYTES,
+            "image.lowMaxLongEdgeExclusive": LOW_MAX_LONG_EDGE_EXCLUSIVE,
+            "image.lowMaxBpp": LOW_MAX_BPP,
+            "image.lowGainMinSavingRatio": IMAGE_LOW_GAIN_THRESHOLD,
+            "video.veryLowMaxPixelsExclusive": VERY_LOW_MAX_PIXELS_EXCLUSIVE,
+            "video.lowMaxPixelsExclusive": LOW_MAX_PIXELS_EXCLUSIVE,
+            "video.veryLowMaxBppf": VERY_LOW_MAX_BPPF,
+            "video.lowMaxBppf": LOW_MAX_BPPF,
+            "video.lowGainMinSavingRatio": VIDEO_LOW_GAIN_THRESHOLD,
+        },
+        image_floors={
+            "very_low": VERY_LOW_IMAGE_QUALITY_FLOOR,
+            "low": LOW_IMAGE_QUALITY_FLOOR,
+        },
+        video_caps={
+            "very_low": VERY_LOW_VIDEO_CRF_CAP,
+            "low": LOW_VIDEO_CRF_CAP,
+        },
+        notes=(
+            "Threshold conditions are strict less-than comparisons. Image size/bpp signals "
+            "apply only to lossy JPEG sources; PNG/BMP/TIFF are tiered by resolution only. "
+            "Video bitrate is taken from the stream, then packet estimate; the container "
+            "total bitrate is only an upper bound and can never prove tier=normal."
+        ),
+    )
+
+
+class SpaceEstimator:
+    """Rough, explicitly-estimated output ratios for preflight space checks."""
+
+    @staticmethod
+    def estimated_output_ratio(mode: MediaMode, effective: int) -> float:
+        if _coerce_mode(mode) is MediaMode.IMAGE:
+            ratio = 0.18 + 0.006 * (effective - 40)
+        else:
+            # Lower CRF means higher quality and therefore a larger estimated output.
+            ratio = 0.20 + 0.015 * (32 - effective)
+        return min(1.0, max(0.10, ratio))
+
+    @staticmethod
+    def estimate_output_bytes(mode: MediaMode, source_bytes: int, effective: int) -> int:
+        if source_bytes <= 0:
+            return 0
+        return int(
+            math.ceil(source_bytes * SpaceEstimator.estimated_output_ratio(mode, effective))
+        )
+
+    @staticmethod
+    def estimate(
+        items: Iterable[SpaceEstimateItem], cleanup_mode: CleanupMode
+    ) -> SpaceEstimate:
+        positive = [item for item in items if item.source_bytes > 0]
+        source = sum(item.source_bytes for item in positive)
+        outputs = sum(
+            SpaceEstimator.estimate_output_bytes(
+                item.mode, item.source_bytes, item.effective_quality_or_crf
+            )
+            for item in positive
+        )
+        after_conversion_peak = source + outputs
+        mode = (
+            cleanup_mode
+            if isinstance(cleanup_mode, CleanupMode)
+            else CleanupMode(cleanup_mode)
+        )
+        if mode is CleanupMode.KEEP_SOURCE:
+            peak = outputs
+            explanation = "keeps source files: estimated sum of all outputs"
+        elif mode is CleanupMode.ON_COMMIT:
+            max_source = max((item.source_bytes for item in positive), default=0)
+            peak = min(after_conversion_peak, outputs + max_source)
+            explanation = (
+                "immediate cleanup: estimated outputs plus one worst-case in-flight "
+                "source (capped by the after-conversion peak)"
+            )
+        else:
+            peak = after_conversion_peak
+            explanation = (
+                "after conversion: every source and its output coexist until the "
+                "conversion queue drains"
+            )
+        return SpaceEstimate(
+            peak_bytes=peak,
+            estimated_output_bytes=outputs,
+            source_bytes=source,
+            explanation=explanation,
+        )
+
+    # C# spelling aliases (the names above are already staticmethod objects).
+    EstimatedOutputRatio = estimated_output_ratio
+    EstimateOutputBytes = estimate_output_bytes
+    Estimate = estimate
+
+
+estimated_output_ratio = SpaceEstimator.estimated_output_ratio
+estimate_output_bytes = SpaceEstimator.estimate_output_bytes
+space_estimate = SpaceEstimator.estimate
+
+
+class QualityPolicy:
+    """PascalCase namespace mirroring the C# static class (plus Python names)."""
+
+    Version = VERSION
+    VERSION = VERSION
+    DefaultImageQuality = DEFAULT_IMAGE_QUALITY
+    DefaultVideoCrf = DEFAULT_VIDEO_CRF
+    KiB = KIB
+    MiB = MIB
+    VeryLowMaxJpegBytes = VERY_LOW_MAX_JPEG_BYTES
+    VeryLowMaxLongEdgeExclusive = VERY_LOW_MAX_LONG_EDGE_EXCLUSIVE
+    VeryLowMaxBpp = VERY_LOW_MAX_BPP
+    LowMaxJpegBytes = LOW_MAX_JPEG_BYTES
+    LowMaxLongEdgeExclusive = LOW_MAX_LONG_EDGE_EXCLUSIVE
+    LowMaxBpp = LOW_MAX_BPP
+    VeryLowMaxPixelsExclusive = VERY_LOW_MAX_PIXELS_EXCLUSIVE
+    LowMaxPixelsExclusive = LOW_MAX_PIXELS_EXCLUSIVE
+    VeryLowMaxBppf = VERY_LOW_MAX_BPPF
+    LowMaxBppf = LOW_MAX_BPPF
+    VeryLowImageQualityFloor = VERY_LOW_IMAGE_QUALITY_FLOOR
+    LowImageQualityFloor = LOW_IMAGE_QUALITY_FLOOR
+    VeryLowVideoCrfCap = VERY_LOW_VIDEO_CRF_CAP
+    LowVideoCrfCap = LOW_VIDEO_CRF_CAP
+    ImageLowGainThreshold = IMAGE_LOW_GAIN_THRESHOLD
+    VideoLowGainThreshold = VIDEO_LOW_GAIN_THRESHOLD
+    SignalSmallJpeg = SIGNAL_SMALL_JPEG
+    SignalSmallDimension = SIGNAL_SMALL_DIMENSION
+    SignalLowBpp = SIGNAL_LOW_BPP
+    SignalSmallPixelCount = SIGNAL_SMALL_PIXEL_COUNT
+    SignalLowVideoBitrate = SIGNAL_LOW_VIDEO_BITRATE
+    SignalTotalUpperBound = SIGNAL_TOTAL_UPPER_BOUND
+    SignalApproximate = SIGNAL_APPROXIMATE
+
+    EvaluateImage = staticmethod(evaluate_image)
+    EvaluateVideo = staticmethod(evaluate_video)
+    NormalizeRotation = staticmethod(normalize_rotation)
+    DisplayDimensions = staticmethod(display_dimensions)
+    TierName = staticmethod(tier_name)
+    ComputeEffective = staticmethod(compute_effective)
+    ComputeEffectiveImage = staticmethod(compute_effective_image)
+    ComputeEffectiveVideo = staticmethod(compute_effective_video)
+    LowGainThreshold = staticmethod(low_gain_threshold)
+    SavingRatio = staticmethod(saving_ratio)
+    MeetsLowGainThreshold = staticmethod(meets_low_gain_threshold)
+    CreateSnapshot = staticmethod(create_snapshot)
+
+    # snake_case static aliases for consistency with the module functions.
+    evaluate_image = staticmethod(evaluate_image)
+    evaluate_video = staticmethod(evaluate_video)
+    normalize_rotation = staticmethod(normalize_rotation)
+    display_dimensions = staticmethod(display_dimensions)
+    tier_name = staticmethod(tier_name)
+    compute_effective = staticmethod(compute_effective)
+    compute_effective_image = staticmethod(compute_effective_image)
+    compute_effective_video = staticmethod(compute_effective_video)
+    low_gain_threshold = staticmethod(low_gain_threshold)
+    saving_ratio = staticmethod(saving_ratio)
+    meets_low_gain_threshold = staticmethod(meets_low_gain_threshold)
+    create_snapshot = staticmethod(create_snapshot)
+
+
+# PascalCase module-level aliases (C# method names).
+EvaluateImage = evaluate_image
+EvaluateVideo = evaluate_video
+NormalizeRotation = normalize_rotation
+DisplayDimensions = display_dimensions
+TierName = tier_name
+ComputeEffective = compute_effective
+ComputeEffectiveImage = compute_effective_image
+ComputeEffectiveVideo = compute_effective_video
+LowGainThreshold = low_gain_threshold
+SavingRatio = saving_ratio
+MeetsLowGainThreshold = meets_low_gain_threshold
+CreateSnapshot = create_snapshot
+
+
+__all__ = [
+    "VERSION",
+    "DEFAULT_IMAGE_QUALITY",
+    "DEFAULT_VIDEO_CRF",
+    "KIB",
+    "MIB",
+    "VERY_LOW_MAX_JPEG_BYTES",
+    "VERY_LOW_MAX_LONG_EDGE_EXCLUSIVE",
+    "VERY_LOW_MAX_BPP",
+    "LOW_MAX_JPEG_BYTES",
+    "LOW_MAX_LONG_EDGE_EXCLUSIVE",
+    "LOW_MAX_BPP",
+    "VERY_LOW_MAX_PIXELS_EXCLUSIVE",
+    "LOW_MAX_PIXELS_EXCLUSIVE",
+    "VERY_LOW_MAX_BPPF",
+    "LOW_MAX_BPPF",
+    "VERY_LOW_IMAGE_QUALITY_FLOOR",
+    "LOW_IMAGE_QUALITY_FLOOR",
+    "VERY_LOW_VIDEO_CRF_CAP",
+    "LOW_VIDEO_CRF_CAP",
+    "IMAGE_LOW_GAIN_THRESHOLD",
+    "VIDEO_LOW_GAIN_THRESHOLD",
+    "SIGNAL_SMALL_JPEG",
+    "SIGNAL_SMALL_DIMENSION",
+    "SIGNAL_LOW_BPP",
+    "SIGNAL_SMALL_PIXEL_COUNT",
+    "SIGNAL_LOW_VIDEO_BITRATE",
+    "SIGNAL_TOTAL_UPPER_BOUND",
+    "SIGNAL_APPROXIMATE",
+    "evaluate_image",
+    "evaluate_video",
+    "normalize_rotation",
+    "display_dimensions",
+    "tier_name",
+    "compute_effective",
+    "compute_effective_image",
+    "compute_effective_video",
+    "low_gain_threshold",
+    "saving_ratio",
+    "meets_low_gain_threshold",
+    "create_snapshot",
+    "SpaceEstimator",
+    "SpaceEstimateItem",
+    "SpaceEstimate",
+    "QualityPolicy",
+    "EvaluateImage",
+    "EvaluateVideo",
+    "NormalizeRotation",
+    "DisplayDimensions",
+    "TierName",
+    "ComputeEffective",
+    "ComputeEffectiveImage",
+    "ComputeEffectiveVideo",
+    "LowGainThreshold",
+    "SavingRatio",
+    "MeetsLowGainThreshold",
+    "CreateSnapshot",
+    "estimated_output_ratio",
+    "estimate_output_bytes",
+    "space_estimate",
+]

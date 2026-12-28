@@ -1,0 +1,362 @@
+"""Local Flask UI for the Python MediaSlim implementation."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any
+
+from flask import Flask, jsonify, render_template, request
+
+from ..app_paths import AppPaths
+from ..core.models import FileState, JobStatus
+from ..core.state_machine import file_state_label, job_status_label
+from ..engine import create_and_prepare, run_job, normalize_mode, normalize_cleanup, baseline_for
+from ..platforms import create_filesystem
+from ..store import JobStore, utcnow
+from ..tools import ToolSet, discover_tools
+
+
+def _bool(value: Any) -> bool:
+    return bool(int(value)) if isinstance(value, (int, str)) else bool(value)
+
+
+def _status_label(status: str) -> str:
+    if status == "PAUSED":
+        return "已暂停"
+    try:
+        return job_status_label(JobStatus(status))
+    except Exception:
+        return status
+
+
+def _tone(status: str) -> str:
+    if status == "COMPLETED":
+        return "good"
+    if status in ("PARTIAL", "PAUSED"):
+        return "warn"
+    if status == "FAILED":
+        return "bad"
+    if status in ("RUNNING", "CLEANING", "READY"):
+        return "info"
+    return "muted"
+
+
+class Runtime:
+    def __init__(self, paths: AppPaths):
+        self.paths = paths
+        self.store = JobStore(paths.jobs_db)
+        self.fs = create_filesystem()
+        self.tools: ToolSet = discover_tools()
+        self.active: dict[str, threading.Thread] = {}
+        self.lock = threading.Lock()
+        self.recovery_messages: list[str] = []
+        try:
+            from ..recovery import recover_incomplete
+            self.recovery_messages = recover_incomplete(self.store, self.fs)
+        except Exception as exc:
+            self.recovery_messages = [f"崩溃恢复检查失败：{exc}"]
+
+    # ---------- job serialization ----------
+    def job_dict(self, job: dict) -> dict:
+        d = dict(job)
+        for k in ("adaptive", "extract", "pause_requested", "cancel_requested"):
+            d[k] = _bool(d.get(k))
+        d["status"] = str(d.get("status") or "DRAFT")
+        d["status_label"] = _status_label(d["status"])
+        d["tone"] = _tone(d["status"])
+        d["mode_label"] = "图片 → WebP" if d.get("mode") == "image" else "视频 → HEVC"
+        d["cleanup_label"] = {
+            "after": "转换结束后统一清理",
+            "oncommit": "成功后立即清理",
+            "keep": "仅转换，保留源文件",
+        }.get(d.get("cleanup"), d.get("cleanup"))
+        return d
+
+    def job_summary(self, job: dict) -> dict:
+        d = self.job_dict(job)
+        c = self.store.counts(job["id"])
+        d["counts"] = c
+        d["total"] = c["total"]
+        d["progress"] = self.progress(job["id"], c)
+        return d
+
+    def progress(self, job_id: str, counts: dict | None = None) -> int:
+        c = counts or self.store.counts(job_id)
+        if not c["total"]:
+            return 100 if c.get("by_state") is None else 0
+        unresolved = sum(c["by_state"].get(s, 0) for s in (
+            "QUEUED", "ENCODING", "VERIFYING", "COMMITTING", "CLEANUP_PENDING", "CLEANING"
+        ))
+        return max(0, min(100, round(100 * (c["total"] - unresolved) / c["total"])))
+
+    def item_dict(self, item: dict) -> dict:
+        d = dict(item)
+        try:
+            d["state_label"] = file_state_label(FileState(item["state"]))
+        except Exception:
+            d["state_label"] = str(item.get("state"))
+        d["file_name"] = os.path.basename(item.get("original_path") or "")
+        d["tone"] = {
+            "CLEANED": "good", "COMMITTED": "good", "SKIPPED": "warn",
+            "FAILED": "bad", "CLEANUP_FAILED": "bad", "CANCELLED": "muted",
+            "ENCODING": "info", "VERIFYING": "info", "COMMITTING": "info",
+            "CLEANING": "info", "CLEANUP_PENDING": "info", "QUEUED": "muted",
+        }.get(item["state"], "muted")
+        return d
+
+    def detail(self, job_id: str) -> dict | None:
+        job = self.store.get_job(job_id)
+        if job is None:
+            return None
+        out_job = self.job_dict(job)
+        counts = self.store.counts(job_id)
+        items = [self.item_dict(i) for i in self.store.get_items(job_id)]
+        pf = None
+        if job.get("preflight_json"):
+            try:
+                pf = json.loads(job["preflight_json"])
+            except json.JSONDecodeError:
+                pf = None
+        return {
+            "job": out_job, "counts": counts, "items": items,
+            "preflight": pf, "progress": self.progress(job_id, counts),
+            "tools": self.tools.to_dict(), "data_dir": self.paths.root,
+            "fallback_notice": self.paths.notice,
+        }
+
+    def _worker(self, job_id: str) -> None:
+        try:
+            run_job(self.store, self.fs, self.tools, job_id)
+        except Exception as exc:  # keep a failure visible in history instead of an unhandled thread
+            self.store.update_job(job_id, status="FAILED", finished_at=utcnow(),
+                                  error_message=f"运行失败：{exc}")
+        finally:
+            with self.lock:
+                self.active.pop(job_id, None)
+
+    def start(self, job_id: str) -> tuple[dict | None, str | None]:
+        job = self.store.get_job(job_id)
+        if job is None:
+            return None, "任务不存在"
+        if job["status"] not in ("READY", "PAUSED"):
+            return self.detail(job_id), "当前状态不能开始"
+        pf = {}
+        if job.get("preflight_json"):
+            try:
+                pf = json.loads(job["preflight_json"])
+            except json.JSONDecodeError:
+                pf = {}
+        if not pf.get("passed"):
+            return self.detail(job_id), "预检尚未通过"
+        with self.lock:
+            t = self.active.get(job_id)
+            if t is not None and t.is_alive():
+                return self.detail(job_id), None
+            if job["status"] == "PAUSED" or job.get("pause_requested"):
+                self.store.update_job(job_id, pause_requested=False)
+            # Mark RUNNING before returning the response: the browser polls on this status,
+            # and the worker thread can take a moment to enter run_job.
+            self.store.update_job(job_id, error_message=None, status="RUNNING",
+                                  started_at=job.get("started_at") or utcnow(), finished_at=None)
+            t = threading.Thread(target=self._worker, args=(job_id,), daemon=True, name=f"mediaslim-{job_id}")
+            self.active[job_id] = t
+            t.start()
+        return self.detail(job_id), None
+
+
+def _pick_folder() -> str | None:
+    try:
+        if sys.platform == "darwin":
+            script = 'POSIX path of (choose folder with prompt "选择要处理的目录")'
+            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=900)
+            if r.returncode != 0:
+                return None
+            p = (r.stdout or "").strip()
+            return p.rstrip("/") or None
+        if sys.platform == "win32":
+            script = (
+                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$d=New-Object System.Windows.Forms.FolderBrowserDialog; "
+                "$d.Description='选择要处理的目录'; "
+                "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Out.Write($d.SelectedPath)}"
+            )
+            r = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-Command", script],
+                               capture_output=True, timeout=900)
+            if r.returncode != 0:
+                return None
+            p = r.stdout.decode("utf-8", "replace").strip()
+            return p or None
+        if shutil.which("zenity"):
+            r = subprocess.run(["zenity", "--file-selection", "--directory", "--title=选择要处理的目录"],
+                               capture_output=True, text=True, timeout=900)
+            return (r.stdout or "").strip() or None
+    except Exception:
+        return None
+    return None
+
+
+def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
+    app = Flask(__name__, template_folder="templates", static_folder="static")
+    if isinstance(paths, Runtime):
+        runtime = paths
+    else:
+        runtime = Runtime(paths or _runtime_paths())
+    app.config["MEDIASLIM_RUNTIME"] = runtime
+    app.config["JSON_AS_ASCII"] = False
+
+    def rt() -> Runtime:
+        return app.config["MEDIASLIM_RUNTIME"]
+
+    @app.get("/")
+    def index():
+        return render_template("index.html")
+
+    @app.get("/api/bootstrap")
+    def api_bootstrap():
+        r = rt()
+        jobs = [r.job_summary(j) for j in r.store.list_jobs(30)]
+        running = next((j for j in jobs if j["status"] in ("RUNNING", "CLEANING")), None)
+        return jsonify({
+            "tools": r.tools.to_dict(),
+            "data_dir": r.paths.root,
+            "fallback_notice": r.paths.notice,
+            "jobs": jobs,
+            "active_job_id": running["id"] if running else None,
+            "recovery_messages": r.recovery_messages,
+        })
+
+    @app.get("/api/tools")
+    def api_tools():
+        from ..tools import tool_versions
+        r = rt()
+        return jsonify({"tools": r.tools.to_dict(), "versions": tool_versions(r.tools)})
+
+    @app.get("/api/jobs")
+    def api_jobs():
+        r = rt()
+        return jsonify({"jobs": [r.job_summary(j) for j in r.store.list_jobs(100)]})
+
+    @app.get("/api/jobs/<job_id>")
+    def api_job(job_id: str):
+        d = rt().detail(job_id)
+        if d is None:
+            return jsonify({"error": "任务不存在"}), 404
+        return jsonify(d)
+
+    @app.post("/api/prepare")
+    def api_prepare():
+        body = request.get_json(silent=True) or {}
+        root = str(body.get("root_path") or "").strip()
+        if not root:
+            return jsonify({"error": "请先选择目录"}), 400
+        try:
+            mode = normalize_mode(body.get("mode") or "image")
+            cleanup = normalize_cleanup(body.get("cleanup") or "after")
+            preset = str(body.get("preset") or "recommended")
+            baseline = body.get("baseline")
+            baseline = baseline_for(mode, preset, int(baseline) if baseline is not None and baseline != "" else None)
+            adaptive = bool(body.get("adaptive", True))
+            extract = bool(body.get("extract", True))
+            concurrency = int(body.get("concurrency", 2))
+            job = create_and_prepare(rt().store, rt().fs, rt().tools, root, mode, cleanup, preset,
+                                     baseline, adaptive, extract, concurrency)
+            return jsonify(rt().detail(job["id"]))
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/jobs/<job_id>/start")
+    def api_start(job_id: str):
+        detail, err = rt().start(job_id)
+        if detail is None:
+            return jsonify({"error": err or "任务不存在"}), 404
+        if err:
+            return jsonify({"error": err, "detail": detail}), 409
+        return jsonify(detail)
+
+    @app.post("/api/jobs/<job_id>/pause")
+    def api_pause(job_id: str):
+        r = rt()
+        job = r.store.get_job(job_id)
+        if job is None:
+            return jsonify({"error": "任务不存在"}), 404
+        if job["status"] in ("RUNNING", "CLEANING"):
+            r.store.set_pause(job_id, True)
+        return jsonify(r.detail(job_id))
+
+    @app.post("/api/jobs/<job_id>/resume")
+    def api_resume(job_id: str):
+        r = rt()
+        job = r.store.get_job(job_id)
+        if job is None:
+            return jsonify({"error": "任务不存在"}), 404
+        if job["status"] != "PAUSED":
+            detail, err = r.start(job_id)
+        else:
+            r.store.set_pause(job_id, False)
+            detail, err = r.start(job_id)
+        if detail is None:
+            return jsonify({"error": err or "任务不存在"}), 404
+        if err:
+            return jsonify({"error": err, "detail": detail}), 409
+        return jsonify(detail)
+
+    @app.post("/api/jobs/<job_id>/cancel")
+    def api_cancel(job_id: str):
+        r = rt()
+        job = r.store.get_job(job_id)
+        if job is None:
+            return jsonify({"error": "任务不存在"}), 404
+        if job["status"] in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
+            return jsonify(r.detail(job_id))
+        with r.lock:
+            t = r.active.get(job_id)
+            if t is not None and t.is_alive():
+                r.store.set_cancel(job_id, True)
+            else:
+                r.store.update_job(job_id, status="CANCELLED", finished_at=utcnow())
+        return jsonify(r.detail(job_id))
+
+    @app.get("/api/pick-folder")
+    def api_pick_folder():
+        return jsonify({"path": _pick_folder()})
+
+    return app
+
+
+def _runtime_paths() -> AppPaths:
+    from ..app_paths import resolve_data_paths
+    return resolve_data_paths()
+
+
+def find_free_port(start: int = 8765) -> int:
+    import socket
+    for port in range(start, start + 100):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("127.0.0.1", port))
+            return port
+        except OSError:
+            continue
+        finally:
+            s.close()
+    return start
+
+
+def serve(paths: AppPaths | None = None, *, open_browser: bool = True, port: int | None = None) -> None:
+    """Run the local UI (blocking)."""
+    if paths is None:
+        paths = _runtime_paths()
+    app = create_app(paths)
+    port = port or find_free_port(8765)
+    url = f"http://127.0.0.1:{port}/"
+    if open_browser:
+        threading.Timer(0.7, lambda: __import__("webbrowser").open(url)).start()
+    print(f"MediaSlim 本地界面：{url}")
+    print("关闭此终端或按 Ctrl+C 退出。")
+    app.run(host="127.0.0.1", port=port, debug=False, use_reloader=False, threaded=True)

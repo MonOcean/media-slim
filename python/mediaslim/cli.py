@@ -1,0 +1,277 @@
+"""Command-line entry for the Python MediaSlim implementation."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+
+from .app_paths import resolve_data_paths
+from .engine import create_and_prepare, run_job
+from .platforms import create_filesystem
+from .store import JobStore
+from .tools import discover_tools, tool_versions
+
+
+def _json(obj) -> None:
+    print(json.dumps(obj, ensure_ascii=False, indent=2))
+
+
+def _store(args) -> tuple[JobStore, object, object]:
+    paths = resolve_data_paths(args.data_dir)
+    return JobStore(paths.jobs_db), create_filesystem(), discover_tools()
+
+
+def _job_line(j: dict) -> str:
+    return f"{j['id']}  {j.get('status', ''):<10}  {j.get('mode', '')}  {j.get('root_path', '')}"
+
+
+def cmd_tools(args) -> int:
+    tools = discover_tools()
+    if args.json:
+        _json({"tools": tools.to_dict(), "versions": tool_versions(tools)})
+    else:
+        print("ffmpeg:  ", tools.ffmpeg or "未找到")
+        print("ffprobe: ", tools.ffprobe or "未找到")
+        print("cwebp:   ", tools.cwebp or "未找到")
+        print("exiftool:", tools.exiftool or "未找到")
+        print("工具齐全。" if tools.is_complete else "有工具缺失；可用 MEDIASLIM_* 环境变量指定路径。")
+    return 0 if tools.is_complete else 4
+
+
+def cmd_scan(args) -> int:
+    fs = create_filesystem()
+    from .scanner import scan_tree
+    res = scan_tree(fs, fs.normalize(args.root), args.mode)
+    if args.json:
+        _json({"root": args.root, "mode": args.mode, "candidate_count": len(res.items),
+               "items": res.items, "skipped": res.skipped, "issues": res.issues})
+    else:
+        print(f"候选 {len(res.items)} 个；跳过 {sum(res.skipped.values())} 个")
+        for reason, count in sorted(res.skipped.items(), key=lambda kv: -kv[1]):
+            print(f"  {reason}: {count}")
+        for it in res.items[:20]:
+            print("  " + it["relative_path"])
+        if len(res.items) > 20:
+            print(f"  … 共 {len(res.items)} 个")
+    return 0
+
+
+def cmd_prepare(args) -> int:
+    store, fs, tools = _store(args)
+    job = create_and_prepare(
+        store, fs, tools, args.root, mode=args.mode, cleanup=args.cleanup, preset=args.preset,
+        baseline=args.baseline, adaptive=args.adaptive, extract=args.extract, concurrency=args.concurrency,
+    )
+    if args.json:
+        _json(job)
+    else:
+        print(f"任务：{job['id']}")
+        print(f"状态：{job['status']}")
+        pf = json.loads(job.get("preflight_json") or "{}")
+        print(f"候选：{pf.get('candidate_count', 0)}；已跳过：{pf.get('skipped_count', 0)}")
+        print(f"开始按钮：{pf.get('start_button_text', '')}")
+        if pf.get("reasons"):
+            print("预检阻断：")
+            for r in pf["reasons"]:
+                print("  ✗ " + r)
+        elif pf.get("warnings"):
+            print("提示：")
+            for w in pf["warnings"][:5]:
+                print("  · " + w)
+    return 0 if job["status"] == "READY" else 4
+
+
+def cmd_run(args) -> int:
+    store, fs, tools = _store(args)
+    job = store.get_job(args.job_id)
+    if job is None:
+        print(f"任务不存在：{args.job_id}", file=sys.stderr)
+        return 2
+    if job["status"] == "PAUSED":
+        store.set_pause(args.job_id, False)
+    out = run_job(store, fs, tools, args.job_id)
+    counts = store.counts(args.job_id)
+    if args.json:
+        _json({"job": out, "counts": counts})
+    else:
+        print(f"任务 {out['id']}：{out['status']}")
+        print(f"已转换 {counts['converted']}，已清理 {counts['cleaned']}，跳过 {counts['skipped']}，失败 {counts['failed']}，释放 {counts['released_bytes']} 字节")
+    return 0 if out["status"] == "COMPLETED" else (1 if out["status"] in ("PARTIAL", "FAILED") else 3)
+
+
+def cmd_convert(args) -> int:
+    store, fs, tools = _store(args)
+    job = create_and_prepare(
+        store, fs, tools, args.root, mode=args.mode, cleanup=args.cleanup, preset=args.preset,
+        baseline=args.baseline, adaptive=args.adaptive, extract=args.extract, concurrency=args.concurrency,
+    )
+    pf = json.loads(job.get("preflight_json") or "{}")
+    if not pf.get("passed"):
+        if args.json:
+            _json(job)
+        else:
+            print("预检阻断：")
+            for r in pf.get("reasons", []):
+                print("  ✗ " + r)
+        return 4
+    out = run_job(store, fs, tools, job["id"])
+    counts = store.counts(job["id"])
+    if args.json:
+        _json({"job": out, "counts": counts})
+    else:
+        print(f"任务 {out['id']}：{out['status']}")
+        print(f"已转换 {counts['converted']}，已清理 {counts['cleaned']}，跳过 {counts['skipped']}，失败 {counts['failed']}，释放 {counts['released_bytes']} 字节")
+    return 0 if out["status"] == "COMPLETED" else (1 if out["status"] in ("PARTIAL", "FAILED") else 3)
+
+
+def cmd_jobs(args) -> int:
+    store, _, _ = _store(args)
+    jobs = store.list_jobs(200)
+    if args.json:
+        _json(jobs)
+    else:
+        for j in jobs:
+            print(_job_line(j))
+    return 0
+
+
+def cmd_status(args) -> int:
+    store, _, _ = _store(args)
+    job = store.get_job(args.job_id)
+    if job is None:
+        print("任务不存在", file=sys.stderr)
+        return 2
+    counts = store.counts(args.job_id)
+    if args.json:
+        _json({"job": job, "counts": counts,
+               "preflight": json.loads(job.get("preflight_json") or "null")})
+    else:
+        print(_job_line(job))
+        print(f"已转换 {counts['converted']}，已清理 {counts['cleaned']}，跳过 {counts['skipped']}，失败 {counts['failed']}")
+        if job.get("error_message"):
+            print("错误：" + job["error_message"])
+    return 0
+
+
+def cmd_pause(args) -> int:
+    store, _, _ = _store(args)
+    store.set_pause(args.job_id, True)
+    print("已请求暂停；运行中的 run-job 会在文件边界停下。")
+    return 0
+
+
+def cmd_cancel(args) -> int:
+    store, _, _ = _store(args)
+    store.set_cancel(args.job_id, True)
+    print("已请求取消；运行中的 run-job 会在文件边界停下，未开始的项将取消。")
+    return 0
+
+
+def cmd_recover(args) -> int:
+    store, fs, _ = _store(args)
+    from .recovery import recover_incomplete
+    messages = recover_incomplete(store, fs)
+    if args.json:
+        _json({"messages": messages})
+    else:
+        if not messages:
+            print("没有需要恢复的 journal 或中断任务。")
+        for m in messages:
+            print(m)
+    return 0
+
+
+def cmd_ui(args) -> int:
+    from .web.server import serve
+    serve(resolve_data_paths(args.data_dir), open_browser=not args.no_browser, port=args.port or None)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="mediaslim", description="MediaSlim Python edition（本地媒体压缩）")
+    p.add_argument("--data-dir", default=None, help="本地任务库/日志目录（默认按平台）")
+    sub = p.add_subparsers(dest="command")
+
+    t = sub.add_parser("tools", help="查看外部工具")
+    t.add_argument("--json", action="store_true")
+    t.set_defaults(func=cmd_tools)
+
+    v = sub.add_parser("version", help="显示版本")
+    v.add_argument("--json", action="store_true")
+    v.set_defaults(func=lambda a: (print("MediaSlim Python 0.3.0 (quality-policy-v1)"), 0)[1])
+
+    sc = sub.add_parser("scan", help="只读扫描")
+    sc.add_argument("root")
+    sc.add_argument("--mode", choices=["image", "video"], default="image")
+    sc.add_argument("--json", action="store_true")
+    sc.set_defaults(func=cmd_scan)
+
+    def add_job_options(sp):
+        sp.add_argument("root")
+        sp.add_argument("--mode", choices=["image", "video"], default="image")
+        sp.add_argument("--cleanup", choices=["after", "oncommit", "keep"], default="after")
+        sp.add_argument("--preset", choices=["recommended", "high", "smaller", "custom"], default="recommended")
+        sp.add_argument("--baseline", type=int, default=None)
+        sp.add_argument("--adaptive", action=argparse.BooleanOptionalAction, default=True)
+        sp.add_argument("--extract", action=argparse.BooleanOptionalAction, default=True)
+        sp.add_argument("--concurrency", type=int, default=2)
+
+    pr = sub.add_parser("prepare", help="创建任务 + 扫描 + 预检")
+    add_job_options(pr)
+    pr.add_argument("--json", action="store_true")
+    pr.set_defaults(func=cmd_prepare)
+
+    cv = sub.add_parser("convert", help="创建 + 预检 + 执行")
+    add_job_options(cv)
+    cv.add_argument("--json", action="store_true")
+    cv.set_defaults(func=cmd_convert)
+
+    r = sub.add_parser("run-job", help="运行一个已预检通过的任务")
+    r.add_argument("job_id")
+    r.add_argument("--json", action="store_true")
+    r.set_defaults(func=cmd_run)
+
+    js = sub.add_parser("jobs", help="列出任务")
+    js.add_argument("--json", action="store_true")
+    js.set_defaults(func=cmd_jobs)
+
+    st = sub.add_parser("status", help="查看任务状态")
+    st.add_argument("job_id")
+    st.add_argument("--json", action="store_true")
+    st.set_defaults(func=cmd_status)
+
+    for name, fn in (("pause", cmd_pause), ("cancel", cmd_cancel)):
+        sp = sub.add_parser(name, help=name)
+        sp.add_argument("job_id")
+        sp.set_defaults(func=fn)
+
+    rec = sub.add_parser("recover", help="对账崩溃后的 journal / 中断任务")
+    rec.add_argument("--json", action="store_true")
+    rec.set_defaults(func=cmd_recover)
+
+    ui = sub.add_parser("ui", help="打开本地图形界面")
+    ui.add_argument("--port", type=int, default=0)
+    ui.add_argument("--no-browser", action="store_true")
+    ui.set_defaults(func=cmd_ui)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = build_parser()
+    args = p.parse_args(argv)
+    if not getattr(args, "command", None):
+        p.print_help()
+        return 0
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("已中断", file=sys.stderr)
+        return 130
+    except Exception as exc:
+        print(f"错误：{exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

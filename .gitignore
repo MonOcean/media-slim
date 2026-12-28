@@ -18,6 +18,11 @@ TestResults/
 *.nupkg
 *.snupkg
 
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
 # IDE / OS
 .vs/
 .idea/

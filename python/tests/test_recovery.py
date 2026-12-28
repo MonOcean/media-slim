@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import json
+
+from mediaslim.app_paths import AppPaths
+from mediaslim.core.models import ErrorCodes
+from mediaslim.platforms import create_filesystem
+from mediaslim.recovery import recover_incomplete
+from mediaslim.store import JobStore
+
+
+def _setup(tmp_path):
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    store = JobStore(paths.jobs_db)
+    job = store.create_job(str(tmp_path), "image", "after", "recommended", 82, True, False, 1)
+    return store, job
+
+
+def _add_item(store, job, original, final, backup=None, cleanup=None, state="CLEANING"):
+    store.add_items(job["id"], [{
+        "relative_path": original.name, "original_path": str(original),
+        "final_output_path": str(final), "backup_path": str(backup) if backup else None,
+        "cleanup_target_path": str(cleanup or original), "kind": "JPEG",
+        "source_size": original.stat().st_size if original.exists() else 100,
+        "source_mtime_ns": original.stat().st_mtime_ns if original.exists() else 1,
+        "state": state,
+    }])
+    return store.get_items(job["id"])[0]
+
+
+def test_cleanup_journal_after_delete_is_reconciled_once(tmp_path):
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "a.jpg"
+    final = tmp_path / "a.webp"
+    final.write_bytes(b"output")
+    item = _add_item(store, job, original, final, state="CLEANING")
+    # Simulate the crash just after the deletion.
+    store.save_journal(item["id"], "cleanup", "F8_INTENT", 100, 1, 6, "d",
+                       {"cleanup_target_path": str(original), "final_output_path": str(final)})
+    messages = recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert it["state"] == "CLEANED"
+    assert it["released_bytes"] == 100
+    assert store.get_journals() == []
+    assert any("清理已完成" in m for m in messages)
+    # Idempotent: another recovery must not add released bytes again.
+    recover_incomplete(store, fs)
+    assert store.get_item(item["id"])["released_bytes"] == 100
+
+
+def test_cleanup_journal_with_existing_target_never_deletes_it(tmp_path):
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "a.jpg"
+    original.write_bytes(b"source")
+    final = tmp_path / "a.webp"
+    final.write_bytes(b"output")
+    item = _add_item(store, job, original, final, state="CLEANING")
+    store.save_journal(item["id"], "cleanup", "F8_INTENT", original.stat().st_size,
+                       original.stat().st_mtime_ns, 6, "d",
+                       {"cleanup_target_path": str(original), "final_output_path": str(final)})
+    recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert original.exists(), "recovery must not perform a new F8 delete"
+    assert it["state"] == "COMMITTED"
+    assert it["released_bytes"] == 0
+    assert store.get_journals() == []
+
+
+def test_commit_journal_with_completed_output_is_recorded_as_committed(tmp_path):
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "a.jpg"
+    original.write_bytes(b"source")
+    final = tmp_path / "a.webp"
+    final.write_bytes(b"output")
+    item = _add_item(store, job, original, final, state="COMMITTING")
+    store.save_journal(item["id"], "commit", "F5_INTENT", original.stat().st_size,
+                       original.stat().st_mtime_ns, 6, "d",
+                       {"original_path": str(original), "final_output_path": str(final),
+                        "backup_path": None, "temp_path": str(tmp_path / ".mediaslim.x.tmp")})
+    recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert it["state"] == "COMMITTED"
+    assert it["output_size"] == 6
+    assert store.get_journals() == []
+
+
+def test_commit_journal_rolls_back_backup_to_original_when_final_missing(tmp_path):
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "clip.mp4"
+    backup = tmp_path / "clip.orig.mp4"
+    final = tmp_path / "clip.mp4"  # same-name video: final == original
+    temp = tmp_path / ".mediaslim.temp.tmp"
+    backup.write_bytes(b"source")
+    temp.write_bytes(b"unfinished")
+    item = _add_item(store, job, original, final, backup, state="COMMITTING")
+    store.save_journal(item["id"], "commit", "F5_INTENT", backup.stat().st_size,
+                       backup.stat().st_mtime_ns, 3, "x",
+                       {"original_path": str(original), "final_output_path": str(final),
+                        "backup_path": str(backup), "temp_path": str(temp)})
+    recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert original.exists()
+    assert original.read_bytes() == b"source"
+    assert not backup.exists()
+    assert not temp.exists()
+    assert it["state"] == "FAILED"
+    assert it["error_code"] == ErrorCodes.INTERRUPTED_ROLLED_BACK
+
+
+def test_unstick_running_job_requeues_encoding_items_and_pauses(tmp_path):
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "x.jpg"
+    original.write_bytes(b"x")
+    final = tmp_path / "x.webp"
+    item = _add_item(store, job, original, final, state="ENCODING")
+    store.update_job(job["id"], status="RUNNING")
+    messages = recover_incomplete(store, fs)
+    assert store.get_job(job["id"])["status"] == "PAUSED"
+    assert store.get_item(item["id"])["state"] == "QUEUED"
+    assert any("转为暂停" in m for m in messages)

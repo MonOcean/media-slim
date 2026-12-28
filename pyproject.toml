@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mediaslim"
+version = "0.3.0"
+description = "Cross-platform local media compressor with verified cleanup"
+requires-python = ">=3.11"
+dependencies = [
+  "Flask>=3.0",
+  "Pillow>=9.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7"]
+
+[project.scripts]
+mediaslim = "mediaslim.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "python"}
+
+[tool.setuptools.packages.find]
+where = ["python"]
+
+[tool.setuptools.package-data]
+mediaslim = ["web/templates/*", "web/static/*"]
+
+[tool.pytest.ini_options]
+pythonpath = ["python"]
+testpaths = ["python/tests"]
+addopts = "-q"

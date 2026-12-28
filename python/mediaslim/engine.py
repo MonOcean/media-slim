@@ -1,0 +1,642 @@
+"""Application engine: scan → preflight → verified conversion → cleanup.
+
+All filesystem work goes through the ``Filesystem`` port (platforms/), and every
+conversion goes through explicit verify-before-commit / verify-before-delete steps.
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import os
+import time
+import uuid
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+
+from . import exiftool, mediaprobe
+from .core import path_policy
+from .core.metadata_compare import (
+    compare_images, compare_videos, find_fields_unsupported_by_webp,
+)
+from .core.models import (
+    AudioStreamInfo, CleanupMode, ErrorCodes, FileState, ImageQualitySignals,
+    MediaMode, MetadataComparisonResult, SpaceEstimateItem, VideoProbe,
+)
+from .core.quality import (
+    SpaceEstimator, compute_effective_image, compute_effective_video, evaluate_image,
+    evaluate_video, meets_low_gain_threshold,
+)
+from .core.state_machine import determine_terminal
+from .probe import probe_root, result_to_dict
+from .scanner import scan_tree
+from .store import JobStore, utcnow
+from .tools import ToolSet, run_tool
+
+
+IMAGE_BASELINES = {"recommended": 82, "high": 88, "smaller": 75, "custom": 82}
+VIDEO_BASELINES = {"recommended": 24, "high": 21, "smaller": 27, "custom": 24}
+ALLOWED_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
+ALLOWED_SUBTITLE = {"mov_text"}
+
+
+def normalize_mode(value: str) -> str:
+    v = str(value or "").strip().lower()
+    if v in ("image", "img", "图片"):
+        return "image"
+    if v in ("video", "视频"):
+        return "video"
+    raise ValueError("mode 必须是 image 或 video")
+
+
+def normalize_cleanup(value: str) -> str:
+    v = str(value or "").strip().lower()
+    if v in ("after", "afterconversion", "after_conversion", "转换结束后统一清理"):
+        return "after"
+    if v in ("oncommit", "on_commit", "成功后立即入队清理"):
+        return "oncommit"
+    if v in ("keep", "keep_source", "保留源文件", "仅转换，保留源文件"):
+        return "keep"
+    raise ValueError("cleanup 必须是 after/oncommit/keep")
+
+
+def cleanup_enum(value: str) -> CleanupMode:
+    return {
+        "after": CleanupMode.AFTER_CONVERSION,
+        "oncommit": CleanupMode.ON_COMMIT,
+        "keep": CleanupMode.KEEP_SOURCE,
+    }[normalize_cleanup(value)]
+
+
+def mode_enum(value: str) -> MediaMode:
+    return MediaMode.IMAGE if normalize_mode(value) == "image" else MediaMode.VIDEO
+
+
+def baseline_for(mode: str, preset: str, baseline: int | None = None) -> int:
+    if baseline is not None and str(baseline).strip() != "":
+        return int(baseline)
+    return (IMAGE_BASELINES if normalize_mode(mode) == "image" else VIDEO_BASELINES).get(preset, 82)
+
+
+def validate_options(mode: str, preset: str, baseline: int, concurrency: int) -> None:
+    if preset not in IMAGE_BASELINES:
+        raise ValueError("preset 必须是 recommended / high / smaller / custom")
+    if normalize_mode(mode) == "image":
+        if not 0 <= baseline <= 100:
+            raise ValueError("图片 quality 必须在 0–100 之间")
+    else:
+        if not 0 <= baseline <= 51:
+            raise ValueError("视频 CRF 必须在 0–51 之间")
+    if not 1 <= concurrency <= 16:
+        raise ValueError("concurrency 必须在 1–16 之间")
+
+
+def _j(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _skip_item(store: JobStore, item: dict, code: str, message: str) -> None:
+    store.update_item(item["id"], state=FileState.SKIPPED.value, error_code=code,
+                      error_message=message[:500])
+
+
+def _fail_item(store: JobStore, item: dict, code: str, message: str) -> None:
+    store.update_item(item["id"], state=FileState.FAILED.value, error_code=code,
+                      error_message=message[:500])
+
+
+def _load_effective(item: dict) -> int:
+    try:
+        return int(json.loads(item.get("effective_params_json") or "{}").get("effective"))
+    except Exception:
+        return 0
+
+
+def _load_quality(item: dict) -> dict:
+    try:
+        return json.loads(item.get("source_quality_json") or "{}")
+    except Exception:
+        return {}
+
+
+def _looks_vfr(probe: VideoProbe) -> bool:
+    v = probe.primary_video
+    if not v or not v.average_frame_rate or not v.real_frame_rate:
+        return False
+    return abs(v.average_frame_rate - v.real_frame_rate) > max(0.5, v.average_frame_rate * 0.01)
+
+
+def _unsupported_video_reason(probe: VideoProbe) -> str | None:
+    if probe.attachment_stream_count > 0:
+        return ErrorCodes.ATTACHMENT_UNSUPPORTED
+    if probe.data_stream_count > 0:
+        return ErrorCodes.DATA_STREAM_UNSUPPORTED
+    if len(probe.video_streams) != 1:
+        return ErrorCodes.VIDEO_STREAM_UNSUPPORTED
+    if probe.is_dolby_vision:
+        return ErrorCodes.DOLBY_VISION
+    if _looks_vfr(probe):
+        return ErrorCodes.VFR_UNSUPPORTED
+    for a in probe.audio_streams:
+        if (a.codec_name or "").lower() not in ALLOWED_AUDIO:
+            return ErrorCodes.AUDIO_UNSUPPORTED
+    for s in probe.subtitle_streams:
+        if (s.codec_name or "").lower() not in ALLOWED_SUBTITLE:
+            return ErrorCodes.SUBTITLE_UNSUPPORTED
+    return None
+
+
+def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict) -> bool:
+    """Fill source quality + effective params. Return True when the item stays a candidate."""
+    mode = job["mode"]
+    # F0 conflict: target and same-name backup already exist. Never overwrite.
+    if item["backup_path"]:
+        # Same-name video: the final path IS the source path; only the .orig backup
+        # must be absent. (Different-container videos have no backup path.)
+        if fs.exists(item["backup_path"]):
+            _skip_item(store, item, ErrorCodes.ORIG_EXISTS, "同名视频的 .orig 备份已存在；不覆盖、保留源文件")
+            return False
+    elif fs.exists(item["final_output_path"]):
+        _skip_item(store, item, ErrorCodes.TARGET_EXISTS, "目标输出文件已存在；不覆盖、不自动加序号，保留源文件")
+        return False
+    try:
+        if mode == "image":
+            width, height, pillow_fmt, animated = mediaprobe.probe_image_size(item["original_path"])
+            if animated:
+                _skip_item(store, item, ErrorCodes.ANIMATED_UNSUPPORTED, "动态图片不参与当前图片转换")
+                return False
+            signals = ImageQualitySignals(
+                file_size_bytes=int(item["source_size"]), width=width, height=height,
+                is_lossy=(item["kind"] == "JPEG"), format=pillow_fmt or item["kind"],
+            )
+            assessment = evaluate_image(signals)
+            effective = compute_effective_image(int(job["baseline"]), assessment.tier, bool(job["adaptive"]))
+        else:
+            probe = mediaprobe.probe_video(tools, item["original_path"])
+            reason = _unsupported_video_reason(probe)
+            if reason:
+                _skip_item(store, item, reason, f"视频特性当前无法安全保留：{reason}")
+                return False
+            signals = mediaprobe.video_quality_signals(probe)
+            assessment = evaluate_video(signals)
+            effective = compute_effective_video(int(job["baseline"]), assessment.tier, bool(job["adaptive"]))
+    except (mediaprobe.ProbeError, OSError, ValueError) as exc:
+        _skip_item(store, item, ErrorCodes.SOURCE_UNREADABLE, f"无法读取源文件信息：{exc}")
+        return False
+
+    store.update_item(
+        item["id"], source_tier=assessment.tier.value,
+        source_quality_json=_j(dataclasses.asdict(assessment)),
+        effective_params_json=_j(dataclasses.asdict(effective)),
+    )
+    return True
+
+
+def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skipped: dict,
+                     scan_issues: list[str], reasons: list[str], warnings: list[str],
+                     probe_result) -> dict:
+    items = store.get_items(job["id"])
+    queued = [i for i in items if i["state"] == FileState.QUEUED.value]
+    mode = mode_enum(job["mode"])
+    estimate_items = [
+        SpaceEstimateItem(int(i["source_size"]), max(1, _load_effective(i)), mode) for i in queued
+    ]
+    estimate = SpaceEstimator.estimate(estimate_items, cleanup_enum(job["cleanup"]))
+    free = fs.free_bytes(job["root_path"])
+    if free is not None and estimate.peak_bytes > free:
+        reasons.append(
+            f"可用空间不足：按当前清理策略预计需要 {estimate.peak_bytes:,} 字节，"
+            f"可用 {free:,} 字节，差额 {estimate.peak_bytes - free:,} 字节。"
+        )
+    if free is None:
+        warnings.append("无法读取所选卷的可用空间，未执行空间检查。")
+    if queued:
+        warnings.append("根目录写/删探针只证明根目录当前权限；子目录和运行中写删仍由逐文件校验处理。")
+    return {
+        "passed": len(reasons) == 0,
+        "reasons": reasons,
+        "warnings": warnings,
+        "probe": result_to_dict(probe_result),
+        "candidate_count": len(queued),
+        "skipped_count": sum(1 for i in items if i["state"] == FileState.SKIPPED.value),
+        "skipped_by_reason": scan_skipped,
+        "scan_issues": scan_issues[:50],
+        "source_bytes": estimate.source_bytes,
+        "estimated_output_bytes": estimate.estimated_output_bytes,
+        "estimated_peak_bytes": estimate.peak_bytes,
+        "available_free_bytes": free,
+        "cleanup": job["cleanup"],
+        "cleanup_name": path_policy.cleanup_mode_name(cleanup_enum(job["cleanup"])),
+        "cleanup_description": path_policy.cleanup_mode_description(cleanup_enum(job["cleanup"])),
+        "start_button_text": path_policy.start_button_text(cleanup_enum(job["cleanup"])),
+        "adaptive": bool(job["adaptive"]),
+        "baseline": int(job["baseline"]),
+        "concurrency": int(job["concurrency"]),
+        "mode": job["mode"],
+    }
+
+
+def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str = "image",
+                       cleanup: str = "after", preset: str = "recommended",
+                       baseline: int | None = None, adaptive: bool = True, extract: bool = True,
+                       concurrency: int = 2) -> dict:
+    """Create a job, scan + analyse + preflight it, and return the job row."""
+    mode = normalize_mode(mode)
+    cleanup = normalize_cleanup(cleanup)
+    baseline = baseline_for(mode, preset, baseline)
+    validate_options(mode, preset, baseline, concurrency)
+    root = fs.normalize(root)
+    if not fs.is_dir(root):
+        raise ValueError(f"源目录不存在或不可访问：{root}")
+
+    job = store.create_job(root, mode, cleanup, preset, baseline, adaptive, extract, concurrency)
+    job_id = job["id"]
+    store.update_job(job_id, status="PREFLIGHTING")
+    try:
+        scan = scan_tree(fs, root, MediaMode.IMAGE if mode == "image" else MediaMode.VIDEO)
+        store.add_items(job_id, scan.items)
+        # Analyze candidates. Conflict checks here intentionally happen before any encode.
+        # ffprobe/Pillow header reads are I/O-bound and independent per file; use the same
+        # bounded parallelism as conversion so a large video folder does not scan serially.
+        candidates = [it for it in store.get_items(job_id) if it["state"] == "QUEUED"]
+        if candidates:
+            def analyze_one(it):
+                try:
+                    _analyze_item(store, fs, tools, job, it)
+                except Exception as exc:
+                    _fail_item(store, it, ErrorCodes.SOURCE_UNREADABLE, f"分析失败：{exc}")
+            with ThreadPoolExecutor(max_workers=max(1, min(8, int(concurrency)))) as pool:
+                list(pool.map(analyze_one, candidates))
+
+        reasons: list[str] = []
+        warnings: list[str] = []
+        missing = tools.missing()
+        if missing:
+            reasons.append("缺少必需工具：" + ", ".join(missing))
+        else:
+            from .tool_selftests import validate_tools
+            reasons.extend(validate_tools(tools, mode))
+        warnings.append("空间、数量均为估算，不是实际转换结果。")
+        if len(scan.items) == 0:
+            warnings.append("未找到可转换候选；任务仍可开始，结果将是全部跳过。")
+        probe_result = probe_root(fs, root)
+        if not probe_result.succeeded:
+            reasons.append(probe_result.message)
+        preflight = _build_preflight(store, fs, tools, job, scan.skipped, scan.issues,
+                                     reasons, warnings, probe_result)
+        preflight_json = _j(preflight)
+        store.update_job(job_id, preflight_json=preflight_json,
+                         status="READY" if preflight["passed"] else "DRAFT",
+                         error_message=None if preflight["passed"] else "；".join(reasons))
+        return store.get_job(job_id) or {}
+    except Exception as exc:
+        store.update_job(job_id, status="DRAFT", error_message=f"预检失败：{exc}")
+        raise
+
+
+def _current_job(store: JobStore, job_id: str) -> dict:
+    job = store.get_job(job_id)
+    if job is None:
+        raise ValueError(f"任务不存在：{job_id}")
+    return job
+
+
+def _cleanup_file(store: JobStore, fs, job: dict, item: dict) -> None:
+    """F8: only the validated cleanupTargetPath may be deleted, never finalOutputPath."""
+    store.update_item(item["id"], state=FileState.CLEANING.value)
+    journal_saved = False
+    deleted = False
+    try:
+        mode = normalize_mode(job["mode"])
+        out = path_policy.get_output_paths(item["original_path"], mode_enum(mode))
+        target = item["cleanup_target_path"]
+        if not path_policy.paths_equal(out.cleanup_target_path, target):
+            raise ValueError("清理目标与路径规则不一致，拒绝删除")
+        if path_policy.paths_equal(target, item["final_output_path"]):
+            raise ValueError("清理目标等于最终输出，拒绝删除")
+        st = fs.entry(target)
+        if st.is_dir:
+            raise ValueError("清理目标不是文件，拒绝删除")
+        if st.size != int(item["source_size"]) or st.mtime_ns != int(item["source_mtime_ns"]):
+            raise ValueError("源文件在预检后发生变化，拒绝删除")
+        if not fs.exists(item["final_output_path"]):
+            raise ValueError("最终输出不存在，拒绝清理")
+        if item.get("output_size") is not None:
+            final_st = fs.entry(item["final_output_path"])
+            if final_st.size != int(item["output_size"]):
+                raise ValueError("最终输出大小与提交记录不一致，拒绝清理")
+        # F8 intent: persisted before the destructive syscall. Recovery can distinguish
+        # "target missing because deleted" from "cleanup never started".
+        store.save_journal(
+            item["id"], "cleanup", "F8_INTENT", int(item["source_size"]),
+            int(item["source_mtime_ns"]), item.get("output_size"), item.get("output_digest"),
+            {"cleanup_target_path": target, "final_output_path": item["final_output_path"]},
+        )
+        journal_saved = True
+        fs.delete_file(target)
+        deleted = True
+        if fs.exists(target):
+            raise OSError("删除后文件仍存在")
+        store.update_item(item["id"], state=FileState.CLEANED.value,
+                          released_bytes=int(item["source_size"]), error_code=None, error_message=None)
+        store.clear_journal(item["id"])
+    except Exception as exc:
+        store.update_item(item["id"], state=FileState.CLEANUP_FAILED.value,
+                          error_code=ErrorCodes.CLEANUP_FAILED,
+                          error_message=f"删除源文件失败；原件保留，输出仍在: {exc}"[:500])
+        # If the delete never happened, this intent is not a recovery fact. If it did
+        # happen but the state write failed, keep the journal for startup reconciliation.
+        if journal_saved and not deleted:
+            store.clear_journal(item["id"])
+
+
+def _delete_temp(fs, path: str) -> None:
+    try:
+        if fs.exists(path):
+            fs.delete_file(path)
+    except OSError:
+        pass
+
+
+def _commit_temp_output(store: JobStore, fs, item: dict, temp: str,
+                        out_size: int, out_digest: str) -> None:
+    """Persist the F5 intent, then do the no-overwrite rename(s).
+
+    For same-name videos the source is first moved to the .orig backup and the temp
+    output takes its place. A persisted intent lets recovery tell whether both renames
+    completed after a crash.
+    """
+    original = item["original_path"]
+    final = item["final_output_path"]
+    backup = item.get("backup_path")
+    if backup:
+        if fs.exists(backup):
+            raise FileExistsError("同名视频的 .orig 备份已存在；不覆盖")
+    elif fs.exists(final):
+        raise FileExistsError("目标输出已存在；不覆盖")
+    payload = {
+        "original_path": original, "final_output_path": final,
+        "backup_path": backup, "temp_path": temp,
+    }
+    store.save_journal(item["id"], "commit", "F5_INTENT", int(item["source_size"]),
+                       int(item["source_mtime_ns"]), out_size, out_digest, payload)
+    if backup:
+        fs.rename_no_replace(original, backup)
+        try:
+            fs.rename_no_replace(temp, final)
+        except Exception:
+            try:
+                fs.rename_no_replace(backup, original)
+                store.clear_journal(item["id"])
+            except OSError:
+                pass
+            raise
+    else:
+        fs.rename_no_replace(temp, final)
+    store.update_item(item["id"], state=FileState.COMMITTED.value,
+                      output_size=out_size, output_digest=out_digest)
+    store.clear_journal(item["id"])
+
+
+def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict) -> None:
+    original = item["original_path"]
+    final = item["final_output_path"]
+    cleanup = job["cleanup"]
+    mode = normalize_mode(job["mode"])
+    temp = path_policy.create_temp_path(original, uuid.uuid4())
+    try:
+        st = fs.entry(original)
+        if st.size != int(item["source_size"]) or st.mtime_ns != int(item["source_mtime_ns"]):
+            _fail_item(store, item, ErrorCodes.SOURCE_CHANGED, "源文件在预检后发生变化，保留原件")
+            return
+        store.update_item(item["id"], state=FileState.ENCODING.value,
+                          source_digest=_sha256_file(original))
+        if mode == "image":
+            _convert_image(store, fs, tools, job, item, temp)
+        else:
+            _convert_video(store, fs, tools, job, item, temp)
+    except Exception as exc:
+        _delete_temp(fs, temp)
+        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, str(exc))
+    finally:
+        if fs.exists(temp):
+            _delete_temp(fs, temp)
+
+
+def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, temp: str) -> None:
+    original = item["original_path"]
+    final = item["final_output_path"]
+    source_size = int(item["source_size"])
+    effective = _load_effective(item)
+    base_meta = exiftool.read_image_metadata_json(tools, original)
+    unsupported = find_fields_unsupported_by_webp(base_meta)
+    if unsupported:
+        _skip_item(store, item, ErrorCodes.METADATA_UNSUPPORTED,
+                   "WebP 无法保留以下元数据：" + ", ".join(unsupported[:12]))
+        return
+    args = [tools.cwebp, "-quiet", "-q", str(effective), "-m", "4", "-metadata", "all", "-mt", original, "-o", temp]
+    r = run_tool(args, 600)
+    store.add_attempt(item["id"], "cwebp", _j(args[1:]), r.returncode, (r.stderr or "")[-2000:],
+                      effective, os.path.getsize(temp) if os.path.isfile(temp) else None)
+    if r.returncode != 0 or not fs.exists(temp):
+        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, (r.stderr or r.stdout or "cwebp 失败")[:500])
+        return
+    store.update_item(item["id"], state=FileState.VERIFYING.value)
+    out_meta = exiftool.read_image_metadata_json(tools, temp)
+    cmp = compare_images(base_meta, out_meta)
+    if not cmp.passed:
+        _fail_item(store, item, ErrorCodes.METADATA_MISMATCH,
+                   "元数据校验失败：" + cmp.summary[:300])
+        return
+    src_q = _load_quality(item)
+    expected = (src_q.get("metrics") or {})
+    w, h, _, _ = mediaprobe.probe_image_size(temp)
+    if expected.get("width") and (w != int(expected["width"]) or h != int(expected["height"])):
+        _fail_item(store, item, ErrorCodes.OUTPUT_MISMATCH, "输出尺寸与源图不一致")
+        return
+    out_size = fs.entry(temp).size
+    if not meets_low_gain_threshold(MediaMode.IMAGE, source_size, out_size):
+        _skip_item(store, item, ErrorCodes.LOW_GAIN, "图片节省不足 15%，跳过并保留源文件")
+        return
+    out_digest = _sha256_file(temp)
+    if fs.exists(final):
+        _fail_item(store, item, ErrorCodes.TARGET_EXISTS, "提交时目标输出已存在；不覆盖")
+        return
+    store.update_item(item["id"], state=FileState.COMMITTING.value, output_size=out_size,
+                      output_digest=out_digest)
+    _commit_temp_output(store, fs, item, temp, out_size, out_digest)
+    if normalize_cleanup(job["cleanup"]) == "oncommit":
+        _cleanup_file(store, fs, job, item)
+
+
+def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe,
+                       effective: int, preset: str) -> list[str]:
+    v = probe.primary_video
+    if not v:
+        raise ValueError("视频没有视频流")
+    hdr = v.is_hdr
+    pix_fmt = "yuv420p10le" if hdr else "yuv420p"
+    x265_preset = "slow" if preset == "high" else "medium"
+    args = [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
+            "-c:v", "libx265", "-preset", x265_preset, "-crf", str(effective),
+            "-pix_fmt", pix_fmt, "-tag:v", "hvc1", "-movflags", "+faststart",
+            "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096",
+            "-fps_mode", "passthrough"]
+    for flag, value in (("-color_primaries", v.color_primaries), ("-color_trc", v.color_transfer),
+                        ("-colorspace", v.color_space), ("-color_range", v.color_range)):
+        if value and value != "unknown":
+            args += [flag, value]
+    args += ["-x265-params", "hdr10=1:repeat-headers=1:log-level=error" if hdr else "log-level=error"]
+    args += ["-f", "mp4", temp]
+    return args
+
+
+def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, temp: str) -> None:
+    original = item["original_path"]
+    final = item["final_output_path"]
+    backup = item.get("backup_path")
+    source_size = int(item["source_size"])
+    effective = _load_effective(item)
+    source_probe = mediaprobe.probe_video(tools, original)
+    if _unsupported_video_reason(source_probe):
+        _skip_item(store, item, _unsupported_video_reason(source_probe) or "UNSUPPORTED", "视频特性不支持")
+        return
+    args = _video_encode_args(tools, original, temp, source_probe, effective, job["preset"])
+    r = run_tool(args, 3600)
+    store.add_attempt(item["id"], "libx265", _j(args[1:]), r.returncode, (r.stderr or "")[-2000:],
+                      effective, os.path.getsize(temp) if os.path.isfile(temp) else None)
+    if r.returncode != 0 or not fs.exists(temp):
+        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, (r.stderr or r.stdout or "ffmpeg 失败")[:500])
+        return
+    store.update_item(item["id"], state=FileState.VERIFYING.value)
+    dec = run_tool([tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror", "-nostdin",
+                    "-i", temp, "-f", "null", "-"], 1800)
+    if dec.returncode != 0 or (dec.stderr or "").strip():
+        _fail_item(store, item, ErrorCodes.DECODE_FAILED, "输出解码校验失败：" + (dec.stderr or "")[:500])
+        return
+    out_probe = mediaprobe.probe_video(tools, temp)
+    cmp = compare_videos(source_probe, out_probe)
+    if not cmp.passed:
+        _fail_item(store, item, ErrorCodes.METADATA_MISMATCH, "视频元数据校验失败：" + cmp.summary[:300])
+        return
+    out_size = fs.entry(temp).size
+    if not meets_low_gain_threshold(MediaMode.VIDEO, source_size, out_size):
+        _skip_item(store, item, ErrorCodes.LOW_GAIN, "视频节省不足 20%，跳过并保留源文件")
+        return
+    out_digest = _sha256_file(temp)
+    store.update_item(item["id"], state=FileState.COMMITTING.value, output_size=out_size,
+                      output_digest=out_digest)
+    _commit_temp_output(store, fs, item, temp, out_size, out_digest)
+    if normalize_cleanup(job["cleanup"]) == "oncommit":
+        _cleanup_file(store, fs, job, item)
+
+
+def _cleanup_phase(store: JobStore, fs, tools: ToolSet, job: dict) -> None:
+    """AfterConversion: all conversions are drained, now verify and delete committed files."""
+    if normalize_cleanup(job["cleanup"]) != "after":
+        return
+    todo = [i for i in store.get_items(job["id"]) if i["state"] == FileState.COMMITTED.value]
+    if not todo:
+        return
+    store.update_job(job["id"], status="CLEANING")
+    # Cleanup is dominated by filesystem checks; a small pool is plenty.
+    with ThreadPoolExecutor(max_workers=min(4, max(1, int(job["concurrency"])))) as pool:
+        list(pool.map(lambda it: _cleanup_file(store, fs, job, it), todo))
+
+
+def run_job(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
+    """Run all queued files in a job using a bounded scheduler, then finalize."""
+    job = _current_job(store, job_id)
+    if job["status"] in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
+        return job
+    pf = json.loads(job.get("preflight_json") or "{}")
+    if not pf.get("passed"):
+        raise ValueError("预检尚未通过，不能开始")
+    store.update_job(job_id, status="RUNNING", started_at=job.get("started_at") or utcnow(),
+                     finished_at=None)
+    items = store.get_items(job_id)
+    pending = [i for i in items if i["state"] == FileState.QUEUED.value]
+    max_workers = max(1, min(16, int(job["concurrency"])))
+    active: dict = {}
+    stop_reason: str | None = None
+    try:
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            while True:
+                job = _current_job(store, job_id)
+                if job["cancel_requested"]:
+                    stop_reason = "cancel"
+                elif job["pause_requested"]:
+                    stop_reason = "pause"
+                if stop_reason:
+                    if stop_reason == "cancel":
+                        for it in pending:
+                            store.update_item(it["id"], state=FileState.CANCELLED.value)
+                        pending = []
+                    for fut in list(active):
+                        try:
+                            fut.result()
+                        except Exception:
+                            pass
+                    active.clear()
+                    break
+                while pending and len(active) < max_workers:
+                    it = pending.pop(0)
+                    active[pool.submit(_convert_item, store, fs, tools, job, it)] = it
+                if not active and not pending:
+                    break
+                done, _ = wait(list(active), timeout=0.25, return_when=FIRST_COMPLETED)
+                for fut in done:
+                    active.pop(fut, None)
+                    try:
+                        fut.result()
+                    except Exception:
+                        pass
+            if stop_reason is None:
+                _cleanup_phase(store, fs, tools, job)
+    except Exception as exc:
+        store.update_job(job_id, error_message=f"运行失败：{exc}")
+
+    job = _current_job(store, job_id)
+    if stop_reason == "cancel" or job["cancel_requested"]:
+        store.update_job(job_id, status="CANCELLED", finished_at=utcnow())
+        _write_report_safely(store, job_id)
+        return _current_job(store, job_id)
+    if job["pause_requested"] or stop_reason == "pause":
+        store.update_job(job_id, status="PAUSED")
+        return _current_job(store, job_id)
+
+    final_states = []
+    for i in store.get_items(job_id):
+        try:
+            final_states.append(FileState(i["state"]))
+        except ValueError:
+            pass
+    terminal = determine_terminal(final_states, False, True)
+    if terminal is None:
+        store.update_job(job_id, status="FAILED", finished_at=utcnow(),
+                         error_message="任务没有可以判定的终态")
+    else:
+        store.update_job(job_id, status=terminal.value, finished_at=utcnow())
+    _write_report_safely(store, job_id)
+    return _current_job(store, job_id)
+
+
+def _write_report_safely(store: JobStore, job_id: str) -> None:
+    try:
+        from .report import write_report
+        write_report(store, job_id)
+    except Exception as exc:  # report must never turn a safe result into an unsafe failure
+        job = store.get_job(job_id)
+        prior = (job or {}).get("error_message") or ""
+        store.update_job(job_id, error_message=(prior + "；报告生成失败：" + str(exc)).strip("；")[:1000])

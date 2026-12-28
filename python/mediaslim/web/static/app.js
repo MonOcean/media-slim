@@ -1,0 +1,526 @@
+/* MediaSlim local UI — no external libraries, no network calls except 127.0.0.1. */
+(function () {
+  "use strict";
+
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+  const PRESETS = {
+    recommended: { image: 82, video: 24 },
+    high: { image: 88, video: 21 },
+    smaller: { image: 75, video: 27 },
+    custom: { image: null, video: null },
+  };
+  const ACTIVE = new Set(["RUNNING", "CLEANING"]);
+
+  const S = {
+    view: "new",
+    mode: "image",
+    preset: "recommended",
+    busy: false,
+    jobs: [],
+    newDetail: null,
+    detail: null,
+    activeJobId: null,
+    detailSig: "",
+    pollBusy: false,
+  };
+
+  let initialPreflightHTML = "";
+
+  function esc(value) {
+    return String(value == null ? "" : value).replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    }[ch]));
+  }
+
+  function fmtBytes(n) {
+    if (n === null || n === undefined) return "未知";
+    const x = Number(n || 0);
+    if (x < 1024) return x + " B";
+    if (x < 1024 * 1024) return (x / 1024).toFixed(1) + " KB";
+    if (x < 1024 * 1024 * 1024) return (x / 1024 / 1024).toFixed(1) + " MB";
+    return (x / 1024 / 1024 / 1024).toFixed(2) + " GB";
+  }
+
+  function fmtTime(s) {
+    return String(s || "").replace("T", " ").replace("Z", "").slice(0, 16);
+  }
+
+  function isActive(status) { return ACTIVE.has(status); }
+
+  function toast(message) {
+    const el = $("#toast");
+    el.textContent = message;
+    el.classList.add("is-show");
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => el.classList.remove("is-show"), 4200);
+  }
+
+  async function fetchJSON(url, opts) {
+    const r = await fetch(url, opts || {});
+    let data = null;
+    try { data = await r.json(); } catch (_) { /* non-JSON */ }
+    if (!r.ok) {
+      throw new Error((data && data.error) ? data.error : ("请求失败 " + r.status));
+    }
+    return data;
+  }
+
+  function postJSON(url, body) {
+    return fetchJSON(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+  }
+
+  function setToolChip(tools) {
+    const chip = $("#toolChip");
+    chip.classList.remove("is-loading", "ok", "bad");
+    if (tools && tools.complete) {
+      chip.classList.add("ok");
+      chip.textContent = "工具就绪";
+      chip.title = "ffmpeg / ffprobe / cwebp / ExifTool 均已找到，点击查看版本";
+    } else {
+      chip.classList.add("bad");
+      chip.textContent = "缺少工具";
+      chip.title = "缺少：" + ((tools && tools.missing) || []).join(", ");
+    }
+  }
+
+  function bindGlobalEvents() {
+    $$(".nav-btn").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
+    $("#showAllBtn").addEventListener("click", () => switchView("history"));
+    $("#newTaskFromActive").addEventListener("click", () => switchView("new"));
+    $("#refreshHistory").addEventListener("click", async () => { await refreshJobs(); if (S.view === "history") renderHistory(); });
+    $("#prepareBtn").addEventListener("click", () => prepare());
+    $("#pickFolder").addEventListener("click", () => pickFolder());
+    $("#rootPath").addEventListener("input", () => invalidatePrepared());
+    $("#baseline").addEventListener("input", onBaselineInput);
+    ["concurrency", "adaptive", "extract"].forEach((id) => {
+      $("#" + id).addEventListener("change", () => invalidatePrepared());
+    });
+    $$("#modeGroup .seg").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
+    $$("#presetGroup .preset-btn").forEach((b) => b.addEventListener("click", () => setPreset(b.dataset.preset)));
+    $$("#cleanupGroup .cleanup-option input").forEach((i) => i.addEventListener("change", () => invalidatePrepared()));
+
+    // Delegated job row clicks + action buttons.
+    document.addEventListener("click", async (event) => {
+      const actionEl = event.target.closest("[data-action]");
+      if (actionEl) {
+        event.preventDefault();
+        const action = actionEl.dataset.action;
+        const id = actionEl.dataset.jobId || (S.detail && S.detail.job.id) || S.activeJobId;
+        if (action === "new-task") { switchView("new"); return; }
+        if (action === "start-prepared") { startPrepared(); return; }
+        if (!id) return;
+        await jobAction(id, action);
+        return;
+      }
+      const row = event.target.closest(".job-row[data-job-id]");
+      if (row) {
+        await selectJob(row.dataset.jobId);
+      }
+    });
+
+    document.addEventListener("keydown", async (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      const row = event.target.closest(".job-row[data-job-id]");
+      if (row) { event.preventDefault(); await selectJob(row.dataset.jobId); }
+    });
+
+    $("#toolChip").addEventListener("click", async () => {
+      try {
+        const r = await fetchJSON("/api/tools");
+        const v = r.versions || {};
+        toast("工具版本：" + Object.keys(v).map((k) => k + " " + String(v[k]).split("\n")[0].slice(0, 22)).join(" · "));
+      } catch (err) { toast(err.message); }
+    });
+  }
+
+  function setMode(mode) {
+    S.mode = mode === "video" ? "video" : "image";
+    $$("#modeGroup .seg").forEach((b) => b.classList.toggle("is-active", b.dataset.mode === S.mode));
+    $("#modeHint").textContent = S.mode === "image" ? "图片 → WebP" : "视频 → HEVC";
+    $("#baselineLabel").textContent = S.mode === "image" ? "图片 quality" : "视频 CRF";
+    const b = $("#baseline");
+    b.min = "0";
+    b.max = S.mode === "image" ? "100" : "51";
+    if (S.preset !== "custom") {
+      b.value = PRESETS[S.preset][S.mode];
+    } else {
+      const v = Number(b.value || 0);
+      b.value = Math.max(0, Math.min(Number(b.max), v));
+    }
+    updateModeCopy();
+    invalidatePrepared();
+  }
+
+  function updateModeCopy() {
+    // Preset copy stays intentionally short; baseline numbers make the tradeoff concrete.
+    const labels = { recommended: "推荐", high: "高质量", smaller: "更小", custom: "自定义" };
+    $$("#presetGroup .preset-btn").forEach((b) => {
+      const p = b.dataset.preset;
+      const n = PRESETS[p][S.mode];
+      if (n != null) b.title = labels[p] + "：" + (S.mode === "image" ? "quality " : "CRF ") + n;
+    });
+  }
+
+  function setPreset(preset) {
+    S.preset = PRESETS[preset] ? preset : "recommended";
+    $$("#presetGroup .preset-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.preset === S.preset));
+    if (S.preset !== "custom") {
+      $("#baseline").value = PRESETS[S.preset][S.mode];
+    }
+    updateModeCopy();
+    invalidatePrepared();
+  }
+
+  function onBaselineInput() {
+    const v = Number($("#baseline").value);
+    if (S.preset !== "custom") {
+      const def = PRESETS[S.preset][S.mode];
+      if (v !== def) {
+        S.preset = "custom";
+        $$("#presetGroup .preset-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.preset === "custom"));
+        updateModeCopy();
+      }
+    }
+    invalidatePrepared();
+  }
+
+  function collectConfig() {
+    return {
+      root_path: $("#rootPath").value.trim(),
+      mode: S.mode,
+      cleanup: (document.querySelector("input[name=cleanup]:checked") || {}).value || "after",
+      preset: S.preset,
+      baseline: Number($("#baseline").value),
+      adaptive: $("#adaptive").checked,
+      extract: $("#extract").checked,
+      concurrency: Number($("#concurrency").value || 2),
+    };
+  }
+
+  function invalidatePrepared() {
+    if (S.newDetail) {
+      S.newDetail = null;
+      renderPreflight();
+    }
+    updatePrepareButton();
+  }
+
+  function updatePrepareButton() {
+    const btn = $("#prepareBtn");
+    if (S.busy) return;
+    btn.disabled = false;
+    if (S.newDetail && S.newDetail.preflight && S.newDetail.preflight.passed) {
+      btn.innerHTML = "重新扫描并预检 <span class=\"arrow\">→</span>";
+    } else {
+      btn.innerHTML = "扫描并预检 <span class=\"arrow\">→</span>";
+    }
+  }
+
+  async function prepare() {
+    if (S.busy) return;
+    const cfg = collectConfig();
+    if (!cfg.root_path) { toast("请先选择或输入一个目录"); $("#rootPath").focus(); return; }
+    S.busy = true;
+    const btn = $("#prepareBtn");
+    btn.disabled = true;
+    btn.innerHTML = "<span class=\"spin\"></span>正在扫描与预检…";
+    try {
+      const d = await postJSON("/api/prepare", cfg);
+      S.newDetail = d;
+      renderPreflight();
+      await refreshJobs();
+      if (window.innerWidth < 930) $("#preflightPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      S.newDetail = null;
+      renderPreflight();
+      toast(err.message);
+    } finally {
+      S.busy = false;
+      updatePrepareButton();
+    }
+  }
+
+  function pickFolder() {
+    const btn = $("#pickFolder");
+    const old = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "选择中…";
+    fetchJSON("/api/pick-folder").then((r) => {
+      if (r.path) {
+        $("#rootPath").value = r.path;
+        invalidatePrepared();
+      }
+    }).catch((err) => toast(err.message)).finally(() => {
+      btn.disabled = false;
+      btn.textContent = old;
+    });
+  }
+
+  function preflightHTML() {
+    const d = S.newDetail;
+    if (!d || !d.preflight) return initialPreflightHTML;
+    const pf = d.preflight, j = d.job;
+    const passed = !!pf.passed;
+    const reasons = pf.reasons || [];
+    const warnings = pf.warnings || [];
+    const skipped = Number(pf.skipped_count || 0);
+    const candidates = Number(pf.candidate_count || 0);
+    const save = Math.max(0, Number(pf.source_bytes || 0) - Number(pf.estimated_output_bytes || 0));
+    let html = "<div class=\"panel-kicker\">PREFLIGHT</div>";
+    html += "<div class=\"card-head\" style=\"margin-bottom:10px\"><h2>" + (passed ? "可以开始。" : "还不能开始。") + "</h2>";
+    html += "<span class=\"pill " + (passed ? "good" : "bad") + "\">" + (passed ? "预检通过" : "预检阻断") + "</span></div>";
+    html += "<p class=\"run-root\">" + esc(j.root_path) + "</p>";
+    html += "<div class=\"stat-strip\">";
+    html += "<div class=\"mini-stat\"><b>" + candidates + "</b><span>可转换</span></div>";
+    html += "<div class=\"mini-stat\"><b>" + skipped + "</b><span>已跳过</span></div>";
+    html += "<div class=\"mini-stat\"><b>" + fmtBytes(save) + "</b><span>预计可省</span></div>";
+    html += "</div>";
+    html += "<div class=\"panel-box\"><h3>" + esc(pf.cleanup_name || j.cleanup_label || "") + "</h3><p>" + esc(pf.cleanup_description || "") + "</p></div>";
+    if (reasons.length) {
+      html += "<ul class=\"reason-list\">" + reasons.map((r) => "<li>✗ " + esc(r) + "</li>").join("") + "</ul>";
+    }
+    if (warnings.length) {
+      html += "<ul class=\"reason-list warn\" style=\"margin-top:10px\">" + warnings.slice(0, 5).map((w) => "<li>· " + esc(w) + "</li>").join("") + "</ul>";
+    }
+    if (passed) {
+      html += "<div class=\"preflight-actions\"><button class=\"btn primary\" type=\"button\" data-action=\"start-prepared\" data-job-id=\"" + esc(j.id) + "\">" + esc(pf.start_button_text || "开始转换") + " →</button></div>";
+      html += "<p class=\"hint center\" style=\"margin-top:12px\">开始后按所选清理策略执行；清理删除不可恢复。</p>";
+    } else {
+      html += "<p class=\"hint\" style=\"margin-top:14px\">修正上面的阻断原因后，再点左侧“扫描并预检”。</p>";
+    }
+    html += "<p class=\"hint\" style=\"margin-top:12px\">预计可用空间 " + esc(fmtBytes(pf.available_free_bytes)) + "，需峰值 " + esc(fmtBytes(pf.estimated_peak_bytes)) + "（估算）</p>";
+    return html;
+  }
+
+  function renderPreflight() {
+    const panel = $("#preflightPanel");
+    panel.innerHTML = preflightHTML();
+    updatePrepareButton();
+  }
+
+  function jobRow(j) {
+    const when = fmtTime(j.created_at);
+    let meta = [j.mode_label, j.cleanup_label, when].filter(Boolean).join(" · ");
+    if (j.counts && j.total) meta += " · " + j.total + " 个文件";
+    return '<div class="job-row" data-job-id="' + esc(j.id) + '" role="button" tabindex="0">' +
+      '<div><div class="job-path">' + esc(j.root_path) + '</div><div class="job-meta">' + esc(meta) + '</div></div>' +
+      '<span class="status-badge ' + esc(j.tone || "muted") + '">' + esc(j.status_label || j.status) + '</span>' +
+      '<span class="job-arrow">→</span></div>';
+  }
+
+  function renderRecent() {
+    const el = $("#recentList");
+    if (!S.jobs.length) {
+      el.innerHTML = '<div class="empty-state"><b>还没有任务</b>选一个目录，先生成一次预检看看。</div>';
+      return;
+    }
+    el.innerHTML = S.jobs.slice(0, 4).map(jobRow).join("");
+  }
+
+  function renderHistory() {
+    const el = $("#historyBody");
+    if (!S.jobs.length) {
+      el.innerHTML = '<div class="empty-state"><b>还没有历史任务</b>完成任务后会出现在这里。</div>';
+      return;
+    }
+    el.innerHTML = '<div class="job-list">' + S.jobs.map(jobRow).join("") + '</div>';
+  }
+
+  function runCardHTML(d) {
+    const j = d.job, c = d.counts || {}, p = Number(d.progress || 0);
+    const status = j.status;
+    const active = isActive(status);
+    const canResume = status === "PAUSED" || status === "READY";
+    const items = d.items || [];
+    let html = '<article class="card run-card">';
+    html += '<div class="run-top"><div><div class="panel-kicker">CURRENT TASK</div><h2>' + esc(j.status_label) + '</h2>' +
+      '<p class="run-root">' + esc(j.root_path) + '</p></div>' +
+      '<span class="status-badge ' + esc(j.tone || "muted") + '">' + esc(j.mode_label || "") + '</span></div>';
+    html += '<div class="progress-track"><div class="progress-fill" style="width:' + Math.max(0, Math.min(100, p)) + '%"></div></div>';
+    html += '<div class="progress-line"><b>' + p + '%</b><span>' + esc(j.status_label) + ' · ' + (c.total || 0) + ' 个文件</span></div>';
+    html += '<div class="run-stats">';
+    html += '<div class="run-stat"><b>' + (c.converted || 0) + '</b><span>已转换</span></div>';
+    html += '<div class="run-stat"><b>' + fmtBytes(c.released_bytes || 0) + '</b><span>实际释放</span></div>';
+    html += '<div class="run-stat"><b>' + (c.cleaned || 0) + '</b><span>已清理源文件</span></div>';
+    html += '<div class="run-stat"><b>' + (c.skipped || 0) + '</b><span>已跳过</span></div>';
+    html += '<div class="run-stat"><b>' + ((c.failed || 0) + (c.cleanup_failed || 0)) + '</b><span>失败</span></div>';
+    html += '</div>';
+    html += '<div class="run-actions">';
+    if (active) {
+      html += '<button class="btn quiet sm" type="button" data-action="pause" data-job-id="' + esc(j.id) + '">暂停</button>';
+      html += '<button class="btn danger sm" type="button" data-action="cancel" data-job-id="' + esc(j.id) + '">取消</button>';
+    }
+    if (canResume) {
+      html += '<button class="btn primary sm" type="button" data-action="' + (status === "READY" ? "start" : "resume") + '" data-job-id="' + esc(j.id) + '">' + (status === "READY" ? "开始" : "继续") + '</button>';
+    }
+    html += '<span class="spacer"></span><button class="btn quiet sm" type="button" data-action="new-task">＋ 新建任务</button>';
+    html += '</div>';
+    if (j.error_message) html += '<div class="panel-box" style="background:var(--danger-soft);border-color:#f1c7be"><h3>错误</h3><p style="word-break:break-word">' + esc(j.error_message) + '</p></div>';
+    html += '<div class="panel-box"><h3>' + esc(j.cleanup_label || "清理策略") + '</h3><p>' + esc(j.cleanup === "keep" ? "只转换，不删除任何源文件。" : (j.cleanup === "oncommit" ? "每个文件转换、校验、提交成功后立即进入清理。" : "转换结束后统一清理成功项；失败与跳过项保留。")) + '</p></div>';
+    if (items.length) {
+      const shown = items.slice(0, 200);
+      html += '<table class="file-table"><thead><tr><th>文件</th><th>状态</th></tr></thead><tbody>';
+      html += shown.map(itemRowHTML).join("");
+      html += '</tbody></table>';
+      if (items.length > shown.length) html += '<p class="hint">仅显示前 ' + shown.length + ' 个，共 ' + items.length + ' 个。</p>';
+    } else {
+      html += '<div class="empty-state" style="margin-top:18px">这个任务没有候选文件。</div>';
+    }
+    html += '</article>';
+    return html;
+  }
+
+  function itemRowHTML(it) {
+    let extra = "";
+    if (it.effective_params_json) {
+      try {
+        const e = JSON.parse(it.effective_params_json);
+        if (e && e.effective != null) extra = (it.kind && it.kind !== "JPEG" && it.kind !== "PNG" && it.kind !== "TIFF" && it.kind !== "BMP" ? "CRF " : "quality ") + e.effective;
+      } catch (_) { /* ignore */ }
+    }
+    const reason = [it.error_code, it.error_message].filter(Boolean).join(" · ");
+    return '<tr><td><div class="file-name">' + esc(it.relative_path || it.file_name) + '</div>' +
+      (reason ? '<div class="file-reason">' + esc(reason) + '</div>' : "") + '</td>' +
+      '<td><span class="status-badge ' + esc(it.tone || "muted") + '">' + esc(it.state_label) + '</span>' +
+      (extra ? '<div class="file-reason">' + esc(extra) + '</div>' : "") + '</td></tr>';
+  }
+
+  function renderActive() {
+    const body = $("#activeBody");
+    const dot = $("#activeDot");
+    if (!S.detail) {
+      body.innerHTML = '<div class="empty-state"><b>还没有当前任务</b>从“新建任务”选一个目录，或在历史里打开任务。</div>';
+      dot.hidden = true;
+      return;
+    }
+    dot.hidden = !isActive(S.detail.job.status);
+    body.innerHTML = runCardHTML(S.detail);
+    S.detailSig = detailSignature(S.detail);
+  }
+
+  function detailSignature(d) {
+    return [d.job.status, d.progress, JSON.stringify(d.counts || {}),
+      (d.items || []).map((i) => i.state + ":" + (i.error_code || "")).join("|")].join("~");
+  }
+
+  async function refreshJobs() {
+    try {
+      const r = await fetchJSON("/api/jobs");
+      S.jobs = r.jobs || [];
+      renderRecent();
+      if (S.view === "history") renderHistory();
+    } catch (_) { /* the page still works with the last snapshot */ }
+  }
+
+  async function selectJob(id) {
+    try {
+      const d = await fetchJSON("/api/jobs/" + encodeURIComponent(id));
+      S.activeJobId = id;
+      S.detail = d;
+      if (S.view === "active") renderActive();
+      else switchView("active");
+    } catch (err) { toast(err.message); }
+  }
+
+  async function jobAction(id, action) {
+    try {
+      let d = null;
+      if (action === "pause") d = await postJSON("/api/jobs/" + encodeURIComponent(id) + "/pause");
+      else if (action === "cancel") d = await postJSON("/api/jobs/" + encodeURIComponent(id) + "/cancel");
+      else if (action === "resume") d = await postJSON("/api/jobs/" + encodeURIComponent(id) + "/resume");
+      else if (action === "start") d = await postJSON("/api/jobs/" + encodeURIComponent(id) + "/start");
+      if (!d) return;
+      if (d.error) { toast(d.error); if (d.detail) { S.detail = d.detail; S.activeJobId = id; renderActive(); } return; }
+      if (d.job) { S.detail = d; S.activeJobId = id; renderActive(); }
+      await refreshJobs();
+    } catch (err) { toast(err.message); }
+  }
+
+  async function startPrepared() {
+    if (!S.newDetail) return;
+    try {
+      const d = await postJSON("/api/jobs/" + encodeURIComponent(S.newDetail.job.id) + "/start");
+      if (d.error) { toast(d.error); return; }
+      S.detail = d;
+      S.activeJobId = d.job.id;
+      S.newDetail = null;
+      renderPreflight();
+      switchView("active");
+      await refreshJobs();
+    } catch (err) { toast(err.message); }
+  }
+
+  function switchView(view) {
+    S.view = view;
+    $$(".nav-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.view === view));
+    $$(".view").forEach((el) => { el.hidden = el.id !== "view-" + view; });
+    if (view === "new") renderPreflight();
+    if (view === "history") renderHistory();
+    if (view === "active") {
+      if (S.activeJobId) {
+        if (!S.detail || S.detail.job.id !== S.activeJobId) selectJob(S.activeJobId);
+        else renderActive();
+      } else {
+        renderActive();
+      }
+    }
+  }
+
+  async function pollActive() {
+    if (S.pollBusy || S.view !== "active" || !S.detail || !isActive(S.detail.job.status)) return;
+    S.pollBusy = true;
+    try {
+      const d = await fetchJSON("/api/jobs/" + encodeURIComponent(S.detail.job.id));
+      if (!d.job) return;
+      const sig = detailSignature(d);
+      const wasActive = isActive(S.detail.job.status);
+      if (sig !== S.detailSig) {
+        S.detail = d;
+        renderActive();
+      }
+      if (wasActive && !isActive(d.job.status)) await refreshJobs();
+    } catch (_) { /* transient polling failure is invisible; next tick retries */ }
+    finally { S.pollBusy = false; }
+  }
+
+  async function bootstrap() {
+    initialPreflightHTML = $("#preflightPanel").innerHTML;
+    bindGlobalEvents();
+    setMode("image");
+    setPreset("recommended");
+    updateModeCopy();
+    try {
+      const r = await fetchJSON("/api/bootstrap");
+      setToolChip(r.tools || {});
+      S.jobs = r.jobs || [];
+      $("#dataDirFooter").textContent = r.data_dir ? "数据目录 · " + r.data_dir : "";
+      const notices = [];
+      if (r.fallback_notice) notices.push(r.fallback_notice);
+      if (r.recovery_messages && r.recovery_messages.length) {
+        notices.push("上次运行中断后的安全恢复：\n" + r.recovery_messages.join("\n"));
+      }
+      if (notices.length) {
+        const n = $("#notice");
+        n.hidden = false;
+        n.textContent = notices.join("\n\n");
+      }
+      renderRecent();
+      if (r.active_job_id) {
+        await selectJob(r.active_job_id);
+      } else {
+        switchView("new");
+      }
+    } catch (err) {
+      toast("无法读取 MediaSlim 本地服务：" + err.message);
+    }
+    setInterval(pollActive, 850);
+  }
+
+  document.addEventListener("DOMContentLoaded", bootstrap);
+})();

@@ -1,0 +1,273 @@
+"""Image/video metadata probing.
+
+Image dimensions come from Pillow headers. Video structure comes from ffprobe JSON and is
+parsed into the same typed model the metadata comparer uses.
+"""
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from .core.models import (
+    AudioStreamInfo, BitrateSource, ChapterInfo, SubtitleStreamInfo, VideoProbe,
+    VideoQualitySignals, VideoStreamInfo,
+)
+from .tools import ToolSet, run_tool
+
+
+class ProbeError(RuntimeError):
+    pass
+
+
+def probe_image_size(path: str) -> tuple[int, int, str, bool]:
+    """Return (width, height, pillow_format, is_animated) from image headers."""
+    try:
+        from PIL import Image
+        with Image.open(path) as im:
+            return int(im.width), int(im.height), (im.format or ""), bool(getattr(im, "is_animated", False))
+    except Exception as exc:  # Pillow raises many image-specific types
+        raise ProbeError(str(exc)) from exc
+
+
+def _as_int(v: Any) -> int:
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, (int, float)):
+        return int(v)
+    try:
+        return int(str(v))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _as_float(v: Any) -> float | None:
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _as_bitrate(v: Any) -> int | None:
+    if isinstance(v, bool) or v is None:
+        return None
+    try:
+        n = int(float(v))
+        return n if n > 0 else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _rate(text: Any) -> float | None:
+    if not text:
+        return None
+    if isinstance(text, (int, float)):
+        return float(text) if text > 0 else None
+    s = str(text)
+    if "/" in s:
+        n, _, d = s.partition("/")
+        try:
+            nf, df = float(n), float(d)
+            return nf / df if df and nf / df > 0 else None
+        except ValueError:
+            return None
+    try:
+        f = float(s)
+        return f if f > 0 else None
+    except ValueError:
+        return None
+
+
+def _tags(obj: dict) -> dict[str, str]:
+    tags = obj.get("tags") if isinstance(obj, dict) else None
+    if not isinstance(tags, dict):
+        return {}
+    return {str(k): (v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)) for k, v in tags.items()}
+
+
+def _guess_bit_depth(pix_fmt: str) -> int:
+    m = re.search(r"(?:p|le|be)(9|10|12|14|16)", pix_fmt or "")
+    return int(m.group(1)) if m else 8
+
+
+def _parse_video_stream(s: dict) -> VideoStreamInfo:
+    tags = _tags(s)
+    rotation = 0
+    mastering = False
+    cll = False
+    dv = (s.get("codec_tag_string") or "").lower() in {"dvh1", "dvhe", "dva1", "dvav"}
+    mastering_raw = ""
+    cll_raw = ""
+    sides = s.get("side_data_list") or []
+    if isinstance(sides, list):
+        for side in sides:
+            if not isinstance(side, dict):
+                continue
+            typ = str(side.get("side_data_type", ""))
+            if isinstance(side.get("rotation"), (int, float)):
+                rotation = int(round(float(side["rotation"])))
+            if "mastering display" in typ.lower():
+                mastering = True
+                if not mastering_raw:
+                    mastering_raw = json.dumps(side, ensure_ascii=False, sort_keys=True)
+            if "content light level" in typ.lower():
+                cll = True
+                if not cll_raw:
+                    cll_raw = json.dumps(side, ensure_ascii=False, sort_keys=True)
+            if "DOVI" in typ.upper():
+                dv = True
+    if rotation == 0:
+        for key, val in tags.items():
+            if key.lower() == "rotate":
+                try:
+                    rotation = int(val)
+                except ValueError:
+                    pass
+    pix_fmt = str(s.get("pix_fmt") or "")
+    bits = _as_int(s.get("bits_per_raw_sample"))
+    if bits <= 0:
+        bits = _guess_bit_depth(pix_fmt)
+    return VideoStreamInfo(
+        index=_as_int(s.get("index")), codec_name=str(s.get("codec_name") or ""),
+        codec_tag=str(s.get("codec_tag_string") or ""), profile=str(s.get("profile") or ""),
+        width=_as_int(s.get("width")), height=_as_int(s.get("height")), pixel_format=pix_fmt,
+        average_frame_rate=_rate(s.get("avg_frame_rate")), real_frame_rate=_rate(s.get("r_frame_rate")),
+        duration_seconds=_as_float(s.get("duration")), bit_rate=_as_bitrate(s.get("bit_rate")),
+        bit_depth=bits, rotation=rotation,
+        color_primaries=str(s.get("color_primaries") or ""), color_transfer=str(s.get("color_transfer") or ""),
+        color_space=str(s.get("color_space") or ""), color_range=str(s.get("color_range") or ""),
+        has_mastering_display_metadata=mastering, has_content_light_level=cll,
+        mastering_display_metadata=mastering_raw, content_light_level=cll_raw,
+        is_dolby_vision=dv, tags=tags,
+    )
+
+
+def parse_video_probe(data: dict, frame_data: dict | None = None) -> VideoProbe:
+    fmt = data.get("format") if isinstance(data, dict) else {}
+    fmt = fmt if isinstance(fmt, dict) else {}
+    streams = data.get("streams") if isinstance(data.get("streams"), list) else []
+    videos: list[VideoStreamInfo] = []
+    audios: list[AudioStreamInfo] = []
+    subtitles: list[SubtitleStreamInfo] = []
+    attachments = 0
+    data_count = 0
+    for s in streams:
+        if not isinstance(s, dict):
+            continue
+        ctype = s.get("codec_type")
+        if ctype == "video":
+            disp = s.get("disposition") or {}
+            if isinstance(disp, dict) and int(disp.get("attached_pic") or 0) != 0:
+                data_count += 1
+                continue
+            videos.append(_parse_video_stream(s))
+        elif ctype == "audio":
+            audios.append(AudioStreamInfo(
+                index=_as_int(s.get("index")), codec_name=str(s.get("codec_name") or ""),
+                info_tag=str(s.get("codec_tag_string") or ""), channels=_as_int(s.get("channels")),
+                sample_rate=_as_int(s.get("sample_rate")),
+                duration_seconds=_as_float(s.get("duration")), tags=_tags(s),
+            ))
+        elif ctype == "subtitle":
+            subtitles.append(SubtitleStreamInfo(
+                index=_as_int(s.get("index")), codec_name=str(s.get("codec_name") or ""),
+                tags=_tags(s),
+            ))
+        elif ctype == "attachment":
+            attachments += 1
+        elif ctype:
+            data_count += 1
+
+    chapters: list[ChapterInfo] = []
+    for c in (data.get("chapters") or []):
+        if isinstance(c, dict):
+            tags = _tags(c)
+            chapters.append(ChapterInfo(
+                start_seconds=_as_float(c.get("start_time")) or 0.0,
+                end_seconds=_as_float(c.get("end_time")) or 0.0,
+                title=tags.get("title", ""),
+            ))
+
+    duration = _as_float(fmt.get("duration")) or 0.0
+    if duration <= 0:
+        duration = max((v.duration_seconds or 0.0 for v in videos), default=0.0)
+    probe = VideoProbe(
+        format_name=str(fmt.get("format_name") or ""), size_bytes=_as_int(fmt.get("size")),
+        duration_seconds=duration, total_bit_rate=_as_bitrate(fmt.get("bit_rate")),
+        video_streams=videos, audio_streams=audios, subtitle_streams=subtitles,
+        chapters=chapters, attachment_stream_count=attachments, data_stream_count=data_count,
+        tags=_tags(fmt),
+    )
+    if frame_data and videos:
+        frames = frame_data.get("frames") or []
+        if isinstance(frames, list) and frames and isinstance(frames[0], dict):
+            frame = frames[0]
+            mastering = ""
+            cll = ""
+            dv = videos[0].is_dolby_vision
+            sides = frame.get("side_data_list") or []
+            for side in sides if isinstance(sides, list) else []:
+                if not isinstance(side, dict):
+                    continue
+                typ = str(side.get("side_data_type", ""))
+                if "mastering display" in typ.lower():
+                    mastering = json.dumps(side, ensure_ascii=False, sort_keys=True)
+                elif "content light level" in typ.lower():
+                    cll = json.dumps(side, ensure_ascii=False, sort_keys=True)
+                elif "DOVI" in typ.upper():
+                    dv = True
+            v0 = videos[0]
+            videos[0] = VideoStreamInfo(
+                index=v0.index, codec_name=v0.codec_name, codec_tag=v0.codec_tag, profile=v0.profile,
+                width=v0.width, height=v0.height, pixel_format=v0.pixel_format,
+                average_frame_rate=v0.average_frame_rate, real_frame_rate=v0.real_frame_rate,
+                duration_seconds=v0.duration_seconds, bit_rate=v0.bit_rate, bit_depth=v0.bit_depth,
+                rotation=v0.rotation, color_primaries=v0.color_primaries, color_transfer=v0.color_transfer,
+                color_space=v0.color_space, color_range=v0.color_range,
+                has_mastering_display_metadata=bool(mastering) or v0.has_mastering_display_metadata,
+                has_content_light_level=bool(cll) or v0.has_content_light_level,
+                mastering_display_metadata=mastering or v0.mastering_display_metadata,
+                content_light_level=cll or v0.content_light_level, is_dolby_vision=dv, tags=v0.tags,
+            )
+    return probe
+
+
+def probe_video(tools: ToolSet, path: str) -> VideoProbe:
+    if not tools.ffprobe:
+        raise ProbeError("缺少 ffprobe")
+    r = run_tool([tools.ffprobe, "-v", "error", "-print_format", "json", "-show_format",
+                  "-show_streams", "-show_chapters", "--", path], 120)
+    if r.returncode != 0:
+        raise ProbeError(f"ffprobe failed: {(r.stderr or r.stdout or '').strip()[:800]}")
+    try:
+        data = json.loads(r.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise ProbeError(f"ffprobe JSON 无法解析：{exc}") from exc
+    frame_data = None
+    try:
+        fr = run_tool([tools.ffprobe, "-v", "error", "-select_streams", "v:0",
+                       "-read_intervals", "%+#1", "-show_frames", "-print_format", "json", "--", path], 120)
+        if fr.returncode == 0 and fr.stdout:
+            frame_data = json.loads(fr.stdout)
+    except Exception:
+        frame_data = None
+    return parse_video_probe(data, frame_data)
+
+
+def video_quality_signals(probe: VideoProbe) -> VideoQualitySignals:
+    v = probe.primary_video
+    if v is None:
+        raise ProbeError("视频没有视频流")
+    fps = v.average_frame_rate if (v.average_frame_rate or 0) > 0 else None
+    source = BitrateSource.NONE
+    video_bps = None
+    if v.bit_rate and v.bit_rate > 0 and fps:
+        source = BitrateSource.STREAM
+        video_bps = v.bit_rate
+    return VideoQualitySignals(
+        width=v.width, height=v.height, rotation=v.rotation, average_frame_rate=v.average_frame_rate,
+        bitrate_source=source, video_bitrate_bps=video_bps,
+        total_bitrate_bps=probe.total_bit_rate if probe.total_bit_rate and probe.total_bit_rate > 0 else None,
+    )

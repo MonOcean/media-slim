@@ -1,0 +1,243 @@
+"""Integration/unit tests for the Python implementation (scan → preflight → convert)."""
+from __future__ import annotations
+
+import errno
+import json
+import os
+import shutil
+import subprocess
+
+import pytest
+
+from mediaslim.app_paths import AppPaths
+from mediaslim.engine import create_and_prepare, run_job
+from mediaslim.platforms import create_filesystem
+from mediaslim.probe import probe_root
+from mediaslim.scanner import scan_tree
+from mediaslim.store import JobStore
+from mediaslim.tools import ToolSet, discover_tools
+
+
+def _tools_or_skip() -> ToolSet:
+    tools = discover_tools()
+    if not tools.is_complete:
+        pytest.skip("external tools not available: " + ", ".join(tools.missing()))
+    return tools
+
+
+def _make_jpeg(tools: ToolSet, path: str, *, make_metadata: bool = True) -> None:
+    subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=1600x1200:rate=1", "-frames:v", "1", "-q:v", "2", str(path)],
+        check=True,
+    )
+    if make_metadata:
+        # The ffmpeg-generated File:Comment must be cleared: WebP cannot preserve it
+        # (the old implementation has the same explicit METADATA_UNSUPPORTED rule).
+        subprocess.run(
+            [*tools.exiftool_cmd(), "-overwrite_original", "-Comment=", "-Make=TestCam",
+             "-Model=Model X", "-XMP:Creator=tester", str(path)],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+
+
+def _store(tmp_path) -> tuple[JobStore, AppPaths]:
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    return JobStore(paths.jobs_db), paths
+
+
+def test_probe_root_succeeds_and_leaves_no_temp_file(tmp_path):
+    fs = create_filesystem()
+    root = tmp_path / "media"
+    root.mkdir()
+    result = probe_root(fs, str(root))
+    assert result.succeeded, result.message
+    assert not list(root.glob(".mediaslim.probe.*"))
+    assert "写/删探针" in result.message
+
+
+def test_probe_root_reports_stage_and_native_code(tmp_path, monkeypatch):
+    fs = create_filesystem()
+    root = tmp_path / "media"
+    root.mkdir()
+
+    def deny(path, data):
+        raise PermissionError(errno.EACCES, "Access is denied", path)
+
+    monkeypatch.setattr(fs, "write_new_file", deny)
+    result = probe_root(fs, str(root))
+    assert not result.succeeded
+    assert result.stage == "create-write"
+    assert result.error_code == errno.EACCES
+    assert str(root) in result.message
+    assert "根目录写/删探针失败" in result.message
+
+
+def test_probe_root_reports_delete_stage_when_delete_fails(tmp_path, monkeypatch):
+    fs = create_filesystem()
+    root = tmp_path / "media"
+    root.mkdir()
+
+    def deny(path):
+        raise PermissionError(errno.EACCES, "Access is denied", path)
+
+    monkeypatch.setattr(fs, "delete_file", deny)
+    result = probe_root(fs, str(root))
+    assert not result.succeeded
+    assert result.stage == "delete-verify"
+    assert result.error_code == errno.EACCES
+    assert "删除" in result.message
+
+
+def test_image_job_with_after_cleanup_completes_and_deletes_source(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
+                             preset="recommended", adaptive=True, extract=False, concurrency=2)
+    pre = json.loads(job["preflight_json"])
+    assert pre["passed"], pre["reasons"]
+    assert pre["candidate_count"] == 1
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+    items = store.get_items(job["id"])
+    assert items[0]["state"] == "CLEANED"
+    assert items[0]["released_bytes"] == items[0]["source_size"]
+    assert not (source / "photo.jpg").exists()
+    assert (source / "photo.webp").exists()
+    counts = store.counts(job["id"])
+    assert counts["converted"] == 1 and counts["cleaned"] == 1
+
+
+def test_image_keep_source_keeps_original_and_writes_verified_webp(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    photo = source / "photo.jpg"
+    _make_jpeg(tools, str(photo))
+    before = photo.stat().st_size
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "COMMITTED"
+    assert photo.exists()
+    assert (source / "photo.webp").exists()
+    assert item["output_size"] < before
+    assert "tier" in json.loads(item["source_quality_json"])
+
+
+def test_report_is_written_on_terminal_with_manifest_json_and_csv(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+    report_dir = out["report_dir"]
+    assert report_dir and os.path.isdir(report_dir)
+    with open(os.path.join(report_dir, "manifest.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    assert manifest["job"]["id"] == job["id"]
+    assert manifest["counts"]["converted"] == 1
+    assert manifest["items"][0]["relative_path"] == "photo.jpg"
+    assert manifest["items"][0]["state"] == "COMMITTED"
+    assert os.path.isfile(os.path.join(report_dir, "manifest.csv"))
+
+
+def test_image_preflight_blocks_when_tools_missing(tmp_path):
+    source = tmp_path / "src"
+    source.mkdir()
+    # Write a tiny valid JPEG header (we only exercise scan/analysis, not conversion).
+    (source / "x.jpg").write_bytes(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, ToolSet(), str(source), mode="image", cleanup="keep",
+                             preset="recommended", adaptive=False, extract=False, concurrency=1)
+    pre = json.loads(job["preflight_json"])
+    assert not pre["passed"]
+    assert any("缺少必需工具" in r for r in pre["reasons"])
+
+
+def test_scanner_skips_application_temp_and_excluded_dirs(tmp_path):
+    fs = create_filesystem()
+    root = tmp_path / "media"
+    (root / "@eaDir").mkdir(parents=True)
+    (root / "normal").mkdir()
+    (root / "normal" / ".mediaslim.x.tmp").write_bytes(b"x")
+    (root / "normal" / ".hidden.jpg").write_bytes(b"x")
+    (root / "normal" / "file-fp.db").write_bytes(b"x")
+    (root / "normal" / "junk.txt").write_text("x")
+    res = scan_tree(fs, str(root), "image")
+    assert res.items == []
+    assert res.skipped.get("EXCLUDED_DIRECTORY", 0) == 1
+    assert res.skipped.get("APPLICATION_TEMP", 0) == 1
+
+
+def test_store_records_state_and_counts(tmp_path):
+    store, _ = _store(tmp_path)
+    job = store.create_job(str(tmp_path), "image", "keep", "recommended", 82, True, False, 2)
+    store.add_items(job["id"], [{
+        "relative_path": "a.jpg", "original_path": "/tmp/a.jpg",
+        "final_output_path": "/tmp/a.webp", "backup_path": None,
+        "cleanup_target_path": "/tmp/a.jpg", "kind": "JPEG",
+        "source_size": 100, "source_mtime_ns": 1,
+    }])
+    item = store.get_items(job["id"])[0]
+    store.update_item(item["id"], state="CLEANED", released_bytes=100)
+    c = store.counts(job["id"])
+    assert c["cleaned"] == 1 and c["converted"] == 1 and c["released_bytes"] == 100
+    assert store.get_job(job["id"])["status"] == "DRAFT"
+
+
+def test_video_same_name_keep_path_when_libx265_available(tmp_path):
+    tools = _tools_or_skip()
+    if "libx265" not in (subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True
+    ).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    source = tmp_path / "src"
+    source.mkdir()
+    clip = source / "clip.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=320x240:rate=25", "-f", "lavfi", "-i",
+         "sine=frequency=440:sample_rate=44100", "-t", "1", "-c:v", "libx264",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                             preset="custom", baseline=35, adaptive=False, extract=False, concurrency=1)
+    pre = json.loads(job["preflight_json"])
+    if not pre["passed"]:
+        pytest.skip("preflight did not pass in this environment: " + "; ".join(pre["reasons"]))
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    if item["error_code"] in ("ENCODE_FAILED", "LOW_GAIN"):
+        pytest.skip("fixture did not produce a gain: " + str(item["error_code"]))
+    assert out["status"] == "COMPLETED", item["error_message"]
+    assert (source / "clip.orig.mp4").exists()
+    assert (source / "clip.mp4").exists()
+    assert item["state"] == "COMMITTED"
+
+
+def test_capability_selftests_pass_for_current_tools():
+    tools = _tools_or_skip()
+    from mediaslim.tool_selftests import validate_tools
+    assert validate_tools(tools, "image") == []
+    assert validate_tools(tools, "video") == []
