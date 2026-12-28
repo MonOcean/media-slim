@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -9,6 +10,7 @@ from mediaslim.platforms.macos import MacFilesystem
 from mediaslim.platforms.posix import PosixFilesystem
 from mediaslim.platforms.windows import WindowsFilesystem
 from mediaslim.ports import Entry, Filesystem
+from mediaslim.tools import _candidate_dirs
 
 
 def test_platform_factory_selects_matching_adapter():
@@ -63,3 +65,10 @@ def test_platform_filesystem_rename_never_overwrites(tmp_path):
     with pytest.raises(FileExistsError):
         fs.write_new_file(str(c), b"replacement")
     assert c.read_bytes() == b"AAA"
+
+
+def test_tool_candidates_follow_repo_root_layout():
+    root = Path(__file__).resolve().parents[1]
+    dirs = _candidate_dirs()
+    assert str(root / ".tools" / "bin") in dirs
+    assert str(root / "tools") in dirs

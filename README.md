@@ -120,7 +120,13 @@ python3 -m mediaslim retry-cleanup <jobId>
 python3 -m pytest tests -q
 ```
 
-当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检与 Web API，共 **120** 个测试。测试只用系统临时目录与合成样本。
+当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检与 Web API，共 **121** 个测试。测试只用系统临时目录与合成样本。
+
+### CI / 发布
+
+- `.github/workflows/python.yml`：push、PR、手动触发时在 Ubuntu / macOS / Windows 运行测试；Windows 通过 pinned no-WIC 工具包执行真实转换测试。
+- `.github/workflows/release.yml`：推送 `v*` tag 后先跑完整验证，再构建 Linux x64、macOS、Windows x64 的 PyInstaller 资产，上传 GitHub Release 与 `SHA256SUMS`。
+- Windows 发布包内含已校验的 ffmpeg / ffprobe / no-WIC cwebp / ExifTool；macOS / Linux 需要系统安装这些外部工具。
 
 ## 已知限制
 

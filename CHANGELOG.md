@@ -23,4 +23,4 @@ Python cross-platform implementation (replaces the legacy .NET/WPF line).
 
 ### Tests
 
-- **120 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).
+- **121 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).

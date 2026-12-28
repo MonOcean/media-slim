@@ -63,10 +63,11 @@ def _candidate_dirs() -> list[str]:
         dirs.append(env)
     # bundled tools beside the executable / module
     here = Path(__file__).resolve()
-    for base in (Path(sys.executable).resolve().parent, Path(sys.argv[0]).resolve().parent, here.parent.parent.parent):
+    repo_or_bundle = here.parents[1]
+    for base in (Path(sys.executable).resolve().parent, Path(sys.argv[0]).resolve().parent, repo_or_bundle):
         dirs.append(str(base / "tools"))
     # local development layout
-    dirs.append(str(here.parents[2] / ".tools" / "bin"))
+    dirs.append(str(repo_or_bundle / ".tools" / "bin"))
     return dirs
 
 
