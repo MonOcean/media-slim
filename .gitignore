@@ -22,6 +22,8 @@ TestResults/
 __pycache__/
 *.py[cod]
 .pytest_cache/
+build/
+*.egg-info/
 
 # IDE / OS
 .vs/
