@@ -614,7 +614,8 @@ def _run_job_locked(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
                 if stop_reason:
                     if stop_reason == "cancel":
                         for it in pending:
-                            store.update_item(it["id"], state=FileState.CANCELLED.value)
+                            store.update_item(it["id"], state=FileState.CANCELLED.value,
+                                              error_code=ErrorCodes.CANCELLED, error_message="用户已取消")
                         pending = []
                     for fut in list(active):
                         try:

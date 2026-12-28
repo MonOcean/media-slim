@@ -180,6 +180,13 @@ class FingerprintStore:
         ).fetchone()
         return dict(r) if r else None
 
+    def active_at_path(self, full_path: str) -> dict | None:
+        r = self._conn.execute(
+            "SELECT * FROM catalog WHERE full_path=? AND state='active' ORDER BY id DESC LIMIT 1",
+            (full_path,),
+        ).fetchone()
+        return dict(r) if r else None
+
     def supersede_path(self, full_path: str) -> None:
         with self._conn:
             self._conn.execute("UPDATE catalog SET state='superseded' WHERE full_path=? AND state='active'", (full_path,))
@@ -399,6 +406,8 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both") -> Extr
                     if cur:
                         summary.unchanged += 1
                         continue
+                    if store.active_at_path(full) is not None:
+                        summary.changed += 1
                     store.supersede_path(full)
                     if mode == "image":
                         feat = compute_image_features(full)

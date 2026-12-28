@@ -543,3 +543,69 @@ def test_retry_cleanup_only_cleans_failed_f8_without_reencode(tmp_path, monkeypa
     assert store.get_items(job["id"])[0]["state"] == "CLEANED"
     assert not (source / "photo.jpg").exists()
     assert calls["n"] == 2
+
+
+def test_cancel_before_start_marks_cancelled_without_touching_sources(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    store.set_cancel(job["id"], True)
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "CANCELLED"
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "CANCELLED" and item["error_code"] == "CANCELLED"
+    assert (source / "photo.jpg").exists() and not (source / "photo.webp").exists()
+    assert out["finished_at"] and out["report_dir"]
+    assert os.path.isfile(os.path.join(out["report_dir"], "manifest.json"))
+    assert store.counts(job["id"])["released_bytes"] == 0
+
+
+def test_feature_extraction_is_incremental_idempotent_and_analysis_is_read_only(tmp_path):
+    tools = _tools_or_skip()
+    from mediaslim.features import FingerprintStore, analyze_duplicates, db_path_for_root, extract_features
+    source = tmp_path / "src"
+    source.mkdir()
+    a = source / "a.jpg"
+    _make_jpeg(tools, str(a))
+    b = source / "b.jpg"
+    shutil.copyfile(a, b)
+    fs = create_filesystem()
+    first = extract_features(fs, tools, str(source), "image")
+    assert first.files_seen == 2 and first.computed == 2 and first.failed == 0
+    db = db_path_for_root(str(source))
+    assert os.path.isfile(db)
+    report = analyze_duplicates(str(source))
+    assert len(report["exactGroups"]) == 1 and report["exactGroups"][0]["count"] == 2
+    assert report["exactGroups"][0]["reclaimableBytes"] == a.stat().st_size
+    with FingerprintStore(db, read_only=True) as st:
+        last_scan = st.meta()["last_scan_at"]
+        assert st.coverage()["active_rows"] == 2 and st.coverage()["extracted_ok"] == 2
+    analyze_duplicates(str(source))
+    with FingerprintStore(db, read_only=True) as st:
+        assert st.meta()["last_scan_at"] == last_scan
+    second = extract_features(fs, tools, str(source), "image")
+    assert second.unchanged == 2 and second.computed == 0
+    r = subprocess.run([*tools.exiftool_cmd(), "-overwrite_original", "-Comment=changed", str(b)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("could not modify b metadata")
+    third = extract_features(fs, tools, str(source), "image")
+    assert third.changed == 1 and third.computed == 1 and third.unchanged == 1
+    with FingerprintStore(db, read_only=True) as st:
+        rows = [dict(x) for x in st._conn.execute(
+            "SELECT * FROM catalog WHERE full_path=?", (str(b),)).fetchall()]
+        assert sum(1 for x in rows if x["state"] == "active") == 1
+        assert sum(1 for x in rows if x["state"] == "superseded") == 1
+    b.unlink()
+    fourth = extract_features(fs, tools, str(source), "image")
+    assert fourth.missing == 1
+    with FingerprintStore(db, read_only=True) as st:
+        rows = [dict(x) for x in st._conn.execute(
+            "SELECT * FROM catalog WHERE full_path=?", (str(b),)).fetchall()]
+        assert any(x["state"] == "missing" for x in rows)
+    assert analyze_duplicates(str(source))["exactGroups"] == []
