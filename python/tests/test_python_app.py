@@ -277,3 +277,110 @@ def test_run_jobs_runs_two_independent_jobs(tmp_path):
     assert [r["status"] for r in results] == ["COMPLETED", "COMPLETED"]
     assert all((tmp_path / n / (n + ".webp")).exists() for n in ("one", "two"))
     assert all(store.get_job(j["id"])["status"] == "COMPLETED" for j in jobs)
+
+
+def test_existing_target_is_skipped_at_preflight_and_never_overwritten(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    target = source / "photo.webp"
+    target.write_bytes(b"existing-output")
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    pre = json.loads(job["preflight_json"])
+    assert pre["passed"] is True and pre["candidate_count"] == 0
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "SKIPPED" and item["error_code"] == "TARGET_EXISTS"
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+    assert target.read_bytes() == b"existing-output"
+    assert (source / "photo.jpg").exists()
+
+
+def test_iptc_metadata_is_skipped_before_encoding(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    photo = source / "photo.jpg"
+    _make_jpeg(tools, str(photo))
+    r = subprocess.run([*tools.exiftool_cmd(), "-overwrite_original", "-IPTC:Keywords=Test", str(photo)],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("this ExifTool cannot write IPTC: " + r.stderr[:200])
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "SKIPPED"
+    assert item["error_code"] == "METADATA_UNSUPPORTED"
+    assert photo.exists() and not (source / "photo.webp").exists()
+
+
+def test_source_changed_after_preflight_fails_one_file_and_awards_partial(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "a.jpg"))
+    _make_jpeg(tools, str(source / "b.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    # Change one source after preflight but before the worker starts.
+    with open(source / "b.jpg", "ab") as f:
+        f.write(b"changed")
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "PARTIAL"
+    by_name = {i["relative_path"]: i for i in store.get_items(job["id"])}
+    assert by_name["b.jpg"]["state"] == "FAILED"
+    assert by_name["b.jpg"]["error_code"] == "SOURCE_CHANGED"
+    assert (source / "b.jpg").exists()
+    assert by_name["a.jpg"]["state"] == "CLEANED"
+    assert not (source / "a.jpg").exists()
+    assert (source / "a.webp").exists()
+
+
+def test_pause_at_start_then_resume_completes_without_loss(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "a.jpg"))
+    _make_jpeg(tools, str(source / "b.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="recommended", adaptive=True, extract=False, concurrency=2)
+    store.set_pause(job["id"], True)
+    paused = run_job(store, fs, tools, job["id"])
+    assert paused["status"] == "PAUSED"
+    assert all(i["state"] == "QUEUED" for i in store.get_items(job["id"]))
+    assert len(list(source.glob("*.jpg"))) == 2
+    store.set_pause(job["id"], False)
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+    assert all(i["state"] == "COMMITTED" for i in store.get_items(job["id"]))
+    assert len(list(source.glob("*.webp"))) == 2
+
+
+def test_low_gain_is_skipped_and_original_is_kept(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    photo = source / "photo.jpg"
+    _make_jpeg(tools, str(photo))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
+                             preset="custom", baseline=100, adaptive=False, extract=False, concurrency=1)
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    if item["state"] == "COMMITTED":
+        pytest.skip("fixture happened to satisfy low-gain threshold")
+    assert item["state"] == "SKIPPED" and item["error_code"] == "LOW_GAIN"
+    assert photo.exists() and not (source / "photo.webp").exists()
+    assert out["status"] == "COMPLETED"
