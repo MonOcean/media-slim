@@ -23,7 +23,7 @@ Python cross-platform main implementation.
 
 ### Tests
 
-- **117 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).
+- **120 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).
 
 ## 0.2.2 — 2026-12-27
 

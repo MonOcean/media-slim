@@ -147,3 +147,42 @@ def test_unstick_running_job_requeues_encoding_items_and_pauses(tmp_path):
     assert store.get_job(job["id"])["status"] == "PAUSED"
     assert store.get_item(item["id"])["state"] == "QUEUED"
     assert any("转为暂停" in m for m in messages)
+
+
+def test_f5_intent_without_rename_rolls_back_and_preserves_source(tmp_path):
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "a.jpg"
+    original.write_bytes(b"source")
+    final = tmp_path / "a.webp"
+    temp = tmp_path / ".mediaslim.x.tmp"
+    temp.write_bytes(b"unfinished")
+    item = _add_item(store, job, original, final, state="COMMITTING")
+    store.save_journal(item["id"], "commit", "F5_INTENT", original.stat().st_size,
+                       original.stat().st_mtime_ns, 5, "d",
+                       {"original_path": str(original), "final_output_path": str(final),
+                        "backup_path": None, "temp_path": str(temp)})
+    recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert it["state"] == "FAILED"
+    assert it["error_code"] == ErrorCodes.INTERRUPTED_ROLLED_BACK
+    assert original.read_bytes() == b"source"
+    assert not final.exists() and not temp.exists()
+    assert store.get_journals() == []
+
+
+def test_committing_without_journal_fails_commit_unknown_and_preserves_scene(tmp_path):
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "a.jpg"
+    original.write_bytes(b"source")
+    final = tmp_path / "a.webp"
+    final.write_bytes(b"maybe-output")
+    item = _add_item(store, job, original, final, state="COMMITTING")
+    store.update_job(job["id"], status="RUNNING")
+    recover_incomplete(store, fs)
+    it = store.get_item(item["id"])
+    assert it["state"] == "FAILED" and it["error_code"] == "COMMIT_UNKNOWN"
+    assert original.read_bytes() == b"source"
+    assert final.read_bytes() == b"maybe-output"
+    assert store.get_job(job["id"])["status"] == "PAUSED"

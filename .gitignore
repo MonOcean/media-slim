@@ -41,3 +41,7 @@ Thumbs.db
 *.db-shm
 *.tmp
 logs/
+
+# coverage
+.coverage
+htmlcov/

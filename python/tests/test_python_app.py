@@ -337,6 +337,26 @@ def test_existing_target_is_skipped_at_preflight_and_never_overwritten(tmp_path)
     assert (source / "photo.jpg").exists()
 
 
+def test_target_created_after_preflight_is_not_overwritten(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    late = source / "photo.webp"
+    late.write_bytes(b"created-after-preflight")
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "FAILED" and item["error_code"] == "TARGET_EXISTS"
+    assert late.read_bytes() == b"created-after-preflight"
+    assert (source / "photo.jpg").exists()
+    assert out["status"] == "FAILED"
+    assert not list(source.glob(".mediaslim.*.tmp"))
+
+
 def test_iptc_metadata_is_skipped_before_encoding(tmp_path):
     tools = _tools_or_skip()
     source = tmp_path / "src"
