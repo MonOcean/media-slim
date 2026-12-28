@@ -1,6 +1,6 @@
 # MediaSlim
 
-**本地图片 / 视频压缩工具，当前主实现为 Python。** 选一个目录，把图片压成 WebP、视频压成 HEVC MP4；逐文件校验，只在转换成功且复核通过后按所选策略清理源文件。完全在本机运行，不需要账号，不上传文件。
+**本地图片 / 视频压缩工具（Python 3.11+）。** 选一个目录，把图片压成 WebP、视频压成 HEVC MP4；逐文件校验，只在转换成功且复核通过后按所选策略清理源文件。完全在本机运行，不需要账号，不上传文件。
 
 Windows、macOS、Linux 共用同一套核心逻辑；Windows 属性、macOS 路径特性和 POSIX 权限等系统差异收在独立适配层里。
 
@@ -8,9 +8,8 @@ Windows、macOS、Linux 共用同一套核心逻辑；Windows 属性、macOS 路
 
 ## 当前状态
 
-- **Python 0.3.0 是新的主实现**：核心规则、SQLite 任务库、扫描/预检、图片 WebP / 视频 HEVC 转换、元数据复核、清理、journal 恢复、重复分析、报告、CLI 与本地 Web UI。
+- **版本 0.3.0**：核心规则、SQLite 任务库、扫描/预检、图片 WebP / 视频 HEVC 转换、元数据复核、清理、journal 恢复、重复分析、报告、CLI 与本地 Web UI。
 - 支持 Python **3.11+**；需要 ffmpeg / ffprobe / cwebp / ExifTool。
-- 旧的 .NET / WPF 版本（0.2.x）暂时保留在 `src/` 与 GitHub Releases 中作为迁移对照；它使用的 `jobs.db` 与 Python 版 `jobs-python.db` 互不干扰。
 - 本机 macOS arm64 已用 PyInstaller 构建并实跑 `.app`；Windows / Linux 需在对应系统各自构建，尚未签名/公证。
 
 ## 从源码运行
@@ -44,7 +43,7 @@ python3 scripts/build_python_app.py              # 无控制台窗口的桌面�
 python3 scripts/build_python_app.py --console    # 保留终端日志，便于诊断
 ```
 
-输出在 `artifacts/python/<平台>-<架构>/`：macOS 是 `MediaSlim.app`，Windows 是 `MediaSlim.exe`，Linux 是可执行文件。构建必须在本机进行，PyInstaller 不能交叉编译。独立应用会在启动时打开本地界面，并在系统数据目录创建任务库。Windows/macOS 的代码签名、公证与安装包尚未完成。
+输出在 `artifacts/<平台>-<架构>/`：macOS 是 `MediaSlim.app`，Windows 是 `MediaSlim.exe`，Linux 是可执行文件。构建必须在本机进行，PyInstaller 不能交叉编译。独立应用会在启动时打开本地界面，并在系统数据目录创建任务库。Windows/macOS 的代码签名、公证与安装包尚未完成。
 
 ## 使用界面
 
@@ -118,16 +117,16 @@ python3 -m mediaslim retry-cleanup <jobId>
 ## 测试与开发
 
 ```bash
-python3 -m pytest python/tests -q
+python3 -m pytest tests -q
 ```
 
-当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检与 Web API，共 **120** 个测试。测试只用系统临时目录与合成样本。旧 .NET 代码与测试暂时保留，等待最终切换完成后移除。
+当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检与 Web API，共 **120** 个测试。测试只用系统临时目录与合成样本。
 
 ## 已知限制
 
-- 三平台安装包 / 可执行文件尚未构建；目前从源码运行。
+- Windows / Linux 的独立构建和各平台安装包尚未完成；macOS arm64 已在本机构建验证。
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；但仍未与转换 lineage 回填联动。
-- 未启用硬件编码；支持范围与旧版相同，VFR、多视频流、附件/数据流、非 `mov_text` 字幕等会安全跳过。
+- 未启用硬件编码；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等会安全跳过。
 - Windows 真机验证、长路径、SMB 断线、托盘/通知等跨平台场景仍需补充。
 - `quality-policy-v1` 的阈值仍是最初经验值，未用大量真实设备样本校准。
 

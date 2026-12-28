@@ -1,6 +1,6 @@
 # AGENTS.md — 给代码代理 / 贡献者的约束
 
-本仓库实现 MediaSlim。当前主实现是 Python 3.11+（`python/mediaslim`）；旧 .NET/WPF 0.2.x 代码保留作迁移对照，不再作为主实现开发。先读 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，再改代码。
+本仓库实现 MediaSlim（Python 3.11+，包在 `mediaslim/`，测试在 `tests/`）。先读 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，再改代码。
 
 ## 不可放宽的安全底线
 
@@ -16,22 +16,21 @@
 
 ## 代码地图
 
-- `python/mediaslim/core/`：`quality-policy-v1`、路径角色与排除名、状态机、元数据比对（旧 C# 规则的 Python 移植）。
-- `python/mediaslim/ports.py` + `platforms/`：`Filesystem` 端口与 Windows / macOS / POSIX 适配。
-- `python/mediaslim/engine.py`：扫描预检、F0–F8、暂停/取消/继续、并发。
-- `python/mediaslim/recovery.py`：journal 对账（F5 / F8 / 临时文件）。
-- `python/mediaslim/features.py`：MD5、pHash、`file-fp.db` 特征库、只读重复分析。
-- `python/mediaslim/tool_selftests.py`：cwebp EXIF/XMP、ffmpeg 10-bit HDR HEVC 真能力自检。
-- `python/mediaslim/web/`：本地 Flask UI；`python/mediaslim/gui.py`：独立应用入口。
-- `python/tests/`：核心、适配、引擎、恢复、特征、Web API 与工具自检。
-- `src/` 与 `tests/MediaSlim.Tests`：旧 .NET/WPF 实现与旧测试，仅作迁移参照。
+- `mediaslim/core/`：`quality-policy-v1`、路径角色与排除名、状态机、元数据比对。
+- `mediaslim/ports.py` + `platforms/`：`Filesystem` 端口与 Windows / macOS / POSIX 适配。
+- `mediaslim/engine.py`：扫描预检、F0–F8、暂停/取消/继续、并发。
+- `mediaslim/recovery.py`：journal 对账（F5 / F8 / 临时文件）。
+- `mediaslim/features.py`：MD5、pHash、`file-fp.db` 特征库、只读重复分析。
+- `mediaslim/tool_selftests.py`：cwebp EXIF/XMP、ffmpeg 10-bit HDR HEVC 真能力自检。
+- `mediaslim/web/`：本地 Flask UI；`mediaslim/gui.py`：独立应用入口。
+- `tests/`：核心、适配、引擎、恢复、特征、Web API 与工具自检。
 
 ## 开发命令
 
 ```bash
 python3 -m pip install -e .
 python3 -m mediaslim tools
-python3 -m pytest python/tests -q
+python3 -m pytest tests -q
 python3 scripts/build_python_app.py     # 需要 PyInstaller
 ```
 
@@ -50,4 +49,4 @@ python3 scripts/build_python_app.py     # 需要 PyInstaller
 
 ## 已知未完成（不要无依据声称已完成）
 
-三平台可执行包与签名/安装包、Windows 真机 SMB / 长路径 / 文件占用验收、硬件编码校准、真实样本质量阈值标定、特征 lineage 回填与父子库复用、托盘 / 系统通知、视频关键帧缩略图。
+三平台可执行包与签名/安装包、Windows 真机 SMB / 长路径 / 文件占用验收、硬件编码校准、真实样本质量阈值标定、特征 lineage 回填、托盘 / 系统通知、视频关键帧缩略图。

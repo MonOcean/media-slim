@@ -1,29 +1,29 @@
 # 开发、测试与构建
 
-面向使用者的说明见 [README](../README.md)。安全不变量见 [AGENTS](../AGENTS.md) 与 [ARCHITECTURE](ARCHITECTURE.md)（该架构文档的 .NET 文件映射是旧实现；规则本身仍适用于 Python 主实现）。
+面向使用者的说明见 [README](../README.md)。安全不变量见 [AGENTS](../AGENTS.md) 与 [ARCHITECTURE](ARCHITECTURE.md)。
 
-当前主实现：**Python 0.3.0**（Python 3.11+）。旧的 .NET/WPF 0.2.x 实现暂时保留在 `src/` 与 `tests/MediaSlim.Tests/` 中，作为迁移对照，不再作为主实现继续开发。
+当前实现：**MediaSlim 0.3.0**（Python 3.11+）。测试在仓库根目录 `tests/`，包在 `mediaslim/`。
 
-## Python 代码地图
+## 代码地图
 
 | 模块 | 职责 |
 |---|---|
-| `python/mediaslim/core/` | 质量策略 v1、路径/清理目标规则、状态机、元数据比对、数据模型 |
-| `python/mediaslim/ports.py` | `Filesystem` 端口协议 |
-| `python/mediaslim/platforms/` | Windows / macOS / POSIX 文件系统适配 |
-| `python/mediaslim/store.py` | SQLite 任务库（WAL、FULL 同步、每线程连接） |
-| `python/mediaslim/scanner.py` | 扫描、魔数嗅探、排除规则 |
-| `python/mediaslim/probe.py` | 源目录写/删探针 |
-| `python/mediaslim/engine.py` | 预检、图片/视频转换、提交、清理、暂停/取消/多任务 |
-| `python/mediaslim/recovery.py` | journal 对账与崩溃恢复 |
-| `python/mediaslim/report.py` | `manifest.json` / `manifest.csv` |
-| `python/mediaslim/tool_selftests.py` | cwebp 元数据、ffmpeg 10-bit HDR 真能力自检 |
-| `python/mediaslim/features.py` | `file-fp.db` 特征提取、只读重复分析、导出 |
-| `python/mediaslim/filelock.py` | 跨进程 job 锁 |
-| `python/mediaslim/cli.py` | 命令行入口 |
-| `python/mediaslim/web/` | 本地 Flask UI（新建任务 / 当前任务 / 历史 / 重复分析） |
-| `python/mediaslim/gui.py` | 独立应用入口 |
-| `python/tests/` | Python 核心、适配、引擎、Web、恢复、工具自检、重复分析测试 |
+| `mediaslim/core/` | 质量策略 v1、路径/清理目标规则、状态机、元数据比对、数据模型 |
+| `mediaslim/ports.py` | `Filesystem` 端口协议 |
+| `mediaslim/platforms/` | Windows / macOS / POSIX 文件系统适配 |
+| `mediaslim/store.py` | SQLite 任务库（WAL、FULL 同步、每线程连接） |
+| `mediaslim/scanner.py` | 扫描、魔数嗅探、排除规则 |
+| `mediaslim/probe.py` | 源目录写/删探针 |
+| `mediaslim/engine.py` | 预检、图片/视频转换、提交、清理、暂停/取消/多任务 |
+| `mediaslim/recovery.py` | journal 对账与崩溃恢复 |
+| `mediaslim/report.py` | `manifest.json` / `manifest.csv` |
+| `mediaslim/tool_selftests.py` | cwebp 元数据、ffmpeg 10-bit HDR 真能力自检 |
+| `mediaslim/features.py` | `file-fp.db` 特征提取、只读重复分析、导出 |
+| `mediaslim/filelock.py` | 跨进程 job 锁 |
+| `mediaslim/cli.py` | 命令行入口 |
+| `mediaslim/web/` | 本地 Flask UI（新建任务 / 当前任务 / 历史 / 重复分析） |
+| `mediaslim/gui.py` | 独立应用入口 |
+| `tests/` | Python 核心、适配、引擎、Web、恢复、工具自检、重复分析测试 |
 
 ## 本地开发环境
 
@@ -32,7 +32,7 @@
 ```bash
 python3 -m pip install -e .
 python3 -m mediaslim tools
-python3 -m pytest python/tests -q
+python3 -m pytest tests -q
 ```
 
 如果不想改系统路径，测试时设置：
@@ -65,7 +65,7 @@ python3 -m pip install pyinstaller
 python3 scripts/build_python_app.py
 ```
 
-默认输出无控制台的桌面应用：macOS `.app`、Windows `.exe`、Linux 可执行文件，位于 `artifacts/python/<平台>-<架构>/`。`--console` 用于诊断构建。PyInstaller 不能交叉编译；每个平台必须在对应系统构建。签名、公证、安装程序与三平台 CI 尚未完成。
+默认输出无控制台的桌面应用：macOS `.app`、Windows `.exe`、Linux 可执行文件，位于 `artifacts/<平台>-<架构>/`。`--console` 用于诊断构建。PyInstaller 不能交叉编译；每个平台必须在对应系统构建。签名、公证、安装程序与三平台 CI 尚未完成。
 
 ## 数据位置
 

@@ -4,7 +4,7 @@
 Usage:
     python3 scripts/build_python_app.py --console
 
-Output: artifacts/python/<platform>/MediaSlim[.exe] (one-file).
+Output: artifacts/<platform>/MediaSlim[.exe] (one-file).
 Requires: pip install pyinstaller
 """
 from __future__ import annotations
@@ -44,7 +44,7 @@ def main() -> int:
 
     from PyInstaller.__main__ import run
 
-    out_dir = root / "artifacts" / "python" / f"{sys.platform}-{platform.machine()}"
+    out_dir = root / "artifacts" / f"{sys.platform}-{platform.machine()}"
     build_dir = root / ".work" / "pybuild"
     dist_dir = root / ".work" / "pydist"
     if dist_dir.exists():
@@ -55,14 +55,14 @@ def main() -> int:
         "--name", args.name,
         "--onefile" if not args.onedir else "--onedir",
         "--console" if args.console else "--windowed",
-        "--paths", str(root / "python"),
+        "--paths", str(root),
         "--collect-submodules", "mediaslim",
-        "--add-data", f"{root / 'python' / 'mediaslim' / 'web' / 'templates'}{os.pathsep}mediaslim/web/templates",
-        "--add-data", f"{root / 'python' / 'mediaslim' / 'web' / 'static'}{os.pathsep}mediaslim/web/static",
+        "--add-data", f"{root / 'mediaslim' / 'web' / 'templates'}{os.pathsep}mediaslim/web/templates",
+        "--add-data", f"{root / 'mediaslim' / 'web' / 'static'}{os.pathsep}mediaslim/web/static",
         "--distpath", str(dist_dir),
         "--workpath", str(build_dir),
         "--specpath", str(root / ".work"),
-        str(root / "python" / "launcher_gui.py"),
+        str(root / "launcher_gui.py"),
     ]
     run(py_args)
     out_dir.mkdir(parents=True, exist_ok=True)

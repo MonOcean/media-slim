@@ -1,6 +1,6 @@
 # quality-policy-v1
 
-实现（Python 主实现）：`python/mediaslim/core/quality.py`；测试：`python/tests/test_quality_policy.py` 与集成测试。旧 .NET 对照：`src/MediaSlim.Core/QualityPolicy.cs`。
+实现：`mediaslim/core/quality.py`；测试：`tests/test_quality_policy.py` 与集成测试。
 
 版本字符串 `quality-policy-v1`；每个任务在创建时冻结策略版本、阈值快照、图像下限 / 视频上限。运行中不随全局设置变化；策略版本变化只影响新任务或重新分析。
 
@@ -80,6 +80,6 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 `EffectiveQuality`（`effective_params_json`）：`mode`、`baseline`、`effective`、`adaptiveEnabled`、`tier`、`tierBound`、`reason`、`policyVersion`。
 
-任务报告每文件包含两者；预检 / 结果页按档位汇总数量和有效参数范围，并可查看逐文件原因（CLI JSON / 报告 / WPF 结果表）。
+任务报告每文件包含两者；预检 / 结果页按档位汇总数量和有效参数范围，并可查看逐文件原因（CLI JSON / 报告 / Web UI 结果表）。
 
 初始阈值与下限来自计划的经验值，尚需迭代 0 用真实样本校准；修改这些常量必须同时更新本文件、快照测试并提升版本号，不能静默改变旧任务报告。

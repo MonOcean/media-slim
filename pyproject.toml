@@ -19,16 +19,13 @@ dev = ["pytest>=7"]
 mediaslim = "mediaslim.cli:main"
 mediaslim-gui = "mediaslim.gui:main"
 
-[tool.setuptools]
-package-dir = {"" = "python"}
-
 [tool.setuptools.packages.find]
-where = ["python"]
+where = ["."]
 
 [tool.setuptools.package-data]
 mediaslim = ["web/templates/*", "web/static/*"]
 
 [tool.pytest.ini_options]
-pythonpath = ["python"]
-testpaths = ["python/tests"]
+pythonpath = ["."]
+testpaths = ["tests"]
 addopts = "-q"

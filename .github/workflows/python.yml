@@ -35,4 +35,4 @@ jobs:
           python -m pip install -e . pytest
 
       - name: Run Python tests
-        run: python -m pytest python/tests --override-ini addopts='' -q
+        run: python -m pytest tests --override-ini addopts='' -q

@@ -3,20 +3,7 @@
 .work/
 .venv/
 artifacts/
-publish/
-release/
 tools/
-installer/Output/
-
-# .NET build output
-bin/
-obj/
-**/bin/
-**/obj/
-TestResults/
-*.trx
-*.nupkg
-*.snupkg
 
 # Python
 __pycache__/
@@ -24,13 +11,12 @@ __pycache__/
 .pytest_cache/
 build/
 *.egg-info/
+.coverage
+htmlcov/
 
 # IDE / OS
-.vs/
+.vscode/
 .idea/
-*.user
-*.suo
-*.DotSettings.user
 .DS_Store
 Thumbs.db
 
@@ -41,7 +27,3 @@ Thumbs.db
 *.db-shm
 *.tmp
 logs/
-
-# coverage
-.coverage
-htmlcov/

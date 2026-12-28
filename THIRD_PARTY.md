@@ -4,9 +4,11 @@
 
 | 组件 | 用途 | 上游 / 许可证（需复核） |
 |---|---|---|
-| .NET 10 / WPF | 运行时与桌面 UI | MIT，Microsoft |
-| Microsoft.Data.Sqlite / SQLitePCLRaw | 本地任务库与特征库 | MIT；SQLite 为 Public Domain |
-| xUnit / Microsoft.NET.Test.Sdk | 测试 | Apache-2.0 / MIT 等 |
+| SQLite（Python 内置 `sqlite3`） | 本地任务库与特征库 | SQLite 为 Public Domain |
+| Flask / Werkzeug / Jinja2 | 本地 Web UI | BSD-3-Clause |
+| Pillow | 图片探测与 pHash 预处理 | HPND |
+| pytest | 测试 | MIT |
+| PyInstaller（可选，构建时） | 独立可执行包 | GPL-2.0-or-later（含 bootloader 例外） |
 | FFmpeg（ffmpeg、ffprobe） | 视频编码 / 探测 / 解码校验 / 特征抽帧 | 构建选项决定 LGPL-2.1+ 或 GPL；含 libx265 的构建通常整体按 GPL 分发 |
 | x265（libx265） | H.265/HEVC 软件编码 | GPL-2.0-or-later（另有商业许可选项）；HEVC 可能涉及专利许可 |
 | libwebp / cwebp | WebP 编码 | BSD-3-Clause（额外专利授予条款） |
