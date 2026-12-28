@@ -487,3 +487,59 @@ def test_video_after_cleanup_deletes_only_backup_keeps_final_hevc(tmp_path):
     assert not (source / "clip.orig.mp4").exists()
     assert clip.exists() and hashlib.sha256(clip.read_bytes()).hexdigest() != original_digest
     assert item["released_bytes"] == item["source_size"]
+
+
+def test_source_replaced_by_symlink_after_preflight_fails_safely(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    photo = source / "photo.jpg"
+    _make_jpeg(tools, str(photo))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    outside = tmp_path / "outside.jpg"
+    photo.rename(outside)
+    try:
+        photo.symlink_to(outside)
+    except OSError as exc:
+        pytest.skip("symlink not available: " + str(exc))
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "FAILED" and item["error_code"] == "SOURCE_CHANGED"
+    assert photo.is_symlink() and outside.exists()
+    assert not (source / "photo.webp").exists()
+    assert out["status"] == "FAILED"
+
+
+def test_retry_cleanup_only_cleans_failed_f8_without_reencode(tmp_path, monkeypatch):
+    import mediaslim.engine as eng
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    original_cleanup = eng._cleanup_file
+    calls = {"n": 0}
+
+    def flaky_cleanup(store_, fs_, job_, item_):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            store_.update_item(item_["id"], state="CLEANUP_FAILED", error_code="CLEANUP_FAILED",
+                               error_message="injected cleanup failure")
+            return
+        original_cleanup(store_, fs_, job_, item_)
+
+    monkeypatch.setattr(eng, "_cleanup_file", flaky_cleanup)
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "PARTIAL"
+    assert (source / "photo.jpg").exists() and (source / "photo.webp").exists()
+    out = eng.retry_cleanup(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+    assert store.get_items(job["id"])[0]["state"] == "CLEANED"
+    assert not (source / "photo.jpg").exists()
+    assert calls["n"] == 2

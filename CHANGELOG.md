@@ -11,6 +11,7 @@ Python cross-platform main implementation.
 - Local Flask web UI: New task, Current task, History, Duplicate analysis. Preview → preflight → start, progress, per-file states, pause/resume/cancel, batch `run-jobs`.
 - Journal intents persisted before F5 commit and F8 delete; crash recovery reconciles completed commits/cleanups and restores source backups when needed; never starts a new delete automatically.
 - Per-job `manifest.json` + `manifest.csv` reports; real cwebp EXIF/XMP and ffmpeg 10-bit HDR HEVC capability self-tests.
+- F8 re-verifies the persisted metadata-check record plus source/output digests and re-hashes both files before deleting. `retry-cleanup` retries only CLEANUP_FAILED items of an uncancelled PARTIAL job without re-encoding.
 - Per-root `file-fp.db` feature catalog, read-only exact/image/video duplicate candidate analysis, JSON/CSV export, and a Duplicates tab.
 - Exclusive cross-process job lock (fcntl / msvcrt); bounded analysis, per-task file concurrency and multi-job `run-jobs --parallel`.
 - PyInstaller build script; macOS arm64 one-file `.app` built and smoke-tested, including a full prepare → convert → report run.
@@ -18,7 +19,7 @@ Python cross-platform main implementation.
 
 ### Tests
 
-- **102 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).
+- **104 Python tests** (core policy/path/metadata port, adapters, store, engine, interruption/pause, recovery, duplicates, web API/CLI, tool self-tests; includes F8 digest/metadata-check gates).
 
 ## 0.2.2 — 2026-12-27
 

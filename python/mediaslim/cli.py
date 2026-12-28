@@ -7,7 +7,7 @@ import os
 import sys
 
 from .app_paths import resolve_data_paths
-from .engine import create_and_prepare, run_job, run_jobs
+from .engine import create_and_prepare, retry_cleanup, run_job, run_jobs
 from .platforms import create_filesystem
 from .store import JobStore
 from .tools import discover_tools, tool_versions
@@ -141,6 +141,17 @@ def cmd_run_jobs(args) -> int:
                 c = r.get("counts", {})
                 print(f"{r['jobId']}  {r.get('status')}  转换 {c.get('converted', 0)} / 清理 {c.get('cleaned', 0)} / 跳过 {c.get('skipped', 0)} / 失败 {c.get('failed', 0)}")
     return 0 if all(r.get("status") == "COMPLETED" for r in results) else 1
+
+
+def cmd_retry_cleanup(args) -> int:
+    store, fs, tools = _store(args)
+    try:
+        job = retry_cleanup(store, fs, tools, args.job_id)
+    except Exception as exc:
+        print(f"重试清理失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"任务 {job['id']} → {job['status']}")
+    return 0 if job["status"] == "COMPLETED" else 1
 
 
 def cmd_jobs(args) -> int:
@@ -294,6 +305,10 @@ def build_parser() -> argparse.ArgumentParser:
     rj.add_argument("--parallel", type=int, default=2)
     rj.add_argument("--json", action="store_true")
     rj.set_defaults(func=cmd_run_jobs)
+
+    rc = sub.add_parser("retry-cleanup", help="只重试 PARTIAL 任务中 CLEANUP_FAILED 的 F8 清理，不重编码")
+    rc.add_argument("job_id")
+    rc.set_defaults(func=cmd_retry_cleanup)
 
     js = sub.add_parser("jobs", help="列出任务")
     js.add_argument("--json", action="store_true")

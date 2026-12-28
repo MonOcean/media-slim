@@ -328,6 +328,8 @@ def _cleanup_file(store: JobStore, fs, job: dict, item: dict) -> None:
         st = fs.entry(target)
         if st.is_dir:
             raise ValueError("清理目标不是文件，拒绝删除")
+        if st.is_symlink or st.is_reparse or fs.is_link_or_reparse(st):
+            raise ValueError("清理目标是符号链接 / reparse 点，拒绝删除")
         if st.size != int(item["source_size"]) or st.mtime_ns != int(item["source_mtime_ns"]):
             raise ValueError("源文件在预检后发生变化，拒绝删除")
         if not fs.exists(item["final_output_path"]):
@@ -431,6 +433,9 @@ def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict) ->
     temp = path_policy.create_temp_path(original, uuid.uuid4())
     try:
         st = fs.entry(original)
+        if st.is_symlink or st.is_reparse:
+            _fail_item(store, item, ErrorCodes.SOURCE_CHANGED, "源文件已变为符号链接 / reparse 点，保留原件")
+            return
         if st.size != int(item["source_size"]) or st.mtime_ns != int(item["source_mtime_ns"]):
             _fail_item(store, item, ErrorCodes.SOURCE_CHANGED, "源文件在预检后发生变化，保留原件")
             return
@@ -704,3 +709,41 @@ def run_jobs(store: JobStore, fs, tools: ToolSet, job_ids: list[str], parallel: 
             for jid, result in pool.map(one, valid):
                 results[jid] = result
     return [results[jid] for jid in ids]
+
+
+def retry_cleanup(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
+    """Old CLI semantics: only CLEANUP_FAILED items of an uncancelled PARTIAL job.
+
+    No re-encoding happens. F8 re-verifies every precondition for each retried item.
+    """
+    with acquire_job_lock(store.db_path, job_id):
+        job = store.get_job(job_id)
+        if job is None:
+            raise ValueError(f"任务不存在：{job_id}")
+        if job["status"] != "PARTIAL" or normalize_cleanup(job["cleanup"]) == "keep":
+            raise ValueError("只有未取消且使用清理策略的 PARTIAL 任务才允许重试清理")
+        failed = [i for i in store.get_items(job_id) if i["state"] == FileState.CLEANUP_FAILED.value]
+        if not failed:
+            return job
+        for it in failed:
+            store.update_item(it["id"], state=FileState.CLEANUP_PENDING.value,
+                              error_code=None, error_message=None)
+        store.update_job(job_id, status="CLEANING", finished_at=None, error_message=None)
+        job = store.get_job(job_id)
+        for it in store.get_items(job_id):
+            if it["state"] == FileState.CLEANUP_PENDING.value:
+                _cleanup_file(store, fs, job, it)
+        states = []
+        for it in store.get_items(job_id):
+            try:
+                states.append(FileState(it["state"]))
+            except ValueError:
+                pass
+        terminal = determine_terminal(states, False, True)
+        if terminal is None:
+            store.update_job(job_id, status="FAILED", finished_at=utcnow(),
+                             error_message="清理重试后没有可判定的终态")
+        else:
+            store.update_job(job_id, status=terminal.value, finished_at=utcnow())
+        _write_report_safely(store, job_id)
+        return store.get_job(job_id)
