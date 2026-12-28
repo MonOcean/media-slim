@@ -88,6 +88,16 @@ CREATE TABLE IF NOT EXISTS journal (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_journal_state ON journal(state);
+CREATE TABLE IF NOT EXISTS metadata_checks (
+    item_id INTEGER PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+    required_fields_json TEXT NOT NULL DEFAULT '[]',
+    missing_fields_json TEXT NOT NULL DEFAULT '[]',
+    changed_fields_json TEXT NOT NULL DEFAULT '[]',
+    passed INTEGER NOT NULL,
+    source_digest TEXT,
+    output_digest TEXT,
+    checked_at TEXT NOT NULL
+);
 INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version','python-1');
 INSERT OR IGNORE INTO meta(key,value) VALUES('app_id','mediaslim');
 """
@@ -271,3 +281,28 @@ class JobStore:
 
     def get_journals(self) -> list[dict]:
         return _rows(self._conn().execute("SELECT * FROM journal ORDER BY item_id").fetchall())
+
+    def save_metadata_check(self, item_id: int, *, passed: bool, required_fields: list | None = None,
+                            missing_fields: list | None = None, changed_fields: list | None = None,
+                            source_digest: str | None = None, output_digest: str | None = None) -> None:
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO metadata_checks(item_id,required_fields_json,missing_fields_json,"
+                "changed_fields_json,passed,source_digest,output_digest,checked_at) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(item_id) DO UPDATE SET "
+                "required_fields_json=excluded.required_fields_json,"
+                "missing_fields_json=excluded.missing_fields_json,"
+                "changed_fields_json=excluded.changed_fields_json,passed=excluded.passed,"
+                "source_digest=excluded.source_digest,output_digest=excluded.output_digest,"
+                "checked_at=excluded.checked_at",
+                (item_id, json.dumps(required_fields or [], ensure_ascii=False),
+                 json.dumps(missing_fields or [], ensure_ascii=False),
+                 json.dumps(changed_fields or [], ensure_ascii=False),
+                 1 if passed else 0, source_digest, output_digest, utcnow()),
+            )
+
+    def get_metadata_check(self, item_id: int) -> dict | None:
+        r = self._conn().execute(
+            "SELECT * FROM metadata_checks WHERE item_id=?", (item_id,)
+        ).fetchone()
+        return dict(r) if r else None

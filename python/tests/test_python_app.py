@@ -384,3 +384,106 @@ def test_low_gain_is_skipped_and_original_is_kept(tmp_path):
     assert item["state"] == "SKIPPED" and item["error_code"] == "LOW_GAIN"
     assert photo.exists() and not (source / "photo.webp").exists()
     assert out["status"] == "COMPLETED"
+
+
+def test_f8_rejects_tampered_output_without_deleting_source(tmp_path):
+    tools = _tools_or_skip()
+    from mediaslim.engine import _cleanup_file
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    check = store.get_metadata_check(item["id"])
+    assert check and check["passed"] == 1 and check["output_digest"] == item["output_digest"]
+    final = source / "photo.webp"
+    data = bytearray(final.read_bytes())
+    data[-1] ^= 0xFF
+    final.write_bytes(data)
+    _cleanup_file(store, fs, store.get_job(job["id"]), store.get_item(item["id"]))
+    after = store.get_item(item["id"])
+    assert after["state"] == "CLEANUP_FAILED"
+    assert "摘要" in (after["error_message"] or "")
+    assert (source / "photo.jpg").exists(), "F8 digest gate must preserve the source"
+    assert final.exists()
+    assert store.get_journals() == []
+
+
+def test_f8_requires_persisted_passed_metadata_check(tmp_path):
+    tools = _tools_or_skip()
+    from mediaslim.engine import _cleanup_file
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    store.execute("DELETE FROM metadata_checks WHERE item_id=?", (item["id"],))
+    _cleanup_file(store, fs, store.get_job(job["id"]), store.get_item(item["id"]))
+    after = store.get_item(item["id"])
+    assert after["state"] == "CLEANUP_FAILED"
+    assert "元数据复核记录" in (after["error_message"] or "")
+    assert (source / "photo.jpg").exists()
+
+
+def test_on_commit_cleanup_uses_fresh_item_state_and_cleans(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="oncommit",
+                             preset="recommended", adaptive=True, extract=False, concurrency=1)
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "CLEANED"
+    assert item["released_bytes"] == item["source_size"]
+    assert not (source / "photo.jpg").exists()
+    assert (source / "photo.webp").exists()
+
+
+def test_video_after_cleanup_deletes_only_backup_keeps_final_hevc(tmp_path):
+    tools = _tools_or_skip()
+    if "libx265" not in (subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True
+    ).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    import hashlib
+    source = tmp_path / "src"
+    source.mkdir()
+    clip = source / "clip.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=320x240:rate=25", "-f", "lavfi", "-i",
+         "sine=frequency=440:sample_rate=44100", "-t", "1", "-c:v", "libx264",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+    original_digest = hashlib.sha256(clip.read_bytes()).hexdigest()
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="after",
+                             preset="custom", baseline=35, adaptive=False, extract=False, concurrency=1)
+    pre = json.loads(job["preflight_json"])
+    if not pre["passed"]:
+        pytest.skip("preflight did not pass in this environment: " + "; ".join(pre["reasons"]))
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    if item["error_code"] in ("ENCODE_FAILED", "LOW_GAIN"):
+        pytest.skip("fixture did not produce a gain: " + str(item["error_code"]))
+    assert out["status"] == "COMPLETED", item["error_message"]
+    assert item["state"] == "CLEANED"
+    assert not (source / "clip.orig.mp4").exists()
+    assert clip.exists() and hashlib.sha256(clip.read_bytes()).hexdigest() != original_digest
+    assert item["released_bytes"] == item["source_size"]

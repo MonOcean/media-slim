@@ -336,6 +336,17 @@ def _cleanup_file(store: JobStore, fs, job: dict, item: dict) -> None:
             final_st = fs.entry(item["final_output_path"])
             if final_st.size != int(item["output_size"]):
                 raise ValueError("最终输出大小与提交记录不一致，拒绝清理")
+        check = store.get_metadata_check(item["id"])
+        if not check or not int(check["passed"]):
+            raise ValueError("缺少通过的元数据复核记录，拒绝清理")
+        if not item.get("output_digest") or check.get("output_digest") != item.get("output_digest"):
+            raise ValueError("元数据复核记录的输出摘要与提交记录不一致，拒绝清理")
+        if not item.get("source_digest") or check.get("source_digest") != item.get("source_digest"):
+            raise ValueError("元数据复核记录的源摘要与源快照不一致，拒绝清理")
+        if _sha256_file(item["final_output_path"]) != item["output_digest"]:
+            raise ValueError("最终输出内容摘要与提交记录不一致，拒绝清理")
+        if _sha256_file(target) != item["source_digest"]:
+            raise ValueError("清理目标内容摘要与源快照不一致，拒绝删除")
         # F8 intent: persisted before the destructive syscall. Recovery can distinguish
         # "target missing because deleted" from "cleanup never started".
         store.save_journal(
@@ -406,6 +417,9 @@ def _commit_temp_output(store: JobStore, fs, item: dict, temp: str,
         fs.rename_no_replace(temp, final)
     store.update_item(item["id"], state=FileState.COMMITTED.value,
                       output_size=out_size, output_digest=out_digest)
+    item["state"] = FileState.COMMITTED.value
+    item["output_size"] = out_size
+    item["output_digest"] = out_digest
     store.clear_journal(item["id"])
 
 
@@ -420,8 +434,9 @@ def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict) ->
         if st.size != int(item["source_size"]) or st.mtime_ns != int(item["source_mtime_ns"]):
             _fail_item(store, item, ErrorCodes.SOURCE_CHANGED, "源文件在预检后发生变化，保留原件")
             return
-        store.update_item(item["id"], state=FileState.ENCODING.value,
-                          source_digest=_sha256_file(original))
+        source_digest = _sha256_file(original)
+        item["source_digest"] = source_digest
+        store.update_item(item["id"], state=FileState.ENCODING.value, source_digest=source_digest)
         if mode == "image":
             _convert_image(store, fs, tools, job, item, temp)
         else:
@@ -466,10 +481,13 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
         _fail_item(store, item, ErrorCodes.OUTPUT_MISMATCH, "输出尺寸与源图不一致")
         return
     out_size = fs.entry(temp).size
+    out_digest = _sha256_file(temp)
+    store.save_metadata_check(item["id"], passed=True, missing_fields=list(cmp.missing_fields),
+                              changed_fields=list(cmp.changed_fields),
+                              source_digest=item.get("source_digest"), output_digest=out_digest)
     if not meets_low_gain_threshold(MediaMode.IMAGE, source_size, out_size):
         _skip_item(store, item, ErrorCodes.LOW_GAIN, "图片节省不足 15%，跳过并保留源文件")
         return
-    out_digest = _sha256_file(temp)
     if fs.exists(final):
         _fail_item(store, item, ErrorCodes.TARGET_EXISTS, "提交时目标输出已存在；不覆盖")
         return
@@ -532,10 +550,13 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
         _fail_item(store, item, ErrorCodes.METADATA_MISMATCH, "视频元数据校验失败：" + cmp.summary[:300])
         return
     out_size = fs.entry(temp).size
+    out_digest = _sha256_file(temp)
+    store.save_metadata_check(item["id"], passed=True, missing_fields=list(cmp.missing_fields),
+                              changed_fields=list(cmp.changed_fields),
+                              source_digest=item.get("source_digest"), output_digest=out_digest)
     if not meets_low_gain_threshold(MediaMode.VIDEO, source_size, out_size):
         _skip_item(store, item, ErrorCodes.LOW_GAIN, "视频节省不足 20%，跳过并保留源文件")
         return
-    out_digest = _sha256_file(temp)
     store.update_item(item["id"], state=FileState.COMMITTING.value, output_size=out_size,
                       output_digest=out_digest)
     _commit_temp_output(store, fs, item, temp, out_size, out_digest)
