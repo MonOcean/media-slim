@@ -39,8 +39,6 @@ jobs:
         include:
           - os: ubuntu-22.04
             platform: linux-x64
-          - os: macos-15-intel
-            platform: macos
           - os: windows-latest
             platform: windows-x64
     steps:
@@ -71,17 +69,6 @@ jobs:
           binary="$(find artifacts -maxdepth 2 -type f -name MediaSlim | head -n 1)"
           test -n "$binary"
           tar -czf "release/MediaSlim-${version}-linux-x64.tar.gz" -C "$(dirname "$binary")" MediaSlim
-
-      - name: Package macOS archive
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          version="${GITHUB_REF_NAME#v}"
-          app="$(find artifacts -maxdepth 3 -type d -name 'MediaSlim.app' | head -n 1)"
-          test -n "$app"
-          arch="$(uname -m)"
-          ditto -c -k --sequesterRsrc --keepParent "$app" "release/MediaSlim-${version}-macos-${arch}.zip"
 
       - name: Package Windows portable ZIP with tools
         if: runner.os == 'Windows'

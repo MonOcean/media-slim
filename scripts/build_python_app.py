@@ -54,7 +54,9 @@ def main() -> int:
         "--noconfirm",
         "--name", args.name,
         "--onefile" if not args.onedir else "--onedir",
-        "--console" if args.console else "--windowed",
+        # PyInstaller's --windowed flag is only meaningful on Windows/macOS. Linux
+        # console builds are also easier to debug (they still auto-open the UI).
+        "--console" if (args.console or sys.platform.startswith("linux")) else "--windowed",
         "--paths", str(root),
         "--collect-submodules", "mediaslim",
         "--add-data", f"{root / 'mediaslim' / 'web' / 'templates'}{os.pathsep}mediaslim/web/templates",
