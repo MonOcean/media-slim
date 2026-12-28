@@ -182,6 +182,45 @@ def cmd_recover(args) -> int:
     return 0
 
 
+def cmd_extract(args) -> int:
+    paths = resolve_data_paths(args.data_dir)
+    fs = create_filesystem()
+    tools = discover_tools()
+    from .features import extract_features
+    try:
+        summary = extract_features(fs, tools, args.root, args.mode)
+    except Exception as exc:
+        print(f"特征提取失败：{exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        import dataclasses
+        _json(dataclasses.asdict(summary))
+    else:
+        print(f"已扫描 {summary.files_seen} 个文件；计算 {summary.computed}；未变 {summary.unchanged}；失败 {summary.failed}")
+        for e in summary.errors[:10]:
+            print("  " + e)
+    return 0 if summary.failed == 0 else 1
+
+
+def cmd_duplicates(args) -> int:
+    from .features import DuplicateOptions, analyze_duplicates, write_duplicate_report
+    try:
+        opts = DuplicateOptions(hamming_threshold=args.threshold,
+                                video_duration_tolerance=args.duration_tolerance)
+        report = analyze_duplicates(args.root, opts)
+        if args.out:
+            write_duplicate_report(report, args.out)
+    except Exception as exc:
+        print(f"重复分析失败：{exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        _json(report)
+    else:
+        print(f"完全重复组：{len(report['exactGroups'])}；图片相似候选：{len(report['imageSimilar'])}；视频相似候选：{len(report['videoSimilar'])}")
+        print("只读分析，不删除任何文件。")
+    return 0
+
+
 def cmd_ui(args) -> int:
     from .web.server import serve
     serve(resolve_data_paths(args.data_dir), open_browser=not args.no_browser, port=args.port or None)
@@ -249,6 +288,20 @@ def build_parser() -> argparse.ArgumentParser:
     rec = sub.add_parser("recover", help="对账崩溃后的 journal / 中断任务")
     rec.add_argument("--json", action="store_true")
     rec.set_defaults(func=cmd_recover)
+
+    ex = sub.add_parser("extract", help="计算并写入 <root>/file-fp.db 特征库")
+    ex.add_argument("root")
+    ex.add_argument("--mode", choices=["image", "video", "both"], default="both")
+    ex.add_argument("--json", action="store_true")
+    ex.set_defaults(func=cmd_extract)
+
+    du = sub.add_parser("duplicates", help="只读重复/相似候选分析")
+    du.add_argument("root")
+    du.add_argument("--threshold", type=int, default=8)
+    du.add_argument("--duration-tolerance", type=float, default=0.10)
+    du.add_argument("--out", default="")
+    du.add_argument("--json", action="store_true")
+    du.set_defaults(func=cmd_duplicates)
 
     ui = sub.add_parser("ui", help="打开本地图形界面")
     ui.add_argument("--port", type=int, default=0)

@@ -104,6 +104,14 @@
     $$("#modeGroup .seg").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
     $$("#presetGroup .preset-btn").forEach((b) => b.addEventListener("click", () => setPreset(b.dataset.preset)));
     $$("#cleanupGroup .cleanup-option input").forEach((i) => i.addEventListener("change", () => invalidatePrepared()));
+    $("#dupPick").addEventListener("click", async () => {
+      try {
+        const r = await fetchJSON("/api/pick-folder");
+        if (r.path) $("#dupRoot").value = r.path;
+      } catch (err) { toast(err.message); }
+    });
+    $("#dupExtract").addEventListener("click", () => extractDupFeatures());
+    $("#dupAnalyze").addEventListener("click", () => analyzeDup());
 
     // Delegated job row clicks + action buttons.
     document.addEventListener("click", async (event) => {
@@ -418,6 +426,78 @@
     } catch (_) { /* the page still works with the last snapshot */ }
   }
 
+  function dupEmpty(text) {
+    return '<div class="empty-state"><b>还没有分析结果</b>' + esc(text) + '</div>';
+  }
+
+  async function extractDupFeatures() {
+    const root = $("#dupRoot").value.trim();
+    if (!root) { toast("请先选择要分析的目录"); return; }
+    const btn = $("#dupExtract");
+    if (btn.disabled) return;
+    btn.disabled = true; const old = btn.textContent; btn.textContent = "提取中…";
+    $("#dupStatus").textContent = "正在计算 MD5 / pHash / 代表帧并写入 file-fp.db…";
+    try {
+      const r = await postJSON("/api/features/extract", { root_path: root, mode: "both" });
+      $("#dupStatus").textContent = "特征库已更新：扫描 " + r.filesSeen + "，计算 " + r.computed + "，未变 " + r.unchanged + "，失败 " + r.failed;
+      if (r.errors && r.errors.length) toast("有 " + r.failed + " 个文件特征提取失败：" + r.errors[0]);
+      await analyzeDup();
+    } catch (err) {
+      $("#dupStatus").textContent = err.message;
+      toast(err.message);
+    } finally { btn.disabled = false; btn.textContent = old; }
+  }
+
+  async function analyzeDup() {
+    const root = $("#dupRoot").value.trim();
+    if (!root) { toast("请先选择要分析的目录"); return; }
+    const btn = $("#dupAnalyze");
+    if (btn.disabled) return;
+    btn.disabled = true; const old = btn.textContent; btn.textContent = "分析中…";
+    $("#dupStatus").textContent = "正在只读分析已有特征库…";
+    try {
+      const th = Number($("#dupThreshold").value || 8);
+      const r = await fetchJSON("/api/duplicates?root_path=" + encodeURIComponent(root) + "&threshold=" + encodeURIComponent(th));
+      $("#dupStatus").textContent = "特征库 " + (r.activeRows || 0) + " 条，已提取 " + (r.extractedOk || 0) + "，缺失 " + (r.missingFeatures || 0);
+      renderDuplicateReport(r);
+    } catch (err) {
+      $("#dupStatus").textContent = err.message;
+      $("#duplicatesBody").innerHTML = dupEmpty(err.message + "。如果还没有特征库，请先点“提取 / 更新特征”。");
+    } finally { btn.disabled = false; btn.textContent = old; }
+  }
+
+  function renderDuplicateReport(r) {
+    const groups = r.exactGroups || [], imgs = r.imageSimilar || [], vids = r.videoSimilar || [];
+    let html = '<div class="duplicates-results">';
+    html += '<div class="dup-summary"><span class="pill soft">只读 · 候选</span>' +
+      '<span class="pill soft">完全重复 ' + groups.length + ' 组</span>' +
+      '<span class="pill soft">图片相似 ' + imgs.length + ' 对</span>' +
+      '<span class="pill soft">视频相似 ' + vids.length + ' 对</span></div>';
+    if (r.needsReconciliation) html += '<div class="panel-box"><p>另有 ' + r.needsReconciliation + ' 条待对账特征，已从候选中排除。</p></div>';
+    if (groups.length) {
+      html += '<div class="dup-group"><div class="dup-group-head"><h3>完全重复</h3><span>MD5 + 大小相同</span></div>';
+      html += groups.map((g) => '<div style="padding:8px 0;border-top:1px solid #eef3ef"><div class="job-meta">' + g.count + ' 个文件 · 可回收 ' + esc(fmtBytes(g.reclaimableBytes)) + ' · ' + esc(g.contentMd5) + '</div><ul class="dup-file-list">' + g.files.map((f) => '<li>' + esc(f.fullPath) + '</li>').join('') + '</ul></div>').join('');
+      html += '</div>';
+    }
+    if (imgs.length) {
+      html += '<div class="dup-group"><div class="dup-group-head"><h3>图片相似候选</h3><span>pHash 距离 ≤ ' + esc((r.thresholds || {}).hammingThreshold) + '</span></div>';
+      html += imgs.slice(0, 100).map((p) => '<div class="dup-pair"><div class="dup-pair-paths"><b>' + esc(p.a.fullPath) + '</b><br>' + esc(p.b.fullPath) + '</div><div class="dup-pair-metric"><strong>Hamming ' + p.hammingDistance + '</strong>宽高比差 ' + p.aspectRatioDifference + '</div></div>').join('');
+      if (imgs.length > 100) html += '<p class="hint">仅显示前 100 对，共 ' + imgs.length + ' 对。</p>';
+      html += '</div>';
+    }
+    if (vids.length) {
+      html += '<div class="dup-group"><div class="dup-group-head"><h3>视频相似候选</h3><span>时长 ±10% · 至少 3 帧匹配</span></div>';
+      html += vids.slice(0, 100).map((p) => '<div class="dup-pair"><div class="dup-pair-paths"><b>' + esc(p.a.fullPath) + '</b><br>' + esc(p.b.fullPath) + '</div><div class="dup-pair-metric"><strong>' + p.matchedKeyframes + ' / ' + p.comparedFrames + ' 帧</strong>时长差 ' + p.durationDifferenceRatio + '</div></div>').join('');
+      if (vids.length > 100) html += '<p class="hint">仅显示前 100 对，共 ' + vids.length + ' 对。</p>';
+      html += '</div>';
+    }
+    if (!groups.length && !imgs.length && !vids.length) {
+      html += '<div class="empty-state"><b>没有发现重复或相似候选</b>这不代表文件一定唯一，只是当前特征库与阈值下没有命中。</div>';
+    }
+    html += '<div class="panel-box"><p>以上都只是候选。MediaSlim 的重复分析只读，不提供删除入口，也不会修改任何媒体文件。</p></div></div>';
+    $("#duplicatesBody").innerHTML = html;
+  }
+
   async function selectJob(id) {
     try {
       const d = await fetchJSON("/api/jobs/" + encodeURIComponent(id));
@@ -462,6 +542,12 @@
     $$(".view").forEach((el) => { el.hidden = el.id !== "view-" + view; });
     if (view === "new") renderPreflight();
     if (view === "history") renderHistory();
+    if (view === "duplicates") {
+      if (!$("#duplicatesBody").innerHTML.trim()) {
+        $("#duplicatesBody").innerHTML = dupEmpty("选择目录，先提取特征，再分析重复。");
+      }
+      if (!$("#dupRoot").value.trim()) $("#dupRoot").value = $("#rootPath").value.trim();
+    }
     if (view === "active") {
       if (S.activeJobId) {
         if (!S.detail || S.detail.job.id !== S.activeJobId) selectJob(S.activeJobId);

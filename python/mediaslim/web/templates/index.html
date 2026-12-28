@@ -24,6 +24,7 @@
     <button class="nav-btn is-active" data-view="new" type="button">新建任务</button>
     <button class="nav-btn" data-view="active" type="button">当前任务<span class="active-dot" id="activeDot" hidden></span></button>
     <button class="nav-btn" data-view="history" type="button">历史</button>
+    <button class="nav-btn" data-view="duplicates" type="button">重复分析</button>
   </nav>
   <div class="tool-chip is-loading" id="toolChip">正在检查工具…</div>
 </header>
@@ -170,6 +171,35 @@
       <button class="btn quiet" id="refreshHistory" type="button">刷新</button>
     </div>
     <div id="historyBody"></div>
+  </section>
+
+  <section id="view-duplicates" class="view" hidden>
+    <div class="section-head wide">
+      <div>
+        <p class="panel-kicker">DUPLICATES</p>
+        <h2>重复分析</h2>
+      </div>
+    </div>
+    <div class="card">
+      <p class="soft-copy" style="margin-top:0">只读分析，只给出“候选”，<strong>不提供删除入口</strong>。特征写在目录内的 <code>file-fp.db</code>；分析不会创建特征库，也不会修改媒体。</p>
+      <div class="field">
+        <label class="field-label" for="dupRoot">分析目录</label>
+        <div class="path-row">
+          <input id="dupRoot" class="text-input path-input" type="text" spellcheck="false" autocomplete="off" placeholder="选择有 file-fp.db 的目录">
+          <button id="dupPick" class="btn quiet" type="button">选择文件夹</button>
+        </div>
+      </div>
+      <div class="dup-actions">
+        <label class="mini-field threshold-field">pHash 阈值
+          <input id="dupThreshold" class="text-input number-input" type="number" min="0" max="64" value="8">
+        </label>
+        <button id="dupExtract" class="btn quiet" type="button">提取 / 更新特征</button>
+        <button id="dupAnalyze" class="btn primary" type="button">分析重复</button>
+        <span id="dupStatus" class="hint"></span>
+      </div>
+      <p class="hint">完全重复按 MD5 + 大小；图片候选按 pHash（≤ 阈值）、宽高比、最小分辨率与信息量过滤；视频候选按时长 ±10% 且至少 3 帧匹配。同 lineage 与待对账项会被排除。</p>
+    </div>
+    <div id="duplicatesBody"></div>
   </section>
 </main>
 

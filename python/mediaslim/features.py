@@ -1,0 +1,659 @@
+"""Read-only duplicate analysis over a per-root ``file-fp.db``.
+
+This is a focused Python port of the existing feature/duplicate design:
+* exact duplicates by content MD5 + size
+* image candidates by 64-bit DCT pHash (+ aspect/min-resolution/low-info filters)
+* video candidates by duration + ≥3 matching representative-frame pHashes
+* same-lineage and unreconciled rows are excluded
+* analysis never creates the database and never modifies media
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import os
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Iterable
+
+from . import mediaprobe
+from .core import path_policy
+from .core.quality import display_dimensions
+from .platforms import create_filesystem
+from .scanner import scan_tree
+from .store import utcnow
+from .tools import ToolSet, run_tool
+
+
+PHASH_ALGO = "mediaslim-phash-dct-v1"
+KEYFRAME_ALGO = "mediaslim-keyframe-v1"
+APP_ID = "mediaslim-file-fp"
+
+
+class FeatureStoreError(RuntimeError):
+    pass
+
+
+@dataclass
+class DuplicateOptions:
+    hamming_threshold: int = 8
+    max_aspect_ratio_difference: float = 0.05
+    min_image_resolution: int = 64
+    video_duration_tolerance: float = 0.10
+    min_video_frame_matches: int = 3
+    include_exact_duplicates: bool = True
+    include_image_similar: bool = True
+    include_video_similar: bool = True
+
+    def as_dict(self) -> dict:
+        return {
+            "hammingThreshold": self.hamming_threshold,
+            "maxAspectRatioDifference": self.max_aspect_ratio_difference,
+            "minImageResolution": self.min_image_resolution,
+            "videoDurationTolerance": self.video_duration_tolerance,
+            "minVideoFrameMatches": self.min_video_frame_matches,
+            "includeExactDuplicates": self.include_exact_duplicates,
+            "includeImageSimilar": self.include_image_similar,
+            "includeVideoSimilar": self.include_video_similar,
+        }
+
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS catalog (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    full_path TEXT NOT NULL,
+    content_md5 TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    media_type TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'active',
+    feature_state TEXT NOT NULL DEFAULT 'missing',
+    feature_origin TEXT NOT NULL DEFAULT 'computed',
+    lineage_id TEXT,
+    needs_reconciliation INTEGER NOT NULL DEFAULT 0,
+    low_information INTEGER NOT NULL DEFAULT 0,
+    width INTEGER,
+    height INTEGER,
+    phash TEXT,
+    duration_ms INTEGER,
+    keyframe_count INTEGER,
+    algo_version TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_catalog_path ON catalog(full_path, state);
+CREATE TABLE IF NOT EXISTS video_keyframes (
+    file_id INTEGER NOT NULL REFERENCES catalog(id) ON DELETE CASCADE,
+    seq INTEGER NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    phash TEXT NOT NULL,
+    scene_score REAL NOT NULL DEFAULT 0,
+    low_information INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (file_id, seq)
+);
+INSERT OR IGNORE INTO meta(key,value) VALUES('app_id','mediaslim-file-fp');
+INSERT OR IGNORE INTO meta(key,value) VALUES('schema_version','python-1');
+INSERT OR IGNORE INTO meta(key,value) VALUES('phash_algo_version','mediaslim-phash-dct-v1');
+INSERT OR IGNORE INTO meta(key,value) VALUES('keyframe_algo_version','mediaslim-keyframe-v1');
+"""
+
+
+class FingerprintStore:
+    """Small SQLite feature catalog. Caller decides read-only vs owner."""
+
+    def __init__(self, path: str, read_only: bool = False):
+        self.path = path
+        self.read_only = read_only
+        if not read_only:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            self._conn = sqlite3.connect(path, timeout=5.0)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn.execute("PRAGMA synchronous=FULL")
+            self._conn.execute("PRAGMA journal_mode=DELETE")
+            if self._existing_non_our_db():
+                self._conn.close()
+                raise FeatureStoreError("file-fp.db 不是 MediaSlim 特征库，拒绝覆盖")
+            self._conn.executescript(_SCHEMA)
+            self._conn.commit()
+        else:
+            from pathlib import Path
+            uri = Path(os.path.abspath(path)).as_uri() + "?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA query_only=ON")
+            self._conn.execute("PRAGMA busy_timeout=5000")
+
+    def _existing_non_our_db(self) -> bool:
+        try:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key='app_id'"
+            ).fetchone()
+            return row is not None and row[0] != APP_ID
+        except sqlite3.Error:
+            try:
+                tables = {r[0] for r in self._conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )}
+                return bool(tables) and "meta" not in tables
+            except sqlite3.Error:
+                return True
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def is_initialized(self) -> bool:
+        try:
+            row = self._conn.execute("SELECT value FROM meta WHERE key='app_id'").fetchone()
+            return row is not None and row[0] == APP_ID
+        except sqlite3.Error:
+            return False
+
+    def meta(self) -> dict[str, str]:
+        return {r[0]: r[1] for r in self._conn.execute("SELECT key,value FROM meta")}
+
+    def set_meta(self, **values) -> None:
+        with self._conn:
+            for k, v in values.items():
+                self._conn.execute(
+                    "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (k, str(v)),
+                )
+
+    def find_current(self, full_path: str, content_md5: str) -> dict | None:
+        r = self._conn.execute(
+            "SELECT * FROM catalog WHERE full_path=? AND content_md5=? AND state='active' "
+            "ORDER BY id DESC LIMIT 1", (full_path, content_md5)
+        ).fetchone()
+        return dict(r) if r else None
+
+    def supersede_path(self, full_path: str) -> None:
+        with self._conn:
+            self._conn.execute("UPDATE catalog SET state='superseded' WHERE full_path=? AND state='active'", (full_path,))
+
+    def add_snapshot(self, row: dict) -> int:
+        fields = ["full_path", "content_md5", "size", "mtime_ns", "media_type", "state",
+                  "feature_state", "feature_origin", "lineage_id", "needs_reconciliation",
+                  "low_information", "width", "height", "phash", "duration_ms",
+                  "keyframe_count", "algo_version", "updated_at"]
+        vals = [row.get(k) for k in fields]
+        with self._conn:
+            cur = self._conn.execute(
+                "INSERT INTO catalog(" + ",".join(fields) + ") VALUES(" + ",".join("?" for _ in fields) + ")",
+                vals,
+            )
+            return int(cur.lastrowid)
+
+    def set_keyframes(self, file_id: int, frames: Iterable[dict]) -> None:
+        with self._conn:
+            self._conn.execute("DELETE FROM video_keyframes WHERE file_id=?", (file_id,))
+            for i, f in enumerate(frames):
+                self._conn.execute(
+                    "INSERT INTO video_keyframes(file_id,seq,timestamp_ms,phash,scene_score,low_information) "
+                    "VALUES(?,?,?,?,?,?)",
+                    (file_id, i, int(f.get("timestamp_ms", i * 1000)), f.get("phash", "0" * 16),
+                     float(f.get("scene_score", 0.5)), int(bool(f.get("low_information", False)))),
+                )
+
+    def get_active_rows(self) -> list[dict]:
+        return [dict(r) for r in self._conn.execute(
+            "SELECT * FROM catalog WHERE state='active' ORDER BY id"
+        )]
+
+    def get_keyframes(self, file_id: int) -> list[dict]:
+        return [dict(r) for r in self._conn.execute(
+            "SELECT * FROM video_keyframes WHERE file_id=? ORDER BY seq", (file_id,)
+        )]
+
+    def coverage(self) -> dict:
+        rows = self._conn.execute(
+            "SELECT COUNT(*) AS n, SUM(CASE WHEN feature_state='ok' THEN 1 ELSE 0 END) AS ok, "
+            "SUM(needs_reconciliation) AS nr FROM catalog WHERE state='active'"
+        ).fetchone()
+        return {"active_rows": int(rows["n"] or 0), "extracted_ok": int(rows["ok"] or 0),
+                "missing_features": int((rows["n"] or 0) - (rows["ok"] or 0)),
+                "needs_reconciliation": int(rows["nr"] or 0)}
+
+
+def db_path_for_root(root: str) -> str:
+    return os.path.join(os.path.abspath(root), "file-fp.db")
+
+
+# ---------------------------------------------------------------------------
+# Feature computation
+# ---------------------------------------------------------------------------
+
+_COS: list[list[float]] | None = None
+
+
+def _cos_table():
+    global _COS
+    if _COS is None:
+        size = 32
+        _COS = [[(math.sqrt(1.0 / size) if u == 0 else math.sqrt(2.0 / size)) *
+                 math.cos((2 * x + 1) * u * math.pi / (2.0 * size))
+                 for x in range(size)] for u in range(size)]
+    return _COS
+
+
+def is_low_information(gray: bytes) -> bool:
+    if not gray:
+        return True
+    n = len(gray)
+    mean = sum(gray) / n
+    var = sum(p * p for p in gray) / n - mean * mean
+    return math.sqrt(max(0.0, var)) < 4.0 or (max(gray) - min(gray)) < 16
+
+
+def phash_64(gray: bytes) -> int:
+    """64-bit DCT pHash from exactly 32×32 grayscale bytes."""
+    if len(gray) != 32 * 32:
+        raise ValueError(f"expected 32x32 grayscale, got {len(gray)}")
+    cos = _cos_table()
+    tmp = [[0.0] * 8 for _ in range(32)]
+    for y in range(32):
+        row = gray[y * 32:(y + 1) * 32]
+        for u in range(8):
+            cu = cos[u]
+            tmp[y][u] = sum(row[x] * cu[x] for x in range(32))
+    coeff = []
+    for v in range(8):
+        cv = cos[v]
+        for u in range(8):
+            coeff.append(sum(tmp[y][u] * cv[y] for y in range(32)))
+    ordered = sorted(coeff)
+    median = (ordered[31] + ordered[32]) / 2.0
+    bits = 0
+    for i, c in enumerate(coeff):
+        if c > median:
+            bits |= 1 << i
+    return bits
+
+
+def hamming(a: int, b: int) -> int:
+    return (a ^ b).bit_count()
+
+
+def phash_hex(value: int) -> str:
+    return f"{value:016x}"
+
+
+def phash_int(text: str | int | None) -> int | None:
+    if text is None:
+        return None
+    try:
+        return int(text, 16) if isinstance(text, str) else int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def compute_image_features(path: str) -> dict:
+    from PIL import Image
+    with Image.open(path) as im:
+        width, height = im.size
+        gray_img = im.convert("L").resize((32, 32), Image.Resampling.LANCZOS)
+        gray = gray_img.tobytes()
+    return {"width": width, "height": height, "phash": phash_hex(phash_64(gray)),
+            "low_information": is_low_information(gray)}
+
+
+def _frame_gray_binary(tools: ToolSet, path: str, t_sec: float) -> bytes | None:
+    import subprocess
+    r = subprocess.run([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-ss", f"{max(0.0, t_sec):.3f}", "-i", path, "-frames:v", "1",
+        "-vf", "scale=32:32,format=gray", "-f", "rawvideo", "-",
+    ], capture_output=True, timeout=120)
+    return r.stdout[:1024] if r.returncode == 0 and len(r.stdout) >= 1024 else None
+
+
+def compute_video_features(tools: ToolSet, path: str) -> dict:
+    probe = mediaprobe.probe_video(tools, path)
+    v = probe.primary_video
+    if v is None or probe.duration_seconds <= 0:
+        raise ValueError("视频没有可用的时长/视频流")
+    duration_ms = int(round(probe.duration_seconds * 1000))
+    frames = []
+    for frac in (0.1, 0.3, 0.5, 0.7, 0.9):
+        gray = _frame_gray_binary(tools, path, probe.duration_seconds * frac)
+        if gray is None:
+            continue
+        frames.append({
+            "timestamp_ms": int(round(duration_ms * frac)),
+            "phash": phash_hex(phash_64(gray)),
+            "low_information": is_low_information(gray),
+            "scene_score": 0.5,
+        })
+    if not frames:
+        raise ValueError("无法从视频提取代表帧")
+    dw, dh = display_dimensions(v.width, v.height, v.rotation)
+    return {
+        "width": dw, "height": dh, "duration_ms": duration_ms,
+        "keyframe_count": len(frames), "frames": frames, "low_information": False,
+    }
+
+
+def md5_file(path: str) -> str:
+    h = hashlib.md5()
+    with open(path, "rb") as f:
+        while True:
+            block = f.read(1024 * 1024)
+            if not block:
+                break
+            h.update(block)
+    return h.hexdigest()
+
+
+@dataclass
+class ExtractSummary:
+    root: str = ""
+    database_path: str = ""
+    scope: str = ""
+    files_seen: int = 0
+    computed: int = 0
+    unchanged: int = 0
+    changed: int = 0
+    failed: int = 0
+    missing: int = 0
+    errors: list[str] = field(default_factory=list)
+
+
+def extract_features(fs, tools: ToolSet, root: str, scope: str = "both") -> ExtractSummary:
+    if scope not in ("image", "video", "both"):
+        raise ValueError("scope 必须是 image / video / both")
+    root = fs.normalize(root)
+    if not fs.is_dir(root):
+        raise ValueError(f"源目录不存在：{root}")
+    path = db_path_for_root(root)
+    existing = os.path.exists(path)
+    store = FingerprintStore(path)  # refuses foreign db
+    summary = ExtractSummary(root=root, database_path=path, scope=scope)
+    seen: set[str] = set()
+    modes = ["image", "video"] if scope == "both" else [scope]
+    try:
+        for mode in modes:
+            scan = scan_tree(fs, root, "image" if mode == "image" else "video")
+            for item in scan.items:
+                full = item["original_path"]
+                seen.add(full)
+                summary.files_seen += 1
+                try:
+                    md5 = md5_file(full)
+                    cur = store.find_current(full, md5)
+                    if cur and cur.get("feature_state") == "ok":
+                        summary.unchanged += 1
+                        continue
+                    if cur:
+                        summary.unchanged += 1
+                        continue
+                    store.supersede_path(full)
+                    if mode == "image":
+                        feat = compute_image_features(full)
+                        row = {
+                            "full_path": full, "content_md5": md5, "size": os.path.getsize(full),
+                            "mtime_ns": os.stat(full).st_mtime_ns, "media_type": "image",
+                            "state": "active", "feature_state": "ok", "feature_origin": "computed",
+                            "lineage_id": None, "needs_reconciliation": 0,
+                            "low_information": int(feat["low_information"]), "width": feat["width"],
+                            "height": feat["height"], "phash": feat["phash"], "duration_ms": None,
+                            "keyframe_count": None, "algo_version": PHASH_ALGO, "updated_at": utcnow(),
+                        }
+                        store.add_snapshot(row)
+                    else:
+                        feat = compute_video_features(tools, full)
+                        row = {
+                            "full_path": full, "content_md5": md5, "size": os.path.getsize(full),
+                            "mtime_ns": os.stat(full).st_mtime_ns, "media_type": "video",
+                            "state": "active", "feature_state": "ok", "feature_origin": "computed",
+                            "lineage_id": None, "needs_reconciliation": 0,
+                            "low_information": int(feat["low_information"]), "width": feat["width"],
+                            "height": feat["height"], "phash": None, "duration_ms": feat["duration_ms"],
+                            "keyframe_count": feat["keyframe_count"], "algo_version": KEYFRAME_ALGO,
+                            "updated_at": utcnow(),
+                        }
+                        fid = store.add_snapshot(row)
+                        store.set_keyframes(fid, feat["frames"])
+                    summary.computed += 1
+                except Exception as exc:
+                    summary.failed += 1
+                    summary.errors.append(f"{full}: {exc}")
+        # Mark active rows of scoped media types whose file no longer exists as missing.
+        all_rows = store.get_active_rows()
+        with store._conn:
+            for r in all_rows:
+                if (scope == "both" or r["media_type"] == scope) and r["full_path"] not in seen and not os.path.exists(r["full_path"]):
+                    store._conn.execute("UPDATE catalog SET state='missing' WHERE id=?", (r["id"],))
+                    summary.missing += 1
+        store.set_meta(index_state="complete", last_complete_at=utcnow(), last_scan_at=utcnow(),
+                       root_path=root, phash_algo_version=PHASH_ALGO, keyframe_algo_version=KEYFRAME_ALGO)
+        return summary
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# Duplicate analysis (read only)
+# ---------------------------------------------------------------------------
+
+def _file_info(row: dict) -> dict:
+    out = {
+        "fileId": row["id"], "fullPath": row["full_path"], "contentMd5": row["content_md5"],
+        "size": row["size"], "mediaType": row["media_type"], "state": row["state"],
+        "featureState": row["feature_state"], "featureOrigin": row["feature_origin"],
+        "role": "source", "lineageId": row.get("lineage_id"),
+        "needsReconciliation": bool(row["needs_reconciliation"]),
+        "width": row.get("width"), "height": row.get("height"),
+        "durationMs": row.get("duration_ms"),
+        "pHAsh": row["phash"], "phash": row["phash"],
+        "keyframeCount": row.get("keyframe_count"),
+        "convertedCleanupState": row["state"],
+    }
+    return out
+
+
+def _same_lineage(a: dict, b: dict) -> bool:
+    return bool(a.get("lineage_id")) and a.get("lineage_id") == b.get("lineage_id")
+
+
+def analyze_duplicates(root: str, options: DuplicateOptions | None = None) -> dict:
+    o = options or DuplicateOptions()
+    root = os.path.abspath(root)
+    db = db_path_for_root(root)
+    if not os.path.exists(db):
+        raise FileNotFoundError("未建立指纹库：请先运行特征提取（重复分析不会隐式建库）。: " + db)
+    with FingerprintStore(db, read_only=True) as store:
+        if not store.is_initialized():
+            raise FeatureStoreError("file-fp.db 不是 MediaSlim 特征库，拒绝读取或覆盖。")
+        meta = store.meta()
+        cov = store.coverage()
+        rows = store.get_active_rows()
+        files = {r["id"]: _file_info(r) for r in rows}
+        report = {
+            "rootPath": root, "databasePath": db,
+            "generatedAt": datetime.now(timezone.utc).isoformat(),
+            "indexState": meta.get("index_state", ""),
+            "lastCompleteAt": meta.get("last_complete_at", ""),
+            "lastScanAt": meta.get("last_scan_at", ""),
+            "activeRows": cov["active_rows"], "extractedOk": cov["extracted_ok"],
+            "missingFeatures": cov["missing_features"],
+            "needsReconciliation": cov["needs_reconciliation"],
+            "excludedSameLineagePairs": 0, "excludedLowInformation": 0,
+            "phashAlgorithmVersion": meta.get("phash_algo_version", ""),
+            "keyframeAlgorithmVersion": meta.get("keyframe_algo_version", ""),
+            "thresholds": o.as_dict(),
+            "exactGroups": [], "imageSimilar": [], "videoSimilar": [],
+            "files": [files[r["id"]] for r in rows],
+        }
+        eligible = [r for r in rows if not r.get("needs_reconciliation")]
+        if o.include_exact_duplicates:
+            by: dict[tuple[str, int], list[dict]] = {}
+            for r in eligible:
+                by.setdefault((r["content_md5"], r["size"]), []).append(r)
+            groups = []
+            for (md5, size), members in by.items():
+                if len(members) < 2:
+                    continue
+                lineages = {m.get("lineage_id") for m in members if m.get("lineage_id")}
+                has_ungrouped = sum(1 for m in members if not m.get("lineage_id")) >= 2
+                has_mixed = len(lineages) >= 2 or (len(lineages) >= 1 and any(not m.get("lineage_id") for m in members))
+                if not (has_ungrouped or has_mixed):
+                    continue
+                # old analyzer also counted excluded same-lineage pairs only for similar pairs
+                groups.append({
+                    "contentMd5": md5, "size": size, "count": len(members),
+                    "reclaimableBytes": (len(members) - 1) * int(size),
+                    "files": [files[m["id"]] for m in members],
+                })
+            groups.sort(key=lambda g: (-g["reclaimableBytes"], g["contentMd5"]))
+            report["exactGroups"] = groups
+
+        if o.include_image_similar:
+            cand = []
+            for r in eligible:
+                if r["media_type"] != "image" or r["feature_state"] != "ok":
+                    continue
+                if r.get("algo_version") != report["phashAlgorithmVersion"]:
+                    continue
+                if not (r.get("width") or 0) > 0 or not (r.get("height") or 0) > 0:
+                    continue
+                if min(int(r["width"]), int(r["height"])) < o.min_image_resolution:
+                    report["excludedLowInformation"] += 1
+                    continue
+                if r.get("low_information"):
+                    report["excludedLowInformation"] += 1
+                    continue
+                ph = phash_int(r.get("phash"))
+                if ph is None:
+                    continue
+                cand.append((r, ph))
+            cand.sort(key=lambda x: x[0]["id"])
+            for i in range(len(cand)):
+                ra, pa = cand[i]
+                ara = ra["width"] / ra["height"]
+                for j in range(i + 1, len(cand)):
+                    rb, pb = cand[j]
+                    arb = rb["width"] / rb["height"]
+                    ardiff = abs(ara - arb) / max(ara, arb)
+                    if ardiff > o.max_aspect_ratio_difference:
+                        continue
+                    if _same_lineage(ra, rb):
+                        report["excludedSameLineagePairs"] += 1
+                        continue
+                    d = hamming(pa, pb)
+                    if d > o.hamming_threshold:
+                        continue
+                    report["imageSimilar"].append({
+                        "a": files[ra["id"]], "b": files[rb["id"]], "hammingDistance": d,
+                        "aspectRatioDifference": round(ardiff, 5),
+                        "algorithmVersion": report["phashAlgorithmVersion"], "confidence": "candidate",
+                    })
+            report["imageSimilar"].sort(key=lambda p: (p["hammingDistance"], p["a"]["fileId"]))
+
+        if o.include_video_similar:
+            vc = []
+            for r in eligible:
+                if r["media_type"] != "video" or r["feature_state"] != "ok":
+                    continue
+                if r.get("keyframe_count", 0) <= 0 or not (r.get("duration_ms") or 0) > 0:
+                    continue
+                frames = [k for k in store.get_keyframes(r["id"]) if not k["low_information"]]
+                if not frames:
+                    continue
+                vc.append((r, frames))
+            vc.sort(key=lambda x: x[0]["id"])
+            def greedy(fa, fb):
+                pairs = []
+                for i, a in enumerate(fa):
+                    for j, b in enumerate(fb):
+                        d = hamming(phash_int(a["phash"]) or 0, phash_int(b["phash"]) or 0)
+                        if d <= o.hamming_threshold:
+                            pairs.append((d, i, j))
+                pairs.sort()
+                used_a, used_b, n = set(), set(), 0
+                for _, i, j in pairs:
+                    if i in used_a or j in used_b:
+                        continue
+                    used_a.add(i); used_b.add(j); n += 1
+                return n
+            for i in range(len(vc)):
+                ra, fa = vc[i]
+                for j in range(i + 1, len(vc)):
+                    rb, fb = vc[j]
+                    da, dbv = ra["duration_ms"], rb["duration_ms"]
+                    dd = abs(da - dbv) / max(da, dbv)
+                    if dd > o.video_duration_tolerance:
+                        continue
+                    if ra.get("width") and ra.get("height") and rb.get("width") and rb.get("height"):
+                        ara = ra["width"] / ra["height"]; arb = rb["width"] / rb["height"]
+                        if abs(ara - arb) / max(ara, arb) > o.max_aspect_ratio_difference:
+                            continue
+                    if _same_lineage(ra, rb):
+                        report["excludedSameLineagePairs"] += 1
+                        continue
+                    matched = greedy(fa, fb)
+                    if matched < o.min_video_frame_matches:
+                        continue
+                    report["videoSimilar"].append({
+                        "a": files[ra["id"]], "b": files[rb["id"]],
+                        "matchedKeyframes": matched,
+                        "comparedFrames": max(len(fa), len(fb)),
+                        "durationDifferenceRatio": round(dd, 5),
+                        "algorithmVersion": report["keyframeAlgorithmVersion"],
+                        "confidence": "candidate",
+                    })
+            report["videoSimilar"].sort(key=lambda p: (-p["matchedKeyframes"], p["a"]["fileId"]))
+        return report
+
+
+def write_duplicate_report(report: dict, out_prefix: str) -> tuple[str, str]:
+    """Write both JSON and CSV, accepting either a directory or a stem path."""
+    if os.path.isdir(out_prefix) or out_prefix.endswith(("/", os.sep)):
+        os.makedirs(out_prefix, exist_ok=True)
+        json_path = os.path.join(out_prefix, "duplicates.json")
+        csv_path = os.path.join(out_prefix, "duplicates.csv")
+    else:
+        os.makedirs(os.path.dirname(os.path.abspath(out_prefix)), exist_ok=True)
+        json_path = out_prefix + ".json"
+        csv_path = out_prefix + ".csv"
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(report, f, ensure_ascii=False, indent=2)
+    cols = ["kind", "groupId", "path", "otherPath", "size", "otherSize", "contentMd5",
+            "otherMd5", "hammingDistance", "matchedKeyframes", "comparedFrames",
+            "durationDifferenceRatio", "aspectRatioDifference", "reclaimableBytes",
+            "algorithmVersion", "confidence", "state"]
+    with open(csv_path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols)
+        w.writeheader()
+        for gi, g in enumerate(report.get("exactGroups", [])):
+            for i, fi in enumerate(g["files"]):
+                w.writerow({"kind": "exact", "groupId": gi, "path": fi["fullPath"],
+                            "size": fi["size"], "contentMd5": fi["contentMd5"],
+                            "reclaimableBytes": g["reclaimableBytes"] if i else 0,
+                            "confidence": "exact", "state": fi["state"]})
+        for p in report.get("imageSimilar", []):
+            w.writerow({"kind": "image_similar_candidate", "path": p["a"]["fullPath"],
+                        "otherPath": p["b"]["fullPath"], "size": p["a"]["size"],
+                        "otherSize": p["b"]["size"], "hammingDistance": p["hammingDistance"],
+                        "aspectRatioDifference": p["aspectRatioDifference"],
+                        "algorithmVersion": p["algorithmVersion"], "confidence": "candidate"})
+        for p in report.get("videoSimilar", []):
+            w.writerow({"kind": "video_similar_candidate", "path": p["a"]["fullPath"],
+                        "otherPath": p["b"]["fullPath"], "size": p["a"]["size"],
+                        "otherSize": p["b"]["size"], "matchedKeyframes": p["matchedKeyframes"],
+                        "comparedFrames": p["comparedFrames"],
+                        "durationDifferenceRatio": p["durationDifferenceRatio"],
+                        "algorithmVersion": p["algorithmVersion"], "confidence": "candidate"})
+    return json_path, csv_path

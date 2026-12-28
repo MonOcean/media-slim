@@ -306,6 +306,24 @@ h2 { margin: 0; letter-spacing: -0.035em; font-size: 25px; font-weight: 730; }
 .toast { position: fixed; left: 50%; bottom: 28px; transform: translate(-50%, 20px); opacity: 0; pointer-events: none; transition: all .2s ease; background: var(--ink); color: #fff; padding: 11px 19px; border-radius: 999px; font-size: 12.5px; max-width: min(620px, 90vw); z-index: 10; box-shadow: 0 12px 30px rgba(0,0,0,.2); }
 .toast.is-show { opacity: 1; transform: translate(-50%, 0); }
 
+.dup-actions { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; margin-top: 15px; }
+.dup-actions .btn { min-height: 43px; }
+.threshold-field { width: 110px; font-size: 12px; color: var(--muted); }
+.duplicates-results { display: grid; gap: 14px; margin-top: 18px; }
+.dup-summary { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.dup-group { padding: 20px 22px; border: 1px solid var(--line); border-radius: 17px; background: #fff; }
+.dup-group-head { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; margin-bottom: 10px; }
+.dup-group-head h3 { margin: 0; font-size: 14px; }
+.dup-group-head span { color: var(--faint); font-size: 11.5px; }
+.dup-file-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 5px; }
+.dup-file-list li { font-size: 12px; color: var(--muted); word-break: break-all; }
+.dup-pair { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 14px; align-items: start; padding: 13px 0; border-bottom: 1px solid #eef3ef; }
+.dup-pair:last-child { border-bottom: 0; }
+.dup-pair-paths { font-size: 12px; color: var(--muted); line-height: 1.65; word-break: break-all; }
+.dup-pair-paths b { color: var(--ink); font-weight: 600; }
+.dup-pair-metric { text-align: right; white-space: nowrap; font-size: 11.5px; color: var(--faint); }
+.dup-pair-metric strong { display: block; font-size: 16px; color: var(--accent-deep); letter-spacing: -0.02em; }
+
 @media (max-width: 930px) {
   .topbar { flex-wrap: wrap; gap: 14px; }
   .brand { min-width: auto; flex: 1; }

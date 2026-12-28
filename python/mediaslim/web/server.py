@@ -331,6 +331,41 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
     def api_pick_folder():
         return jsonify({"path": _pick_folder()})
 
+    @app.post("/api/features/extract")
+    def api_features_extract():
+        body = request.get_json(silent=True) or {}
+        root = str(body.get("root_path") or "").strip()
+        scope = str(body.get("mode") or "both")
+        if not root:
+            return jsonify({"error": "请先选择目录"}), 400
+        try:
+            from ..features import extract_features
+            summary = extract_features(rt().fs, rt().tools, root, scope)
+            return jsonify({
+                "rootPath": summary.root, "databasePath": summary.database_path,
+                "scope": summary.scope, "filesSeen": summary.files_seen,
+                "computed": summary.computed, "unchanged": summary.unchanged,
+                "failed": summary.failed, "missing": summary.missing,
+                "errors": summary.errors[:20],
+            })
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+    @app.get("/api/duplicates")
+    def api_duplicates():
+        root = str(request.args.get("root_path") or "").strip()
+        if not root:
+            return jsonify({"error": "请先选择目录"}), 400
+        try:
+            threshold = int(request.args.get("threshold", "8"))
+            from ..features import DuplicateOptions, analyze_duplicates
+            report = analyze_duplicates(root, DuplicateOptions(hamming_threshold=threshold))
+            return jsonify(report)
+        except FileNotFoundError as exc:
+            return jsonify({"error": str(exc), "needs_extract": True}), 400
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
     return app
 
 
