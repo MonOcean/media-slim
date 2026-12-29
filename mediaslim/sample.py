@@ -17,9 +17,8 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from . import exiftool, mediaprobe
+from . import mediaprobe
 from .app_paths import AppPaths
-from .core.metadata_compare import find_fields_unsupported_by_webp
 from .core.models import BitrateSource, ImageQualitySignals, MediaMode, VideoProbe
 from .core.quality import (
     DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, compute_effective_image, compute_effective_video,
@@ -217,20 +216,15 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
         original = candidate["original_path"]
         try:
             info = mediaprobe.probe_image_info(original)
-        except (mediaprobe.ProbeError, OSError, ValueError) as exc:
-            warnings.append(f"{candidate['relative_path']}：无法读取图片信息（{exc}）")
+        except (mediaprobe.ProbeError, OSError, ValueError):
             continue
         if info.animated:
             continue
         if is_lossless_preset(preset):
             if candidate["kind"] == "JPEG":
                 if image_lossless_skip_reason(candidate["kind"], info.jpeg_quality):
-                    warnings.append(f"{candidate['relative_path']}：源 JPEG 已是高质量，无损预设跳过")
                     continue
             elif info.mode not in LOSSLESS_IMAGE_MODES:
-                warnings.append(
-                    f"{candidate['relative_path']}：无损预设不支持像素模式 {info.mode}，跳过"
-                )
                 continue
         width, height, pillow_fmt = info.width, info.height, info.format
         signals = ImageQualitySignals(
@@ -240,12 +234,7 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
         assessment = evaluate_image(signals)
         effective_obj = compute_effective_image(baseline, assessment.tier, bool(adaptive))
         effective = int(effective_obj.effective)
-        try:
-            meta = exiftool.read_image_metadata_json(tools, original)
-            unsupported = find_fields_unsupported_by_webp(meta)
-        except (exiftool.ExifToolError, ValueError, OSError) as exc:
-            warnings.append(f"{candidate['relative_path']}：无法读取元数据（{exc}）")
-            continue
+        unsupported: list[str] = []
         idx = len(items)
         suffix = os.path.splitext(original)[1].lower()
         converted_name = f"img-{idx}-converted.webp"
@@ -344,7 +333,6 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
             continue
         reason = _unsupported_video_reason(probe)
         if reason:
-            warnings.append(f"{candidate['relative_path']}：视频特性不支持（{reason}）")
             continue
         if is_lossless_preset(preset):
             v = probe.primary_video
@@ -356,7 +344,6 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                 q_signals.bitrate_source in (BitrateSource.STREAM, BitrateSource.PACKET_ESTIMATE),
             )
             if skip_code:
-                warnings.append(f"{candidate['relative_path']}：无损预设跳过（{skip_code}）")
                 continue
         chosen = candidate
         chosen_probe = probe
@@ -471,8 +458,6 @@ def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: 
     if mode == "image":
         if not tools.cwebp:
             missing.append("cwebp")
-        if not tools.exiftool:
-            missing.append("exiftool")
     else:
         if not tools.ffmpeg:
             missing.append("ffmpeg")

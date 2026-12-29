@@ -1,4 +1,4 @@
-"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v2)."""
+"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v3)."""
 
 import pytest
 
@@ -253,27 +253,31 @@ def test_adaptive_can_only_improve_video_quality_and_disabling_keeps_baseline():
     assert "normal tier" in normal.reason
 
 
-def test_low_gain_thresholds_are_fixed_and_not_relaxed_by_adaptive():
-    assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 85) is True
-    assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 86) is False
+def test_low_gain_defaults_to_ten_percent_and_can_be_overridden():
+    assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 90) is True
+    assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 91) is False
     assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 100) is False
     assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 120) is False
-    assert meets_low_gain_threshold(MediaMode.VIDEO, 100, 80) is True
-    assert meets_low_gain_threshold(MediaMode.VIDEO, 100, 81) is False
-    assert low_gain_threshold(MediaMode.IMAGE) == 0.15
-    assert low_gain_threshold(MediaMode.VIDEO) == 0.20
+    assert meets_low_gain_threshold(MediaMode.VIDEO, 100, 90) is True
+    assert meets_low_gain_threshold(MediaMode.VIDEO, 100, 91) is False
+    assert low_gain_threshold(MediaMode.IMAGE) == 0.10
+    assert low_gain_threshold(MediaMode.VIDEO) == 0.10
+    assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 86, 0.15) is False
+    assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 86, 0.10) is True
+    with pytest.raises(ValueError):
+        low_gain_threshold(MediaMode.IMAGE, 1.5)
     assert saving_ratio(100, 120) < 0
     assert saving_ratio(0, 0) == 0
     assert saving_ratio(-10, 5) == 0
-    # Thresholds stay fixed even after adaptive raises the effective quality.
+    # Adaptive raising quality can make a file fail the threshold, never the reverse.
     e = compute_effective_image(75, SourceQualityTier.VERY_LOW, True)
     assert e.effective == 93
-    assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 86) is False
+    assert meets_low_gain_threshold(MediaMode.IMAGE, 100, 91) is False
 
 
 def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     snap = create_snapshot()
-    assert snap.version == "quality-policy-v2"
+    assert snap.version == "quality-policy-v3"
     assert snap.image_floors["very_low"] == 93
     assert snap.image_floors["low"] == 90
     assert snap.video_caps["very_low"] == 18
@@ -296,7 +300,7 @@ def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
 
 
 def test_quality_policy_constant_surface_and_csharp_aliases():
-    assert QualityPolicy.Version == "quality-policy-v2"
+    assert QualityPolicy.Version == "quality-policy-v3"
     assert QualityPolicy.DefaultImageQuality == 82
     assert QualityPolicy.DefaultVideoCrf == 24
     assert QualityPolicy.VeryLowImageQualityFloor == 93
@@ -306,15 +310,15 @@ def test_quality_policy_constant_surface_and_csharp_aliases():
     )
     assert a.tier == SourceQualityTier.VERY_LOW
     assert QualityPolicy.TierName(SourceQualityTier.VERY_LOW) == "very_low"
-    assert QualityPolicy.LowGainThreshold(MediaMode.VIDEO) == 0.20
-    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v2"
+    assert QualityPolicy.LowGainThreshold(MediaMode.VIDEO) == 0.10
+    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v3"
     # snake_case functions also exist as class attributes.
     assert QualityPolicy.evaluate_image is evaluate_image
     # Default policy version is stamped on assessments and effective params.
-    assert a.policy_version == "quality-policy-v2"
+    assert a.policy_version == "quality-policy-v3"
     assert (
         compute_effective(MediaMode.IMAGE, 82, SourceQualityTier.LOW, True).policy_version
-        == "quality-policy-v2"
+        == "quality-policy-v3"
     )
 
 

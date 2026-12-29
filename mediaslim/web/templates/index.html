@@ -96,8 +96,12 @@
                 <span>文件并发</span>
                 <input id="concurrency" class="text-input number-input" type="number" min="1" max="16" value="2">
               </label>
+              <label class="mini-field">
+                <span>最小节省 %</span>
+                <input id="minSaving" class="text-input number-input" type="number" min="0" max="100" step="1" value="10">
+              </label>
             </div>
-            <label class="check-row"><input id="adaptive" type="checkbox" checked><span>源质量自适应</span></label>
+            <label class="check-row"><input id="adaptive" type="checkbox" checked><span>源质量自适应<small>低质量源自动提高画质下限，只升不降</small></span></label>
           </div>
         </details>
 

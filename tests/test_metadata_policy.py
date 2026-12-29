@@ -32,6 +32,7 @@ def test_store_migrates_old_database_and_persists_metadata_policy(tmp_path):
     job = store.create_job(str(tmp_path), "image", "keep", "general", 82, True, False, 2,
                            allow_metadata_loss=True)
     assert store.get_job(job["id"])["allow_metadata_loss"] == 1
+    assert store.get_job(job["id"])["min_saving_ratio"] == 0.10
     store.add_items(job["id"], [{
         "relative_path": "a.jpg", "original_path": "/tmp/a.jpg",
         "final_output_path": "/tmp/a.webp", "backup_path": None,
@@ -71,17 +72,20 @@ def _add_iptc(tools, path):
         pytest.skip("ExifTool cannot write IPTC: " + r.stderr[:200])
 
 
-def test_preflight_lists_unsupported_and_default_skips_only_bad_file(tmp_path):
+def test_preflight_lists_unsupported_and_denied_skips_only_bad_file(tmp_path):
     tools = _tools_or_skip()
     source = tmp_path / "src"; source.mkdir()
     good = source / "good.jpg"; bad = source / "bad.jpg"
     _make_jpeg(tools, str(good)); _make_jpeg(tools, str(bad)); _add_iptc(tools, bad)
     store, _ = _store(tmp_path); fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
-                             preset="general", adaptive=True, extract=False, concurrency=1)
+                             preset="general", adaptive=True, extract=False, concurrency=1,
+                             allow_metadata_loss=False)
     pre = json.loads(job["preflight_json"])
     assert pre["passed"] is True
+    assert pre["allow_metadata_loss"] is False
     assert pre["metadata_unsupported_count"] == 1
+    assert pre["metadata_unsupported_field_counts"].get("IPTC:Keywords") == 1
     entry = pre["metadata_unsupported_items"][0]
     assert entry["relative_path"] == "bad.jpg" and "IPTC:Keywords" in entry["fields"]
     out = run_job(store, fs, tools, job["id"])
@@ -91,6 +95,38 @@ def test_preflight_lists_unsupported_and_default_skips_only_bad_file(tmp_path):
     assert by_name["bad.jpg"]["error_code"] == "METADATA_UNSUPPORTED"
     assert bad.exists() and not (source / "bad.webp").exists()
     assert (source / "good.webp").exists()
+
+
+def test_metadata_loss_allowed_by_default_and_huge_lists_are_aggregated(tmp_path, monkeypatch):
+    from PIL import Image
+    import mediaslim.engine as eng
+    tools = _tools_or_skip()
+    source = tmp_path / "src"; source.mkdir()
+    for i in range(25):
+        Image.new("RGB", (32, 32), (i, 20, 30)).save(source / f"p{i:02d}.jpg", "JPEG")
+    fake_meta = json.dumps([{"SourceFile": "x", "IPTC:Keywords": "Test", "IFD0:Make": "Cam"}])
+    monkeypatch.setattr(eng, "_read_metadata", lambda *a, **k: fake_meta)
+    store, _ = _store(tmp_path); fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="general", adaptive=True, extract=False, concurrency=1)
+    pre = json.loads(job["preflight_json"])
+    assert pre["allow_metadata_loss"] is True
+    assert pre["metadata_unsupported_count"] == 25
+    assert len(pre["metadata_unsupported_items"]) == 20
+    assert pre["metadata_unsupported_field_counts"].get("IPTC:Keywords") == 25
+    assert pre["min_saving_percent"] == 10.0
+
+
+def test_job_min_saving_threshold_is_configurable(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"; source.mkdir(); _make_jpeg(tools, str(source / "a.jpg"))
+    store, _ = _store(tmp_path); fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="general", adaptive=True, extract=False, concurrency=1,
+                             min_saving_ratio=0.25)
+    pre = json.loads(job["preflight_json"])
+    assert pre["min_saving_ratio"] == 0.25 and pre["min_saving_percent"] == 25.0
+    assert store.get_job(job["id"])["min_saving_ratio"] == 0.25
 
 
 def test_allow_metadata_loss_converts_and_reports_ignored_fields(tmp_path):
@@ -172,5 +208,6 @@ def test_cli_metadata_policy_toggle(tmp_path):
                              preset="general", adaptive=True, extract=False, concurrency=1)
     assert cli.main(["--data-dir", str(paths.root), "metadata-policy", job["id"], "--allow"]) == 0
     assert store.get_job(job["id"])["allow_metadata_loss"] == 1
+    assert store.get_job(job["id"])["min_saving_ratio"] == 0.10
     assert cli.main(["--data-dir", str(paths.root), "metadata-policy", job["id"], "--deny"]) == 0
     assert store.get_job(job["id"])["allow_metadata_loss"] == 0

@@ -26,8 +26,8 @@ from .core.models import (
 from .core.quality import (
     DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, PRESET_BASELINES, SpaceEstimator,
     compute_effective_image, compute_effective_video, evaluate_image, evaluate_video,
-    image_lossless_skip_reason, is_lossless_preset, meets_low_gain_threshold,
-    preset_baseline, video_lossless_skip_reason,
+    image_lossless_skip_reason, is_lossless_preset, low_gain_threshold,
+    meets_low_gain_threshold, preset_baseline, video_lossless_skip_reason,
 )
 from .core.state_machine import determine_terminal
 from .filelock import JobLockError, acquire_job_lock
@@ -178,6 +178,11 @@ def _load_effective(item: dict) -> int:
         return 0
 
 
+def _job_min_saving_ratio(job: dict, mode: MediaMode) -> float:
+    raw = job.get("min_saving_ratio")
+    return low_gain_threshold(mode, None if raw is None else float(raw))
+
+
 def _load_quality(item: dict) -> dict:
     try:
         return json.loads(item.get("source_quality_json") or "{}")
@@ -246,7 +251,8 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                     if reason:
                         _skip_item(
                             store, item, reason,
-                            f"无损预设：源 JPEG 已是高质量（估算 quality={info.jpeg_quality}），跳过并保留源文件",
+                            f"无损预设：原档已合理压缩（JPEG 估算 quality={info.jpeg_quality}，质量充足），"
+                            "继续转换收益较小，跳过并保留原档",
                         )
                         return False
                 elif info.mode not in LOSSLESS_IMAGE_MODES:
@@ -288,7 +294,8 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                     return False
                 if skip_code == ErrorCodes.SOURCE_ALREADY_GOOD:
                     _skip_item(store, item, ErrorCodes.SOURCE_ALREADY_GOOD,
-                               f"无损预设：源视频码率已很高（bppf={assessment.bppf:.3f}），跳过并保留源文件")
+                               f"无损预设：原档码率与质量已充足（bppf={assessment.bppf:.3f}），"
+                               "继续转换收益较小，跳过并保留原档")
                     return False
     except (mediaprobe.ProbeError, OSError, ValueError) as exc:
         _skip_item(store, item, ErrorCodes.SOURCE_UNREADABLE, f"无法读取源文件信息：{exc}")
@@ -381,23 +388,41 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
             code = str(i["error_code"])
             skipped_by_reason[code] = skipped_by_reason.get(code, 0) + 1
     if not queued and skipped_by_reason:
-        summary = "，".join(f"{code} {count}" for code, count in sorted(skipped_by_reason.items()))
+        code_labels = {
+            ErrorCodes.SOURCE_ALREADY_GOOD: "原档已合理压缩/收益较小",
+            ErrorCodes.ALREADY_EFFICIENT: "已是高效编码",
+            ErrorCodes.LOSSLESS_UNSUPPORTED: "色彩模式不支持无损保留",
+        }
+        summary = "，".join(
+            f"{code_labels.get(code, code)} {count}"
+            for code, count in sorted(skipped_by_reason.items())
+        )
         if is_lossless_preset(job.get("preset")):
             warnings.append(
-                "无损预设已跳过全部候选（已足够好的源或已高效编码会保留原档）：" + summary
+                "无损预设未发现可继续压缩的候选（原档已合理压缩或已是高效编码）：" + summary
             )
         else:
             warnings.append("全部候选已跳过：" + summary)
-    metadata_unsupported_items = []
+    metadata_unsupported_all = []
+    metadata_unsupported_field_counts: dict[str, int] = {}
     for i in queued:
         fields = _load_extra(i).get("metadata_unsupported") or []
         if fields:
-            metadata_unsupported_items.append({
+            normalized_fields = sorted(str(f) for f in fields)
+            for field in normalized_fields:
+                metadata_unsupported_field_counts[field] = (
+                    metadata_unsupported_field_counts.get(field, 0) + 1
+                )
+            metadata_unsupported_all.append({
                 "item_id": i["id"],
                 "relative_path": i["relative_path"],
-                "fields": sorted(str(f) for f in fields),
+                "fields": normalized_fields,
             })
-    metadata_unsupported_items.sort(key=lambda e: e["relative_path"])
+    metadata_unsupported_all.sort(key=lambda e: e["relative_path"])
+    metadata_unsupported_total = len(metadata_unsupported_all)
+    # Extreme folders can contain thousands of files with incompatible metadata;
+    # cap the detail list and expose aggregated field counts instead.
+    metadata_unsupported_items = metadata_unsupported_all[:20]
     cleanup_description = path_policy.cleanup_mode_description(cleanup_enum(job["cleanup"]))
     if trash_root:
         cleanup_description += f" 当前回收站目录：{trash_root}"
@@ -407,8 +432,11 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         "warnings": warnings,
         "probe": result_to_dict(probe_result),
         "candidate_count": len(queued),
-        "metadata_unsupported_count": len(metadata_unsupported_items),
+        "metadata_unsupported_count": metadata_unsupported_total,
         "metadata_unsupported_items": metadata_unsupported_items,
+        "metadata_unsupported_field_counts": dict(
+            sorted(metadata_unsupported_field_counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        ),
         "allow_metadata_loss": bool(job.get("allow_metadata_loss")),
         "skipped_count": sum(1 for i in items if i["state"] == FileState.SKIPPED.value),
         "skipped_by_reason": skipped_by_reason,
@@ -424,6 +452,8 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         "trash_root": trash_root,
         "start_button_text": path_policy.start_button_text(cleanup_enum(job["cleanup"])),
         "preset": job["preset"],
+        "min_saving_ratio": _job_min_saving_ratio(job, mode),
+        "min_saving_percent": round(_job_min_saving_ratio(job, mode) * 100, 4),
         "preset_risk_warning": risk_warning,
         "adaptive": bool(job["adaptive"]),
         "baseline": int(job["baseline"]),
@@ -435,18 +465,21 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
 def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str = "image",
                        cleanup: str = "after", preset: str = DEFAULT_PRESET,
                        baseline: int | None = None, adaptive: bool = True, extract: bool = False,
-                       concurrency: int = 2, allow_metadata_loss: bool = False) -> dict:
+                       concurrency: int = 2, allow_metadata_loss: bool = True,
+                       min_saving_ratio: float | None = None) -> dict:
     """Create a job, scan + analyse + preflight it, and return the job row."""
     mode = normalize_mode(mode)
     cleanup = normalize_cleanup(cleanup)
     baseline = baseline_for(mode, preset, baseline)
     validate_options(mode, preset, baseline, concurrency)
+    min_saving_ratio = low_gain_threshold(mode_enum(mode), min_saving_ratio)
     root = fs.normalize(root)
     if not fs.is_dir(root):
         raise ValueError(f"源目录不存在或不可访问：{root}")
 
     job = store.create_job(root, mode, cleanup, preset, baseline, adaptive, extract, concurrency,
-                           allow_metadata_loss=allow_metadata_loss)
+                           allow_metadata_loss=allow_metadata_loss,
+                           min_saving_ratio=min_saving_ratio)
     job_id = job["id"]
     store.update_job(job_id, status="PREFLIGHTING")
     try:
@@ -806,8 +839,10 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
                               changed_fields=list(cmp.changed_fields),
                               ignored_fields=ignored_fields,
                               source_digest=item.get("source_digest"), output_digest=out_digest)
-    if not meets_low_gain_threshold(MediaMode.IMAGE, source_size, out_size):
-        _skip_item(store, item, ErrorCodes.LOW_GAIN, "图片节省不足 15%，跳过并保留源文件")
+    min_saving = _job_min_saving_ratio(job, MediaMode.IMAGE)
+    if not meets_low_gain_threshold(MediaMode.IMAGE, source_size, out_size, min_saving):
+        _skip_item(store, item, ErrorCodes.LOW_GAIN,
+                   f"图片节省不足 {min_saving * 100:g}%，跳过并保留源文件")
         return
     if fs.exists(final):
         _fail_item(store, item, ErrorCodes.TARGET_EXISTS, "提交时目标输出已存在；不覆盖")
@@ -893,8 +928,10 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
     store.save_metadata_check(item["id"], passed=True, missing_fields=list(cmp.missing_fields),
                               changed_fields=list(cmp.changed_fields),
                               source_digest=item.get("source_digest"), output_digest=out_digest)
-    if not meets_low_gain_threshold(MediaMode.VIDEO, source_size, out_size):
-        _skip_item(store, item, ErrorCodes.LOW_GAIN, "视频节省不足 20%，跳过并保留源文件")
+    min_saving = _job_min_saving_ratio(job, MediaMode.VIDEO)
+    if not meets_low_gain_threshold(MediaMode.VIDEO, source_size, out_size, min_saving):
+        _skip_item(store, item, ErrorCodes.LOW_GAIN,
+                   f"视频节省不足 {min_saving * 100:g}%，跳过并保留源文件")
         return
     store.update_item(item["id"], state=FileState.COMMITTING.value, output_size=out_size,
                       output_digest=out_digest)

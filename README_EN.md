@@ -11,10 +11,10 @@ Windows, macOS, and Linux share the same core logic; platform differences such a
 Help people save disk space for image/video collections: reduce size as much as possible **without losses the human eye is likely to notice**, not chase the smallest file at any cost.
 
 - The default `lossless` preset uses WebP quality 95 / method 6 and HEVC CRF 18 / x265 slow.
-- Sources already good enough are skipped: JPEGs with estimated quality ≥ 90, HEVC/AV1/VP9 videos, and high-bitrate videos (bppf ≥ 0.15).
+- Sources already reasonably compressed with sufficient quality (JPEG estimated quality ≥ 90, HEVC/AV1/VP9, high-bitrate bppf ≥ 0.15) offer little gain, so they are skipped and kept.
 - PNG/BMP/TIFF are encoded to lossless WebP and verified byte-for-byte against decoded source pixels.
 - Videos keep HDR / 10-bit colour metadata and audio streams (copied and verified for profile/bitrate).
-- “Visually lossless” is not mathematical losslessness: images saving less than 15% and videos saving less than 20% are skipped; true data-lossless options such as JPEG XL recompression are not built in.
+- “Visually lossless” is not mathematical losslessness: the default minimum saving is 10% (configurable); files below it are skipped; true data-lossless options such as JPEG XL recompression are not built in.
 
 ## Why WebP and H.265
 
@@ -118,14 +118,14 @@ The main flow has three steps: **choose directory → scan and preflight → sta
 
 The new-job page offers **sample comparison**: up to the 5 largest images, or the 1 largest video with a resolution-adaptive clip of roughly 2–10 seconds; samples use fast preview settings. Outputs live only in the app data directory `samples/`; source files are untouched and no formal output is occupied. Drag the blue divider to compare, click an image for fullscreen zoom, adjust preset, quality/CRF, and source-quality adaptation, then apply to the job form.
 
-Preflight lists WebP-incompatible metadata fields per file: if allowed, those fields are ignored and the file is converted (ignored fields are recorded in `metadata_checks` and reports); otherwise those files are skipped individually and other files proceed. There is no per-file approval during a run.
+Preflight summarizes WebP-incompatible metadata (file count, field counts, collapsible details): dropping those fields and continuing is **checked by default** (ignored fields are recorded in `metadata_checks` and reports); unchecking skips those files individually while others proceed.
 
 ## Safety rules
 
 - Only the cleanup step (F8) deletes source files (or moves them to trash under the `trash` policy); **final outputs are never cleanup targets**.
 - Only files whose conversion, metadata verification, and commit all succeed enter the cleanup queue.
 - Failed, skipped, low-gain, metadata-mismatched, or target-exists files keep their originals.
-- Preflight lists fields WebP cannot preserve; only when explicitly allowed at job level are pre-scanned fields ignored. Other required metadata is still strictly verified and ignored fields are recorded. Without permission those files are skipped individually.
+- Preflight lists fields WebP cannot preserve and allows overriding them by default; when permission is revoked those files are skipped individually. Other required metadata is still strictly verified and ignored fields are recorded.
 - The default policy deletes source files directly, not via the system trash, and MediaSlim cannot undo it; the `trash` policy moves originals into a sibling `directory-trash` folder (disk space is not freed immediately and the tool never empties it automatically).
 - If some files fail, other successful files may still be cleaned; the job ends as `PARTIAL` and makes clear that failed originals were kept.
 - Same-name videos (`clip.mp4`) first rename the source to `clip.orig.mp4`; the new output takes `clip.mp4`, and cleanup only handles the `.orig` backup.
@@ -149,7 +149,7 @@ Four cleanup policies:
 | `low_quality` | 75 / `-m 4` | 27 / medium |
 | `custom` | 0–100 / `-m 4` | 0–51 / medium |
 
-“Lossless” means visually lossless: JPEGs with estimated quality ≥ 90 are skipped; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; videos already HEVC/AV1/VP9 or with high bitrate (bppf ≥ 0.15) are skipped; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning. Source-quality adaptation is enabled by default: low-quality originals get a higher quality floor but never below your baseline. Images saving less than 15% and videos saving less than 20% are skipped and keep the original. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
+“Lossless” means visually lossless: sources already reasonably compressed with sufficient quality (JPEG estimated quality ≥ 90, already HEVC/AV1/VP9, high bitrate bppf ≥ 0.15) offer little gain and are skipped; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning. Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18), never lower, and can be disabled; see `docs/QUALITY_POLICY_V3.md`. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
 
 ## CLI and data
 
@@ -170,6 +170,7 @@ python3 -m mediaslim retry-cleanup <jobId>
 ```
 
 - `--concurrency N`: per-job file concurrency (1–16, default 2)
+- `--min-saving-percent N`: minimum saving ratio (0–100, default 10)
 - `--parallel N`: number of jobs `run-jobs` runs at once (1–16, default 2)
 - `--data-dir DIR`: override data directory
 - `--json`: machine-readable output
@@ -190,7 +191,7 @@ Bundled synthetic test media: `tests/sample_media/` (JPEG/PNG, ready to use as a
 python3 -m pytest tests -q
 ```
 
-The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **190** tests. Tests use only temporary system directories and synthetic samples.
+The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **193** tests. Tests use only temporary system directories and synthetic samples.
 
 ### CI / releases
 
@@ -205,7 +206,7 @@ The Python test suite covers core policy, path/state rules, metadata comparison,
 - Subdirectory fingerprint extraction reuses verified rows from a parent `file-fp.db`; conversion lineage backfill is still not wired in.
 - Hardware encoding is not enabled; VFR, multiple video streams, attachments/data streams, and non-`mov_text` subtitles are safely skipped.
 - Real Windows validation, long paths, SMB disconnects, tray/notifications, and similar cross-platform scenarios still need coverage.
-- The `quality-policy-v2` thresholds and lossless skip lines (JPEG estimated quality 90, video bppf 0.15) are still initial empirical values, not calibrated on a large real-device sample set.
+- The `quality-policy-v3` thresholds and lossless skip lines (JPEG estimated quality 90, video bppf 0.15) are still initial empirical values, not calibrated on a large real-device sample set.
 
 ## License
 

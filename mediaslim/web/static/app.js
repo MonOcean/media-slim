@@ -236,7 +236,7 @@
       }
     });
     $("#baseline").addEventListener("input", onBaselineInput);
-    ["concurrency", "adaptive"].forEach((id) => {
+    ["concurrency", "adaptive", "minSaving"].forEach((id) => {
       $("#" + id).addEventListener("change", () => invalidatePrepared());
     });
     $$("#modeGroup .seg").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
@@ -381,7 +381,8 @@
       baseline: Number($("#baseline").value),
       adaptive: $("#adaptive").checked,
       concurrency: Number($("#concurrency").value || 2),
-      allow_metadata_loss: false,
+      min_saving_percent: Number($("#minSaving").value || 0),
+      allow_metadata_loss: true,
     };
   }
 
@@ -486,7 +487,8 @@
     html += "<div class=\"mini-stat\"><b>" + fmtBytes(pf.source_bytes || 0) + "</b><span>原档大小</span></div>";
     html += "<div class=\"mini-stat\"><b>" + fmtBytes(save) + "</b><span>预计可省</span></div>";
     html += "</div>";
-    html += "<p class=\"hint\">清理：" + esc(pf.cleanup_name || j.cleanup_label || "") + "</p>";
+    html += "<p class=\"hint\">清理：" + esc(pf.cleanup_name || j.cleanup_label || "") +
+      " · 最小节省 " + esc(pf.min_saving_percent != null ? pf.min_saving_percent : 10) + "%</p>";
     if (pf.trash_root) html += "<p class=\"hint\">回收站：" + esc(pf.trash_root) + "</p>";
     if (reasons.length) {
       html += "<ul class=\"reason-list\">" + reasons.map((r) => "<li>✗ " + esc(r) + "</li>").join("") + "</ul>";
@@ -500,20 +502,30 @@
     const metaCount = Number(pf.metadata_unsupported_count || 0);
     if (metaCount > 0) {
       const metaItems = pf.metadata_unsupported_items || [];
+      const fieldCounts = pf.metadata_unsupported_field_counts || {};
+      const fieldPairs = Object.entries(fieldCounts).sort((a, b) => b[1] - a[1]);
       html += "<div class=\"panel-box metadata-warn\"><h3>WebP 不兼容元数据</h3>";
-      html += "<ul class=\"reason-list metadata-list\">";
-      html += metaItems.map((m) => {
-        const fields = m.fields || [];
-        const shown = fields.slice(0, 20).map((f) => esc(f)).join("、");
-        const tail = fields.length > 20 ? " …（共 " + fields.length + " 项）" : "";
-        return "<li><div class=\"metadata-file\">" + esc(m.relative_path) + "</div>" +
-          "<div class=\"metadata-fields\">" + shown + tail + "</div></li>";
-      }).join("");
-      html += "</ul>";
+      html += "<p>" + metaCount + " 个文件包含无法保留的字段" +
+        (fieldPairs.length ? "：" + fieldPairs.slice(0, 6).map(([f, n]) => esc(f) + " ×" + n).join("、") +
+          (fieldPairs.length > 6 ? " …" : "") : "") + "</p>";
       html += "<label class=\"check-row\"><input type=\"checkbox\" id=\"allowMetadataLoss\"" +
         (pf.allow_metadata_loss ? " checked" : "") +
-        "><span>允许丢弃这些字段并继续</span></label>";
-      html += "<p class=\"hint\">不勾选时仅跳过这些文件。</p></div>";
+        "><span>允许丢弃这些字段并继续压缩（默认）</span></label>";
+      html += "<p class=\"hint\">不勾选时仅跳过这些文件。</p>";
+      if (metaItems.length) {
+        html += "<details class=\"metadata-details\"><summary>查看示例文件（前 " + metaItems.length +
+          " 个" + (metaCount > metaItems.length ? "，共 " + metaCount + " 个" : "") + "）</summary>";
+        html += "<ul class=\"reason-list metadata-list\">";
+        html += metaItems.map((m) => {
+          const fields = m.fields || [];
+          const shown = fields.slice(0, 8).map((f) => esc(f)).join("、");
+          const tail = fields.length > 8 ? " …（共 " + fields.length + " 项）" : "";
+          return "<li><div class=\"metadata-file\">" + esc(m.relative_path) + "</div>" +
+            "<div class=\"metadata-fields\">" + shown + tail + "</div></li>";
+        }).join("");
+        html += "</ul></details>";
+      }
+      html += "</div>";
     }
     if (passed) {
       const startHint = pf.cleanup === "keep" ? "不删除源文件。"
@@ -774,11 +786,6 @@
         html += '<div class="sample-item-head"><b>' + esc(item.relative_path) + '</b>' +
           '<span>' + esc(fmtBytes(item.source_size)) + " → " + esc(fmtBytes(item.output_size)) +
           "（节省 " + saving.toFixed(1) + "%） · " + qualityText + '</span></div>';
-        if (item.unsupported_metadata && item.unsupported_metadata.length) {
-          html += '<div class="hint sample-note">该文件含 WebP 不兼容元数据：' +
-            esc(item.unsupported_metadata.slice(0, 8).join("、")) +
-            (item.unsupported_metadata.length > 8 ? " …" : "") + '（仅预览提示）</div>';
-        }
         if (item.kind === "image") {
           html += '<div class="compare-wrap" data-title="' + esc(item.relative_path) + '" title="点击全屏放大">';
           html += '<img class="compare-base" src="' + esc(baseUrl + encodeURIComponent(item.original_preview)) + '" alt="原图">';

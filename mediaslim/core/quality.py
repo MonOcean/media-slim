@@ -27,7 +27,7 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v2"
+VERSION = "quality-policy-v3"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
@@ -76,8 +76,9 @@ LOW_IMAGE_QUALITY_FLOOR = 90
 VERY_LOW_VIDEO_CRF_CAP = 18
 LOW_VIDEO_CRF_CAP = 20
 
-IMAGE_LOW_GAIN_THRESHOLD = 0.15
-VIDEO_LOW_GAIN_THRESHOLD = 0.20
+DEFAULT_MIN_SAVING_RATIO = 0.10
+IMAGE_LOW_GAIN_THRESHOLD = 0.10
+VIDEO_LOW_GAIN_THRESHOLD = 0.10
 
 SIGNAL_SMALL_JPEG = "SMALL_JPEG"
 SIGNAL_SMALL_DIMENSION = "SMALL_IMAGE_DIMENSION"
@@ -501,7 +502,12 @@ def compute_effective_video(
     )
 
 
-def low_gain_threshold(mode: MediaMode) -> float:
+def low_gain_threshold(mode: MediaMode, min_saving_ratio: float | None = None) -> float:
+    if min_saving_ratio is not None:
+        value = float(min_saving_ratio)
+        if not 0.0 <= value <= 1.0:
+            raise ValueError("min_saving_ratio 必须在 0–1 之间")
+        return value
     return (
         IMAGE_LOW_GAIN_THRESHOLD
         if _coerce_mode(mode) is MediaMode.IMAGE
@@ -517,11 +523,12 @@ def saving_ratio(source_bytes: int, output_bytes: int) -> float:
 
 
 def meets_low_gain_threshold(
-    mode: MediaMode, source_bytes: int, output_bytes: int
+    mode: MediaMode, source_bytes: int, output_bytes: int,
+    min_saving_ratio: float | None = None
 ) -> bool:
     return output_bytes < source_bytes and saving_ratio(
         source_bytes, output_bytes
-    ) >= low_gain_threshold(mode)
+    ) >= low_gain_threshold(mode, min_saving_ratio)
 
 
 def create_snapshot() -> QualityPolicySnapshot:
@@ -671,6 +678,7 @@ class QualityPolicy:
     preset_baseline = staticmethod(preset_baseline)
     ImageLowGainThreshold = IMAGE_LOW_GAIN_THRESHOLD
     VideoLowGainThreshold = VIDEO_LOW_GAIN_THRESHOLD
+    DefaultMinSavingRatio = DEFAULT_MIN_SAVING_RATIO
     SignalSmallJpeg = SIGNAL_SMALL_JPEG
     SignalSmallDimension = SIGNAL_SMALL_DIMENSION
     SignalLowBpp = SIGNAL_LOW_BPP
@@ -754,6 +762,7 @@ __all__ = [
     "LOW_IMAGE_QUALITY_FLOOR",
     "VERY_LOW_VIDEO_CRF_CAP",
     "LOW_VIDEO_CRF_CAP",
+    "DEFAULT_MIN_SAVING_RATIO",
     "IMAGE_LOW_GAIN_THRESHOLD",
     "VIDEO_LOW_GAIN_THRESHOLD",
     "SIGNAL_SMALL_JPEG",

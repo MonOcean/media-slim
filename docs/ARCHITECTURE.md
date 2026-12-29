@@ -6,7 +6,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| `mediaslim/core/` | 纯领域规则：`quality-policy-v2`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
+| `mediaslim/core/` | 纯领域规则：`quality-policy-v3`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
 | `mediaslim/ports.py` + `platforms/` | `Filesystem` 端口；Windows / macOS / POSIX 适配器分别处理属性、reparse/junction、大小写与 Unicode 差异。 |
 | `mediaslim/store.py` | SQLite `jobs-python.db`：jobs、items、attempts、metadata_checks、journal。 |
 | `mediaslim/engine.py` | 扫描预检、图片/视频转换、提交、清理、暂停/取消/继续、并发调度。 |
@@ -24,8 +24,8 @@
 
 ## 元数据预扫许可
 
-- 预检阶段一次性展示每个图片文件会丢失的 WebP 容器不支持字段（`IPTC:*`、`Photoshop:*`、`File:Comment`），任务级设置 `jobs.allow_metadata_loss` 默认为 0。
-- 用户许可（`set_metadata_policy` / `POST /api/jobs/<id>/metadata-policy` / `metadata-policy` CLI）后，`_convert_image` 只忽略预扫列出的字段；出现预扫未列出的字段、源快照变化或其他必需字段缺失/改写仍失败/跳过，不提交不清理。
+- 预检阶段汇总图片会丢失的 WebP 容器不支持字段（`IPTC:*`、`Photoshop:*`、`File:Comment`），返回总数、字段计数与最多 20 个示例文件；`jobs.allow_metadata_loss` 默认为 1（默认允许覆盖）。
+- 取消许可（`set_metadata_policy` / `POST /api/jobs/<id>/metadata-policy` / `metadata-policy` CLI --deny）后，相关文件跳过；许可时 `_convert_image` 只忽略预扫列出的字段，出现预扫未列出的字段、源快照变化或其他必需字段缺失/改写仍失败/跳过，不提交不清理。
 - 被忽略字段记录在 `metadata_checks.ignored_fields_json` 与 `reports/<job>/manifest.{json,csv}`；F8 前仍要求 `metadata_checks.passed=1`。
 
 ## 试样模式
@@ -66,6 +66,6 @@
 
 ## 测试
 
-`tests/` 是唯一的 Python 测试集，当前 **190** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
+`tests/` 是唯一的 Python 测试集，当前 **193** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
 
 CI：`.github/workflows/python.yml` 在 Ubuntu / macOS 安装真实 ffmpeg / webp / ExifTool 后跑完整测试；Windows 运行不依赖外部工具的测试，缺少工具的场景自动跳过。

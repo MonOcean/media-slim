@@ -8,7 +8,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| `mediaslim/core/` | 质量策略 v2、路径/清理目标规则、状态机、元数据比对、数据模型 |
+| `mediaslim/core/` | 质量策略 v3、路径/清理目标规则、状态机、元数据比对、数据模型 |
 | `mediaslim/ports.py` | `Filesystem` 端口协议 |
 | `mediaslim/platforms/` | Windows / macOS / POSIX 文件系统适配 |
 | `mediaslim/store.py` | SQLite 任务库（WAL、FULL 同步、每线程连接） |
@@ -87,4 +87,4 @@ Python 任务库：`jobs-python.db`。报告：`reports/<job>/manifest.{json,csv
 - Windows 真机长路径、SMB 断线、文件占用、托盘/通知未验收；当前没有托盘或系统通知。
 - 视频硬件编码未启用；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等安全跳过。
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；仍未与转换 lineage 回填联动。
-- `quality-policy-v2` 阈值尚未用大量真实相机样本校准。
+- `quality-policy-v3` 阈值尚未用大量真实相机样本校准。

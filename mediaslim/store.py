@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     adaptive INTEGER NOT NULL,
     extract INTEGER NOT NULL,
     concurrency INTEGER NOT NULL,
+    min_saving_ratio REAL NOT NULL DEFAULT 0.10,
     allow_metadata_loss INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -107,7 +108,7 @@ INSERT OR IGNORE INTO meta(key,value) VALUES('app_id','mediaslim');
 
 JOBS_COLUMNS = {
     "root_path", "mode", "cleanup", "preset", "baseline", "adaptive", "extract",
-    "concurrency", "allow_metadata_loss", "status", "created_at", "started_at",
+    "concurrency", "min_saving_ratio", "allow_metadata_loss", "status", "created_at", "started_at",
     "finished_at", "pause_requested", "cancel_requested", "preflight_json",
     "error_message", "report_dir",
 }
@@ -146,6 +147,8 @@ class JobStore:
              "ALTER TABLE metadata_checks ADD COLUMN ignored_fields_json TEXT NOT NULL DEFAULT '[]'"),
             ("items", "trash_path",
              "ALTER TABLE items ADD COLUMN trash_path TEXT"),
+            ("jobs", "min_saving_ratio",
+             "ALTER TABLE jobs ADD COLUMN min_saving_ratio REAL NOT NULL DEFAULT 0.10"),
         )
         for table, column, sql in additions:
             cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -176,15 +179,18 @@ class JobStore:
 
     def create_job(self, root_path: str, mode: str, cleanup: str, preset: str, baseline: int,
                    adaptive: bool, extract: bool, concurrency: int, preflight_json: str | None = None,
-                   status: str = "DRAFT", allow_metadata_loss: bool = False) -> dict:
+                   status: str = "DRAFT", allow_metadata_loss: bool = False,
+                   min_saving_ratio: float = 0.10) -> dict:
         job_id = time.strftime("%Y%m%d-%H%M%S-", time.gmtime()) + f"{time.time_ns() % 1_000_000:06d}"
         now = utcnow()
         with self._conn() as conn:
             conn.execute(
                 "INSERT INTO jobs(id,root_path,mode,cleanup,preset,baseline,adaptive,extract,concurrency,"
-                "allow_metadata_loss,status,created_at,preflight_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "min_saving_ratio,allow_metadata_loss,status,created_at,preflight_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, root_path, mode, cleanup, preset, baseline, int(adaptive), int(extract),
-                 int(concurrency), int(bool(allow_metadata_loss)), status, now, preflight_json),
+                 int(concurrency), float(min_saving_ratio), int(bool(allow_metadata_loss)),
+                 status, now, preflight_json),
             )
         return self.get_job(job_id) or {}
 
@@ -204,6 +210,7 @@ class JobStore:
         if "adaptive" in fields: fields["adaptive"] = int(bool(fields["adaptive"]))
         if "extract" in fields: fields["extract"] = int(bool(fields["extract"]))
         if "allow_metadata_loss" in fields: fields["allow_metadata_loss"] = int(bool(fields["allow_metadata_loss"]))
+        if "min_saving_ratio" in fields: fields["min_saving_ratio"] = float(fields["min_saving_ratio"])
         if "pause_requested" in fields: fields["pause_requested"] = int(bool(fields["pause_requested"]))
         if "cancel_requested" in fields: fields["cancel_requested"] = int(bool(fields["cancel_requested"]))
         q = "UPDATE jobs SET " + ", ".join(f"{k}=?" for k in fields) + " WHERE id=?"

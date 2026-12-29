@@ -63,7 +63,8 @@ def cmd_prepare(args) -> int:
     job = create_and_prepare(
         store, fs, tools, args.root, mode=args.mode, cleanup=args.cleanup, preset=args.preset,
         baseline=args.baseline, adaptive=args.adaptive, extract=False, concurrency=args.concurrency,
-        allow_metadata_loss=getattr(args, "allow_metadata_loss", False),
+        allow_metadata_loss=getattr(args, "allow_metadata_loss", True),
+        min_saving_ratio=getattr(args, "min_saving_percent", 10.0) / 100.0,
     )
     if args.json:
         _json(job)
@@ -114,7 +115,8 @@ def cmd_convert(args) -> int:
     job = create_and_prepare(
         store, fs, tools, args.root, mode=args.mode, cleanup=args.cleanup, preset=args.preset,
         baseline=args.baseline, adaptive=args.adaptive, extract=False, concurrency=args.concurrency,
-        allow_metadata_loss=getattr(args, "allow_metadata_loss", False),
+        allow_metadata_loss=getattr(args, "allow_metadata_loss", True),
+        min_saving_ratio=getattr(args, "min_saving_percent", 10.0) / 100.0,
     )
     pf = json.loads(job.get("preflight_json") or "{}")
     if not pf.get("passed"):
@@ -281,12 +283,12 @@ def cmd_version(args) -> int:
     payload = {
         "version": __version__,
         "display_version": display_version(),
-        "quality_policy": "quality-policy-v2",
+        "quality_policy": "quality-policy-v3",
     }
     if getattr(args, "json", False):
         _json(payload)
     else:
-        print(f"MediaSlim Python {display_version()} (quality-policy-v2)")
+        print(f"MediaSlim Python {display_version()} (quality-policy-v3)")
     return 0
 
 
@@ -323,8 +325,10 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--baseline", type=int, default=None)
         sp.add_argument("--adaptive", action=argparse.BooleanOptionalAction, default=True)
         sp.add_argument("--concurrency", type=int, default=2)
-        sp.add_argument("--allow-metadata-loss", action="store_true",
-                        help="预检时允许丢弃 WebP 不兼容元数据并继续压缩")
+        sp.add_argument("--min-saving-percent", type=float, default=10.0,
+                        help="最小节省比例（0-100，默认 10%%）")
+        sp.add_argument("--allow-metadata-loss", action=argparse.BooleanOptionalAction, default=True,
+                        help="允许丢弃 WebP 不兼容元数据并继续压缩（默认允许；用 --no-allow-metadata-loss 禁止）")
 
     pr = sub.add_parser("prepare", help="创建任务 + 扫描 + 预检")
     add_job_options(pr)

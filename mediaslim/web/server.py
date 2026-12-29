@@ -81,6 +81,7 @@ class Runtime:
         d["status_label"] = _status_label(d["status"])
         d["tone"] = _tone(d["status"])
         d["mode_label"] = "图片 → WebP" if d.get("mode") == "image" else "视频 → HEVC"
+        d["min_saving_percent"] = round(float(d.get("min_saving_ratio") or 0.10) * 100, 4)
         d["cleanup_label"] = {
             "after": "转换结束后统一清理",
             "oncommit": "成功后立即清理",
@@ -410,10 +411,15 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             baseline = baseline_for(mode, preset, int(baseline) if baseline is not None and baseline != "" else None)
             adaptive = bool(body.get("adaptive", True))
             concurrency = int(body.get("concurrency", 2))
-            allow_metadata_loss = bool(body.get("allow_metadata_loss", False))
+            allow_metadata_loss = bool(body.get("allow_metadata_loss", True))
+            raw_min_saving = body.get("min_saving_percent", 10)
+            min_saving_percent = float(raw_min_saving)
+            if not 0.0 <= min_saving_percent <= 100.0:
+                raise ValueError("最小节省比例必须在 0–100 之间")
             job = create_and_prepare(rt().store, rt().fs, rt().tools, root, mode, cleanup, preset,
                                      baseline, adaptive, False, concurrency,
-                                     allow_metadata_loss=allow_metadata_loss)
+                                     allow_metadata_loss=allow_metadata_loss,
+                                     min_saving_ratio=min_saving_percent / 100.0)
             return jsonify(rt().detail(job["id"]))
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
