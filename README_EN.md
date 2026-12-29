@@ -6,17 +6,44 @@
 
 Windows, macOS, and Linux share the same core logic; platform differences such as Windows attributes, macOS path semantics, and POSIX permissions live behind dedicated adapters.
 
-## Less storage for digital hoarders: visual lossless first
+## Vision: visually lossless, smaller storage
 
-Collections keep growing, but disks do not. MediaSlim does not aim for the smallest, blurriest file; it aims to save as much space as possible **without losses the human eye is likely to notice**, so digital hoarders do not have to choose between deleting originals and keeping huge files.
+Help people save disk space for image/video collections: reduce size as much as possible **without losses the human eye is likely to notice**, not chase the smallest file at any cost.
 
-- The `lossless` (visually lossless) preset uses stricter encoding parameters: WebP quality 95 / method 6, HEVC CRF 18 / x265 slow.
-- Sources that are already good are left alone: JPEGs with estimated quality ≥ 90, videos already encoded as HEVC/AV1/VP9, and high-bitrate videos (stream bppf ≥ 0.15) are skipped and kept untouched, avoiding generation loss.
-- Lossless sources such as PNG/BMP/TIFF are encoded to lossless WebP and verified byte-for-byte against the decoded source pixels before commit; if there is no useful saving or the mode is unsupported, the file is skipped.
-- Videos keep HDR / 10-bit colour metadata and high-quality audio streams (audio is copied and its profile and bitrate are verified), so saving space does not sacrifice colour or sound.
-- “Visually lossless” is an engineering goal, not mathematical losslessness: images saving less than 15% and videos saving less than 20% are not committed. For irreplaceable originals, use the “keep source” or “move to trash” policy.
+- The default `lossless` preset uses WebP quality 95 / method 6 and HEVC CRF 18 / x265 slow.
+- Sources already good enough are skipped: JPEGs with estimated quality ≥ 90, HEVC/AV1/VP9 videos, and high-bitrate videos (bppf ≥ 0.15).
+- PNG/BMP/TIFF are encoded to lossless WebP and verified byte-for-byte against decoded source pixels.
+- Videos keep HDR / 10-bit colour metadata and audio streams (copied and verified for profile/bitrate).
+- “Visually lossless” is not mathematical losslessness: images saving less than 15% and videos saving less than 20% are skipped; true data-lossless options such as JPEG XL recompression are not built in.
 
-> True data-lossless options (such as JPEG XL lossless JPEG recompression) are not built in yet. Videos are still lossy HEVC re-encodes with stricter parameters and quick skipping of sources that are already good.
+## Why WebP and H.265
+
+### Images: WebP
+
+- Typically 25–35% smaller than JPEG at similar quality and much smaller than PNG, covering photos, transparency, and screenshots in one format.
+- Broad browser, mobile, and desktop support; libwebp is free and open source with mature tooling.
+- Compression is not as extreme as AVIF/JPEG XL, but compatibility and encoding speed are more balanced for “compress and use immediately”.
+
+### Video: H.265 / HEVC
+
+- Typically saves about 30–50% bitrate vs H.264 at similar quality, with mature 10-bit / HDR support.
+- Wide hardware decoding support on phones, TVs, GPUs, and local players; x265 is free, open source, and tunable.
+- Compression is lower than AV1 / VVC, but compatibility and tooling are more stable; MP4/hvc1 plays more widely than VP9 in local files.
+
+## Known drawbacks
+
+### WebP
+
+- Limited metadata support: IPTC, Photoshop IRB, and some comment fields cannot be preserved; files are skipped unless explicitly allowed.
+- Lossy WebP always uses 4:2:0 chroma subsampling, so text edges and high-contrast lines can soften; at high quality its size advantage over JPEG shrinks.
+- Some professional editors, print workflows, legacy software, and old devices still prefer JPEG/PNG.
+
+### H.265 / HEVC
+
+- Complex patent licensing; some systems/browsers/players need hardware decoding or an extra HEVC extension (e.g. HEVC Video Extensions on Windows).
+- Software encoding is slow (especially x265 slow/CRF 18); hardware encoding quality and HDR metadata support vary by GPU/driver.
+- Transcoding is lossy again: already good sources see little gain and are skipped.
+- Less compatible than H.264; older devices or some web players may not play it directly.
 
 > **Read before starting**: the default policy **permanently deletes source files** after conversion and verification succeeds; deleted files do not go to the system trash and cannot be undone. You can instead choose “move originals to trash after conversion” (a sibling `directory-trash` folder; still irreversible once emptied) or “convert only, keep source files”. For a first run, choose “keep source files” or make a backup.
 
@@ -163,7 +190,7 @@ Bundled synthetic test media: `tests/sample_media/` (JPEG/PNG, ready to use as a
 python3 -m pytest tests -q
 ```
 
-The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **189** tests. Tests use only temporary system directories and synthetic samples.
+The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **190** tests. Tests use only temporary system directories and synthetic samples.
 
 ### CI / releases
 

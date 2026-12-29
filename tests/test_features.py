@@ -189,3 +189,28 @@ def test_child_extraction_reuses_feature_rows_from_parent_database(tmp_path):
         assert row["feature_source_db"] == parent_db
         assert row["feature_state"] == "ok" and row["phash"]
         assert row["width"] > 0 and row["height"] > 0
+
+
+def test_feature_extraction_indexes_webp_images_for_duplicates(tmp_path):
+    from PIL import Image
+    from mediaslim.platforms import create_filesystem
+    from mediaslim.features import db_path_for_root, extract_features, analyze_duplicates
+    tools = discover_tools()
+    if not tools.is_complete:
+        pytest.skip("external tools not available")
+    source = tmp_path / "webps"
+    source.mkdir()
+    Image.new("RGB", (96, 96), (12, 34, 56)).save(source / "a.webp", "WEBP", lossless=True)
+    (source / "b.webp").write_bytes((source / "a.webp").read_bytes())
+    fs = create_filesystem()
+    summary = extract_features(fs, tools, str(source), "image")
+    assert summary.files_seen == 2 and summary.computed == 2 and summary.failed == 0
+    assert os.path.isfile(db_path_for_root(str(source)))
+    report = analyze_duplicates(str(source))
+    assert len(report["exactGroups"]) == 1
+    assert sorted(f["fullPath"] for f in report["exactGroups"][0]["files"]) == sorted(
+        [str(source / "a.webp"), str(source / "b.webp")]
+    )
+    # Conversion scan must still skip already-efficient WebP outputs.
+    from mediaslim.scanner import scan_tree
+    assert scan_tree(fs, str(source), "image").items == []

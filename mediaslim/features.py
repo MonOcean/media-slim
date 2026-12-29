@@ -430,7 +430,8 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both") -> Extr
     modes = ["image", "video"] if scope == "both" else [scope]
     try:
         for mode in modes:
-            scan = scan_tree(fs, root, "image" if mode == "image" else "video")
+            scan = scan_tree(fs, root, "image" if mode == "image" else "video",
+                             include_webp=(mode == "image"))
             for item in scan.items:
                 full = item["original_path"]
                 seen.add(full)

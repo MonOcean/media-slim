@@ -66,6 +66,6 @@
 
 ## 测试
 
-`tests/` 是唯一的 Python 测试集，当前 **189** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
+`tests/` 是唯一的 Python 测试集，当前 **190** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
 
 CI：`.github/workflows/python.yml` 在 Ubuntu / macOS 安装真实 ffmpeg / webp / ExifTool 后跑完整测试；Windows 运行不依赖外部工具的测试，缺少工具的场景自动跳过。

@@ -18,6 +18,7 @@ class ScanResult:
 
 
 IMAGE_KINDS = {MediaKind.JPEG, MediaKind.PNG, MediaKind.TIFF, MediaKind.BMP}
+FEATURE_IMAGE_EXTS = {".webp"}
 VIDEO_KINDS = {
     MediaKind.MP4, MediaKind.MOV, MediaKind.MKV, MediaKind.AVI, MediaKind.WEBM,
     MediaKind.FLV, MediaKind.MPEG_TS, MediaKind.WMV,
@@ -88,11 +89,14 @@ def sniff_media(fs: Filesystem, path: str, name: str) -> tuple[MediaKind, MediaM
     return kind, MediaMode.VIDEO if kind in VIDEO_KINDS else MediaMode.IMAGE
 
 
-def scan_tree(fs: Filesystem, root: str, mode: str | MediaMode) -> ScanResult:
+def scan_tree(fs: Filesystem, root: str, mode: str | MediaMode, *,
+              include_webp: bool = False) -> ScanResult:
     """Walk a source root and return candidate file item dicts.
 
     Hidden/system files, symlinks/reparse points, application temp files, fingerprint
-    databases and excluded directories are skipped.
+    databases and excluded directories are skipped. ``include_webp`` is used by the
+    feature catalog so duplicate analysis can index existing WebP images; conversion
+    tasks keep skipping them as already-efficient outputs.
     """
     wanted = MediaMode(mode)
     res = ScanResult()
@@ -130,7 +134,8 @@ def scan_tree(fs: Filesystem, root: str, mode: str | MediaMode) -> ScanResult:
                     _skip(res, "SIDECAR")
                     continue
                 ext = os.path.splitext(entry.name)[1].lower()
-                if wanted is MediaMode.IMAGE and ext not in IMAGE_EXTS:
+                allowed_image_exts = IMAGE_EXTS | (FEATURE_IMAGE_EXTS if include_webp else set())
+                if wanted is MediaMode.IMAGE and ext not in allowed_image_exts:
                     _skip(res, "UNSUPPORTED_EXTENSION")
                     continue
                 if wanted is MediaMode.VIDEO and ext not in VIDEO_EXTS:
@@ -145,8 +150,9 @@ def scan_tree(fs: Filesystem, root: str, mode: str | MediaMode) -> ScanResult:
                     _skip(res, "OTHER_MODE")
                     continue
                 if wanted is MediaMode.IMAGE and kind not in IMAGE_KINDS:
-                    _skip(res, "ALREADY_EFFICIENT_OR_UNSUPPORTED")
-                    continue
+                    if not (include_webp and kind is MediaKind.WEBP):
+                        _skip(res, "ALREADY_EFFICIENT_OR_UNSUPPORTED")
+                        continue
                 if wanted is MediaMode.VIDEO and kind not in VIDEO_KINDS:
                     _skip(res, "UNSUPPORTED_VIDEO")
                     continue
