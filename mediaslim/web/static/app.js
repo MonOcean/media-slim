@@ -932,6 +932,10 @@
     updateModeCopy();
     try {
       const r = await fetchJSON("/api/bootstrap");
+      if (r.display_version || r.version) {
+        const versionEl = $("#appVersion");
+        if (versionEl) versionEl.textContent = "v" + (r.display_version || r.version);
+      }
       setToolChip(r.tools || {});
       S.jobs = r.jobs || [];
       $("#dataDirFooter").textContent = r.data_dir ? "数据目录 · " + r.data_dir : "";

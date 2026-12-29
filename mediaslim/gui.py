@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 
+from . import display_version
 from .app_paths import resolve_data_paths
 from .tools import terminate_active_processes
 from .web.server import create_app, find_free_port
@@ -104,7 +105,7 @@ def main() -> int:
         _wait_for_server(port)
         api = _Api(webview)
         window = webview.create_window(
-            "MediaSlim",
+            f"MediaSlim v{display_version()}",
             f"http://127.0.0.1:{port}/",
             width=1280,
             height=860,

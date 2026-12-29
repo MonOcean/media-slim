@@ -45,6 +45,20 @@ def test_web_bootstrap_and_index(tmp_path):
     body = b.get_json()
     assert "jobs" in body and "tools" in body
     assert body["data_dir"] == paths.root
+    from mediaslim import __version__
+    assert body["version"] == __version__
+    assert f"v{__version__}".encode() in r.data
+    assert f"app.js?v={__version__}".encode() in r.data
+    assert "no-store" in (r.headers.get("Cache-Control") or "")
+    js = client.get("/static/app.js")
+    assert "no-store" in (js.headers.get("Cache-Control") or "")
+
+
+def test_package_version_matches_pyproject():
+    from pathlib import Path
+    from mediaslim import __version__
+    text = Path("pyproject.toml").read_text(encoding="utf-8")
+    assert f'version = "{__version__}"' in text
 
 
 def test_web_prepare_returns_preflight_without_starting_conversion(tmp_path):

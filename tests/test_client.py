@@ -34,7 +34,7 @@ def test_gui_opens_native_window_without_browser(tmp_path, monkeypatch):
     monkeypatch.setattr(webbrowser, "open",
                         lambda *a, **k: (_ for _ in ()).throw(AssertionError("browser opened")))
     assert gui.main() == 0
-    assert created["title"] == "MediaSlim"
+    assert created["title"].startswith("MediaSlim v")
     assert created["url"].startswith("http://127.0.0.1:")
     assert started == [True]
     assert shutdown == [True]

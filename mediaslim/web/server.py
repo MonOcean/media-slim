@@ -14,6 +14,7 @@ from typing import Any
 
 from flask import Flask, jsonify, render_template, request, send_file
 
+from .. import __version__, display_version
 from ..app_paths import AppPaths
 from ..core.models import FileState, JobStatus
 from ..core.state_machine import file_state_label, job_status_label
@@ -276,6 +277,7 @@ def _pick_folder() -> str | None:
 
 def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
+    app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
     if isinstance(paths, Runtime):
         runtime = paths
     else:
@@ -286,9 +288,16 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
     def rt() -> Runtime:
         return app.config["MEDIASLIM_RUNTIME"]
 
+    @app.after_request
+    def _no_cache(response):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+        return response
+
     @app.get("/")
     def index():
-        return render_template("index.html")
+        return render_template("index.html", app_version=display_version())
 
     @app.get("/api/bootstrap")
     def api_bootstrap():
@@ -296,6 +305,8 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
         jobs = [r.job_summary(j) for j in r.store.list_jobs(30)]
         running = next((j for j in jobs if j["status"] in ("RUNNING", "CLEANING")), None)
         return jsonify({
+            "version": __version__,
+            "display_version": display_version(),
             "tools": r.tools.to_dict(),
             "data_dir": r.paths.root,
             "fallback_notice": r.paths.notice,

@@ -54,6 +54,8 @@ python3 -m mediaslim.gui
 python3 -m mediaslim ui
 ```
 
+The UI top bar and footer show the current version. If the version does not change after updating the source, re-run `python3 -m pip install -e .` from the repo root and restart (do not keep using an older packaged build).
+
 `python3 -m mediaslim.gui` (or the installed `mediaslim-gui` script) opens a standalone pywebview window instead of the system browser; it needs the platform WebView runtime (WKWebView on macOS, WebView2 on Windows, WebKitGTK/Qt libraries on Linux). `mediaslim ui` is kept as the browser/development entry and serves `http://127.0.0.1:8765/`; occupied ports fall forward automatically. `--no-browser` skips opening a browser and `--port` selects a port.
 
 External tool requirements:

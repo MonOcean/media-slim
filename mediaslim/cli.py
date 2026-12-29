@@ -6,6 +6,7 @@ import json
 import os
 import sys
 
+from . import __version__, display_version
 from .app_paths import resolve_data_paths
 from .engine import create_and_prepare, retry_cleanup, run_job, run_jobs, set_metadata_policy
 from .platforms import create_filesystem
@@ -293,7 +294,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     v = sub.add_parser("version", help="显示版本")
     v.add_argument("--json", action="store_true")
-    v.set_defaults(func=lambda a: (print("MediaSlim Python 0.4.1 (quality-policy-v2)"), 0)[1])
+    v.set_defaults(func=lambda a: (print(f"MediaSlim Python {display_version()} (quality-policy-v2)"), 0)[1])
 
     sc = sub.add_parser("scan", help="只读扫描")
     sc.add_argument("root")

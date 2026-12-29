@@ -99,6 +99,10 @@ button { color: inherit; }
 .nav-btn:hover { color: var(--ink); }
 .nav-btn.is-active { background: var(--ink); color: #fff; box-shadow: 0 3px 10px rgba(18,32,26,.22); }
 .active-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-left: 7px; background: #56d8b7; vertical-align: 2px; }
+.version-chip {
+  padding: 6px 10px; border-radius: 999px; border: 1px solid var(--line);
+  color: var(--muted); font-size: 11.5px; white-space: nowrap;
+}
 .tool-chip {
   min-width: 116px; padding: 8px 14px;
   border-radius: 999px;
