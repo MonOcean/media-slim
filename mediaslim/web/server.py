@@ -1,6 +1,7 @@
 """Local Flask UI for the Python MediaSlim implementation."""
 from __future__ import annotations
 
+import base64
 import dataclasses
 import json
 import os
@@ -227,40 +228,51 @@ class Runtime:
 
 
 def _pick_folder() -> str | None:
-    try:
-        if sys.platform == "darwin":
-            script = 'POSIX path of (choose folder with prompt "选择要处理的目录")'
-            r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=900)
-            if r.returncode != 0:
-                return None
-            p = (r.stdout or "").strip()
-            return p.rstrip("/") or None
-        if sys.platform == "win32":
-            script = (
-                "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
-                "Add-Type -AssemblyName System.Windows.Forms; "
-                "$d=New-Object System.Windows.Forms.FolderBrowserDialog; "
-                "$d.Description='选择要处理的目录'; "
-                "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Out.Write($d.SelectedPath)}"
-            )
-            r = subprocess.run(
-                ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden",
-                 "-Command", script],
-                capture_output=True, timeout=900,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if r.returncode != 0:
-                return None
-            p = r.stdout.decode("utf-8", "replace").strip()
-            return p or None
-        if shutil.which("zenity"):
-            r = subprocess.run(["zenity", "--file-selection", "--directory", "--title=选择要处理的目录"],
-                               capture_output=True, text=True, timeout=900)
-            return (r.stdout or "").strip() or None
-    except Exception:
-        return None
+    if sys.platform == "darwin":
+        script = 'POSIX path of (choose folder with prompt "选择要处理的目录")'
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=900)
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout or "无法打开文件夹选择器").strip()[:400])
+        p = (r.stdout or "").strip()
+        return p.rstrip("/") or None
+    if sys.platform == "win32":
+        script = (
+            "$ErrorActionPreference='Stop'; "
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$owner=New-Object System.Windows.Forms.Form; "
+            "$owner.TopMost=$true; $owner.ShowInTaskbar=$false; $owner.StartPosition='Manual'; "
+            "$owner.Location=New-Object System.Drawing.Point(-32000,-32000); "
+            "$owner.Size=New-Object System.Drawing.Size(1,1); $owner.Show(); "
+            "$d=New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description='选择目录'; "
+            "try { if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){ "
+            "[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($d.SelectedPath)) } } "
+            "finally { $owner.Close(); $owner.Dispose() }"
+        )
+        # CREATE_NO_WINDOW hides the console without disabling WinForms dialogs.
+        r = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
+            capture_output=True, timeout=900,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if r.returncode != 0:
+            msg = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
+            raise RuntimeError(msg[:400] or "无法打开文件夹选择器")
+        encoded = (r.stdout or b"").decode("ascii", "ignore").strip()
+        if not encoded:
+            return None
+        try:
+            p = base64.b64decode(encoded).decode("utf-8", "replace").strip()
+        except Exception as exc:
+            raise RuntimeError(f"无法解析文件夹选择结果：{exc}") from exc
+        return p or None
+    if shutil.which("zenity"):
+        r = subprocess.run(["zenity", "--file-selection", "--directory", "--title=选择要处理的目录"],
+                           capture_output=True, text=True, timeout=900)
+        if r.returncode != 0:
+            return None
+        return (r.stdout or "").strip() or None
     return None
-
 
 def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
@@ -417,7 +429,10 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
 
     @app.get("/api/pick-folder")
     def api_pick_folder():
-        return jsonify({"path": _pick_folder()})
+        try:
+            return jsonify({"path": _pick_folder()})
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
 
     @app.post("/api/features/extract")
     def api_features_extract():

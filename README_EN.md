@@ -47,13 +47,14 @@ python3 -m pip install -e .
 python3 -m mediaslim tools
 
 # 3. Launch the native client window (pywebview, no browser tab)
-python3 -m mediaslim-gui
+python3 -m mediaslim.gui
+# (or run the installed mediaslim-gui script; on Windows use python if python3 is unavailable)
 
 # Browser UI remains available for development/troubleshooting
 python3 -m mediaslim ui
 ```
 
-`python3 -m mediaslim-gui` (or `python3 -m mediaslim.gui`) opens a standalone pywebview window instead of the system browser; it needs the platform WebView runtime (WKWebView on macOS, WebView2 on Windows, WebKitGTK/Qt libraries on Linux). `mediaslim ui` is kept as the browser/development entry and serves `http://127.0.0.1:8765/`; occupied ports fall forward automatically. `--no-browser` skips opening a browser and `--port` selects a port.
+`python3 -m mediaslim.gui` (or the installed `mediaslim-gui` script) opens a standalone pywebview window instead of the system browser; it needs the platform WebView runtime (WKWebView on macOS, WebView2 on Windows, WebKitGTK/Qt libraries on Linux). `mediaslim ui` is kept as the browser/development entry and serves `http://127.0.0.1:8765/`; occupied ports fall forward automatically. `--no-browser` skips opening a browser and `--port` selects a port.
 
 External tool requirements:
 

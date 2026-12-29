@@ -572,7 +572,7 @@ def _cleanup_file(store: JobStore, fs, job: dict, item: dict) -> None:
         if trash_mode:
             root = job["root_path"]
             rel = path_policy.trash_relative_path(root, target)
-            trash_destination = path_policy.get_trash_destination(root, rel)
+            trash_destination = fs.normalize(path_policy.get_trash_destination(root, rel))
             if path_policy.paths_equal(trash_destination, item["final_output_path"]):
                 raise ValueError("回收站目标等于最终输出，拒绝移动")
             if path_policy.paths_equal(trash_destination, target):

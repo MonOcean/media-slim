@@ -31,6 +31,40 @@ def read_image_metadata_json(tools: ToolSet, path: str) -> str:
     return r.stdout
 
 
+def read_image_metadata_json_bytes(tools: ToolSet, data: bytes, timeout: float = 120.0) -> str:
+    """Read metadata JSON from image bytes supplied on ExifTool's stdin."""
+    if not tools.exiftool:
+        raise ExifToolError("缺少 ExifTool")
+    cmd = tools.exiftool_cmd() + ["-j", "-G1", "-a", "-n", "-"]
+    creationflags = (
+        getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    )
+    proc = subprocess.Popen(
+        cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        creationflags=creationflags,
+    )
+    register_process(proc)
+    try:
+        try:
+            stdout, stderr = proc.communicate(input=data, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.communicate()
+            raise
+    finally:
+        unregister_process(proc)
+    out = (stdout or b"").decode("utf-8", "replace")
+    err = (stderr or b"").decode("utf-8", "replace")
+    if proc.returncode != 0:
+        raise ExifToolError(f"ExifTool failed: {(err or out).strip()[:800]}")
+    if not out.strip():
+        raise ExifToolError("ExifTool returned no JSON")
+    return out
+
+
 class ExifToolSession:
     """One long-lived ExifTool process using the ``-stay_open`` protocol.
 

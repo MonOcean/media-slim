@@ -16,8 +16,7 @@ python3 -m mediaslim tools               # 检查 ffmpeg/ffprobe/cwebp/ExifTool 
 python3 -m pytest tests -q               # 全部测试
 python3 -m pytest tests/test_recovery.py -q                     # 单文件
 python3 -m pytest tests/test_recovery.py::test_cleanup_journal_with_existing_target_never_deletes_it -q  # 单个测试
-python3 -m mediaslim-gui                 # pywebview 原生客户端窗口（不打开浏览器）
-python3 -m mediaslim.gui                 # 同上（模块入口）
+python3 -m mediaslim.gui                 # pywebview 原生客户端窗口（不打开浏览器；安装后也可运行 mediaslim-gui）
 python3 -m mediaslim ui                  # 浏览器界面模式（开发/排查；127.0.0.1:8765）
 python3 scripts/build_python_app.py      # PyInstaller 打包（需先 pip install pyinstaller；不能交叉编译）
 git diff --check                         # 提交前检查

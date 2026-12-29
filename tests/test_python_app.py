@@ -1158,3 +1158,13 @@ def test_lossless_png_job_end_to_end_when_tools_available(tmp_path):
             "SELECT actual_args_json FROM attempts WHERE item_id=?", (item["id"],)
         ).fetchall()
         assert any("-lossless" in row["actual_args_json"] for row in attempts)
+
+
+def test_cwebp_selftest_handles_non_ascii_space_temp_dir(tmp_path, monkeypatch):
+    tools = _tools_or_skip()
+    from mediaslim import tool_selftests as ts
+    d = tmp_path / "临时 目录"
+    d.mkdir()
+    monkeypatch.setattr(ts, "_temp_dir", lambda: str(d))
+    assert ts._check_cwebp_metadata(tools) == []
+    assert not d.exists()  # temp input file/dir cleaned up

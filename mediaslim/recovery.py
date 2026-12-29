@@ -183,7 +183,9 @@ def recover_incomplete(store: JobStore, fs) -> list[str]:
                         trash_dest = None
                         try:
                             rel = path_policy.trash_relative_path(job["root_path"], target)
-                            trash_dest = path_policy.get_trash_destination(job["root_path"], rel)
+                            trash_dest = fs.normalize(
+                                path_policy.get_trash_destination(job["root_path"], rel)
+                            )
                         except ValueError:
                             trash_dest = None
                         if trash_dest and fs.exists(trash_dest) and fs.exists(it["final_output_path"]):

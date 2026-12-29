@@ -153,15 +153,17 @@ def run_tool(cmd: list[str], timeout: float = 120.0, *, env: dict | None = None)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
-def run_tool_bytes(cmd: list[str], timeout: float = 120.0, *, env: dict | None = None) -> subprocess.CompletedProcess:
+def run_tool_bytes(cmd: list[str], timeout: float = 120.0, *, env: dict | None = None,
+                   input: bytes | None = None) -> subprocess.CompletedProcess:
     proc = subprocess.Popen(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        cmd, stdin=subprocess.PIPE if input is not None else None,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
     )
     register_process(proc)
     try:
         try:
-            stdout, stderr = proc.communicate(timeout=timeout)
+            stdout, stderr = proc.communicate(input=input, timeout=timeout)
         except subprocess.TimeoutExpired:
             try:
                 proc.kill()

@@ -47,13 +47,14 @@ python3 -m pip install -e .
 python3 -m mediaslim tools
 
 # 3. 启动原生客户端窗口（pywebview，不打开浏览器）
-python3 -m mediaslim-gui
+python3 -m mediaslim.gui
+# （安装后也可直接运行 mediaslim-gui；Windows 若没有 python3 命令请用 python）
 
 # 开发/排查时仍可使用浏览器界面
 python3 -m mediaslim ui
 ```
 
-`python3 -m mediaslim-gui`（或 `python3 -m mediaslim.gui`）使用 pywebview 打开独立桌面窗口，不再唤起系统浏览器；需要平台 WebView 运行时（macOS 内置 WKWebView，Windows 需 WebView2，Linux 需 WebKitGTK/Qt 系统库）。`mediaslim ui` 保留为浏览器模式/开发入口，界面地址是 `http://127.0.0.1:8765/`；端口被占用时会自动顺延。`--no-browser` 不自动打开浏览器，`--port` 可指定端口。
+`python3 -m mediaslim.gui`（或安装后的 `mediaslim-gui`）使用 pywebview 打开独立桌面窗口，不再唤起系统浏览器；需要平台 WebView 运行时（macOS 内置 WKWebView，Windows 需 WebView2，Linux 需 WebKitGTK/Qt 系统库）。`mediaslim ui` 保留为浏览器模式/开发入口，界面地址是 `http://127.0.0.1:8765/`；端口被占用时会自动顺延。`--no-browser` 不自动打开浏览器，`--port` 可指定端口。
 
 外部工具要求：
 

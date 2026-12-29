@@ -151,7 +151,6 @@ def test_web_ui_contains_new_presets_and_trash_option_and_trash_labels(tmp_path)
 
 
 def test_windows_folder_picker_runs_powershell_without_console(monkeypatch):
-    import subprocess
     import types
     import mediaslim.web.server as server
     calls = {}
@@ -159,11 +158,29 @@ def test_windows_folder_picker_runs_powershell_without_console(monkeypatch):
     def fake_run(args, **kwargs):
         calls["args"] = args
         calls["kwargs"] = kwargs
-        return types.SimpleNamespace(returncode=0, stdout=b"C:\\Pics\r\n", stderr=b"")
+        import base64
+        encoded = base64.b64encode("C:\\Pics".encode("utf-8"))
+        return types.SimpleNamespace(returncode=0, stdout=encoded + b"\r\n", stderr=b"")
 
     monkeypatch.setattr(server.sys, "platform", "win32")
     monkeypatch.setattr(server.subprocess, "run", fake_run)
     assert server._pick_folder() == "C:\\Pics"
     assert "creationflags" in calls["kwargs"]
-    assert "-WindowStyle" in calls["args"]
-    assert "Hidden" in calls["args"]
+    assert "-NonInteractive" not in calls["args"]
+    assert "-WindowStyle" not in calls["args"]
+    script = calls["args"][-1]
+    assert "ShowDialog" in script and "TopMost" in script
+    assert "ToBase64String" in script
+    assert "Console]::OutputEncoding" not in script
+    assert "$ErrorActionPreference='Stop'" in script
+
+    def failing_run(args, **kwargs):
+        return types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"dialog failed")
+
+    monkeypatch.setattr(server.subprocess, "run", failing_run)
+    try:
+        server._pick_folder()
+    except RuntimeError as exc:
+        assert "dialog failed" in str(exc)
+    else:
+        raise AssertionError("picker failure must surface an error")
