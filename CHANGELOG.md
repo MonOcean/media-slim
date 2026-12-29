@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.5.0 — 2026-12-29
+
+### Added
+
+- `quality-policy-v3`: visual-lossless `lossless` default preset, `general`, `low_quality`, `custom`; skip already reasonably compressed sources; lossless WebP with pixel verification; configurable minimum-saving ratio (default 10%) exposed in UI/API/CLI.
+- Trash cleanup mode (`cleanup=trash`) moving originals to sibling `<root>-trash` with F8/journal recovery and no automatic release of released bytes.
+- Risk warnings for non-lossless presets; source-quality adaptation explanations; aggregated preflight metadata-loss display with default-allowed metadata override.
+- Active-task newest-first progress table with auto-follow, failure report, pending pause/cancel states, destructive-action confirmations, and bounded job detail payloads for 10k+ file libraries.
+- Faster samples: adaptive 2–10s video preview, fast sample presets; visible blue comparison divider and fullscreen zoom/pan viewer; auto refresh on parameter changes with requested-to-effective adaptive quality display.
+- Duplicate analysis: WebP feature indexing, directory-tree results with collapsed cross-directory similar groups, clickable folders opening the system file manager, configurable feature-extraction concurrency (default 8).
+- Sampled packet-bitrate estimate (start + middle, 60s budget), bundled sample test media in `tests/sample_media/` and release archives.
+
+### Fixed
+
+- Windows: cwebp output via stdout, ExifTool CRLF ready markers, hidden subprocess consoles, Tk/PowerShell folder pickers, long/Unicode temp path handling, UNC paths, forced desktop exit and child-process cleanup.
+- Metadata comparison ignores layout-derived `IFD1:ThumbnailOffset` while still verifying thumbnail data.
+- UI version display with source revision and disabled stale asset caching; corrected documented module launch command.
+
 ## 0.4.1 — 2026-12-29
 
 ### Fixed

@@ -5,7 +5,7 @@ Package initialization is intentionally lightweight; the runtime targets
 Python 3.11+ and uses the standard library only.
 """
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from functools import lru_cache
 import subprocess
