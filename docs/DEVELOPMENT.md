@@ -17,7 +17,7 @@
 | `mediaslim/engine.py` | 预检、元数据预扫、图片/视频转换、提交、清理、暂停/取消/多任务 |
 | `mediaslim/recovery.py` | journal 对账与崩溃恢复 |
 | `mediaslim/report.py` | `manifest.json` / `manifest.csv` |
-| `mediaslim/sample.py` | 图片 top5 / 单视频 1 分钟试样对比与 `samples/` 缓存 |
+| `mediaslim/sample.py` | 图片 top5 / 单视频自适应 2–10 秒试样对比与 `samples/` 缓存 |
 | `mediaslim/tool_selftests.py` | cwebp 元数据、ffmpeg 10-bit HDR 真能力自检 |
 | `mediaslim/features.py` | `file-fp.db` 特征提取、只读重复分析、导出 |
 | `mediaslim/filelock.py` | 跨进程 job 锁 |
@@ -56,7 +56,7 @@ export MEDIASLIM_PERL=/usr/bin/perl
 - **引擎**：图片与视频转换、低收益跳过、元数据预扫与任务级许可、F4/F8 安全门、目标冲突、源变更、四种清理策略（含回收站）、报告、暂停/继续、ExifTool 常驻会话与合并 ffprobe
 - **恢复**：F5 提交 intent、F8 清理 intent、目标仍在时永不自动删除、补记只记一次
 - **并发**：单任务并发、多任务 `run-jobs`、job 锁
-- **试样与客户端**：图片 top5 / 视频 1 分钟试样缓存与 API、候选选择与路径防护、pywebview 窗口入口 mock 测试
+- **试样与客户端**：图片 top5 / 视频自适应 2–10 秒试样缓存与 API、候选选择与路径防护、pywebview 窗口入口 mock 测试
 - **特征与重复**：增量提取、MD5 精确组、pHash 图片候选、代表帧视频候选、lineage 与待对账过滤
 - **Web/CLI**：bootstrap、prepare 不走写入、API 与界面流程（Playwright 手动冒烟）
 - **工具自检**：cwebp EXIF/XMP 往返、ffmpeg HDR10 HEVC 编解码

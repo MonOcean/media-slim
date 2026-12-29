@@ -29,6 +29,7 @@
     sampleLoading: false,
     prepareSeq: 0,
     sampleSeq: 0,
+    sampleTimer: null,
   };
 
   let initialPreflightHTML = "";
@@ -129,6 +130,8 @@
   function updateZoomCompare(value) {
     const top = $("#zoomTop");
     if (top) top.style.clipPath = "inset(0 0 0 " + Number(value) + "%)";
+    const divider = $("#zoomDivider");
+    if (divider) divider.style.left = Number(value) + "%";
   }
 
   function closeZoomViewer() {
@@ -385,6 +388,7 @@
 
   function invalidatePrepared() {
     S.prepareSeq += 1;
+    if (S.sampleTimer) { clearTimeout(S.sampleTimer); S.sampleTimer = null; }
     if (S.newDetail) {
       S.newDetail = null;
       renderPreflight();
@@ -555,8 +559,19 @@
     generateSample();
   }
 
+  function scheduleSampleRegenerate() {
+    const p = S.sampleParams || readSampleParamsFromForm();
+    S.sampleParams = p;
+    S.sampleSeq += 1;  // discard any in-flight response for old parameters
+    if (S.sampleTimer) clearTimeout(S.sampleTimer);
+    S.sampleTimer = setTimeout(() => {
+      S.sampleTimer = null;
+      generateSample();
+    }, 400);
+  }
+
   async function generateSample() {
-    if (S.sampleLoading) return;
+    if (S.sampleTimer) { clearTimeout(S.sampleTimer); S.sampleTimer = null; }
     const root = $("#rootPath").value.trim();
     if (!root) { toast("请先选择或输入一个目录"); $("#rootPath").focus(); return; }
     const p = S.sampleParams || readSampleParamsFromForm();
@@ -619,13 +634,12 @@
   function bindSampleEvents(mode) {
     const panel = $("#samplePanel");
     $$("[data-sample-preset]", panel).forEach((b) => b.addEventListener("click", () => {
-      if (S.sampleLoading) return;
       const p = S.sampleParams || readSampleParamsFromForm();
       p.preset = b.dataset.samplePreset;
       const def = PRESETS[p.preset] ? PRESETS[p.preset][mode] : null;
       if (def != null) p.baseline = def;
       S.sampleParams = p;
-      renderSample();
+      generateSample();
     }));
     const baseline = $("#sampleBaseline");
     if (baseline) baseline.addEventListener("input", () => {
@@ -637,12 +651,14 @@
       S.sampleParams = p;
       $$("[data-sample-preset]", panel).forEach((b) =>
         b.classList.toggle("is-active", b.dataset.samplePreset === p.preset));
+      scheduleSampleRegenerate();
     });
     const adaptive = $("#sampleAdaptive");
     if (adaptive) adaptive.addEventListener("change", () => {
       const p = S.sampleParams || readSampleParamsFromForm();
       p.adaptive = adaptive.checked;
       S.sampleParams = p;
+      generateSample();
     });
     const retry = $("#sampleRetryBtn");
     if (retry) retry.addEventListener("click", () => generateSample());
@@ -650,8 +666,11 @@
     if (apply) apply.addEventListener("click", () => applySampleParams());
     const close = $("#sampleCloseBtn");
     if (close) close.addEventListener("click", () => {
+      if (S.sampleTimer) { clearTimeout(S.sampleTimer); S.sampleTimer = null; }
+      S.sampleSeq += 1;
       S.sample = null;
       S.sampleParams = null;
+      S.sampleLoading = false;
       renderSample();
     });
     $$(".compare-range", panel).forEach((input) => {
@@ -659,6 +678,8 @@
         const wrap = input.closest(".compare-wrap");
         const top = wrap ? wrap.querySelector(".compare-top") : null;
         if (top) top.style.clipPath = "inset(0 0 0 " + input.value + "%)";
+        const divider = wrap ? wrap.querySelector(".compare-divider") : null;
+        if (divider) divider.style.left = input.value + "%";
       });
     });
     $$(".compare-wrap", panel).forEach((wrap) => {
@@ -745,10 +766,15 @@
       html += '<div class="sample-list">';
       (sample.items || []).forEach((item) => {
         const saving = item.source_size ? Math.max(0, 100 - (item.output_size / item.source_size * 100)) : 0;
+        const requested = Number(sample.baseline != null ? sample.baseline : p.baseline);
+        let qualityText = unit + " " + esc(item.effective);
+        if (Number(item.effective) !== requested) {
+          qualityText = unit + " " + esc(requested) + " → " + esc(item.effective) + "（自适应）";
+        }
         html += '<div class="sample-item">';
         html += '<div class="sample-item-head"><b>' + esc(item.relative_path) + '</b>' +
           '<span>' + esc(fmtBytes(item.source_size)) + " → " + esc(fmtBytes(item.output_size)) +
-          "（节省 " + saving.toFixed(1) + "%） · " + unit + " " + esc(item.effective) + '</span></div>';
+          "（节省 " + saving.toFixed(1) + "%） · " + qualityText + '</span></div>';
         if (item.unsupported_metadata && item.unsupported_metadata.length) {
           html += '<div class="hint sample-note">该文件含 WebP 不兼容元数据：' +
             esc(item.unsupported_metadata.slice(0, 8).join("、")) +
@@ -759,6 +785,7 @@
           html += '<img class="compare-base" src="' + esc(baseUrl + encodeURIComponent(item.original_preview)) + '" alt="原图">';
           html += '<img class="compare-top" src="' + esc(baseUrl + encodeURIComponent(item.converted_preview)) + '" alt="压缩后" style="clip-path: inset(0 0 0 50%)">';
           html += '<span class="compare-tag left">原图</span><span class="compare-tag right">压缩后</span>';
+          html += '<div class="compare-divider" style="left:50%"></div>';
           html += '<input type="range" class="compare-range" min="0" max="100" value="50" aria-label="左右对比滑块">';
           html += '</div>';
         } else {

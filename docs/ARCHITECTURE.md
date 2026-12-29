@@ -12,7 +12,7 @@
 | `mediaslim/engine.py` | 扫描预检、图片/视频转换、提交、清理、暂停/取消/继续、并发调度。 |
 | `mediaslim/recovery.py` | 启动时对账 F5 / F8 journal 与中断状态。 |
 | `mediaslim/features.py` | `file-fp.db` 特征库、增量提取、父库复用、只读重复分析。 |
-| `mediaslim/sample.py` | 图片 top5 / 视频 1 分钟试样选择、缓存编码与 manifest（只写应用数据目录）。 |
+| `mediaslim/sample.py` | 图片 top5 / 视频自适应 2–10 秒试样选择、缓存编码与 manifest（只写应用数据目录）。 |
 | `mediaslim/scanner.py` / `probe.py` | 魔数识别、排除规则、源目录写删探针。 |
 | `mediaslim/web/` | 本地 Flask UI 与 API；`gui.py` / `launcher_gui.py` 为 pywebview 原生窗口入口（不打开浏览器）。 |
 
@@ -30,7 +30,7 @@
 
 ## 试样模式
 
-- `create_sample` 只读扫描源目录：图片按大小取 top5；视频取最大 1 个可处理视频，抽取最多 1 分钟片段（流复制失败时回退 H.264 重编码片段），再用与正式转换相同的参数编码为对比片段。
+- `create_sample` 只读扫描源目录：图片按大小取 top5；视频取最大 1 个可处理视频，按分辨率自适应抽取 2–10 秒片段（流复制失败时回退 H.264 重编码片段），试样预览使用快速编码参数（同一 effective quality/CRF，更快的 x265/cwebp 预设）。
 - 所有样例文件写在应用数据目录 `samples/<sampleId>/`，随新试样/启动清理；不创建 job/item/journal/metadata_checks，不触碰源目录、正式输出或清理流程。
 - 前端试样面板提供图片滑块对比、并排视频同步播放与静态帧对仗；调参可应用到新建任务表单，之后仍走正式预检与 F0–F8。
 
@@ -66,6 +66,6 @@
 
 ## 测试
 
-`tests/` 是唯一的 Python 测试集，当前 **186** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
+`tests/` 是唯一的 Python 测试集，当前 **187** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
 
 CI：`.github/workflows/python.yml` 在 Ubuntu / macOS 安装真实 ffmpeg / webp / ExifTool 后跑完整测试；Windows 运行不依赖外部工具的测试，缺少工具的场景自动跳过。

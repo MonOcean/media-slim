@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from concurrent.futures import ThreadPoolExecutor
 import os
 import random
 import re
@@ -68,6 +69,10 @@ class SampleResult:
 
 _SAMPLE_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]*$")
 _SAMPLE_LOCK = threading.Lock()
+
+#: Sample previews intentionally cap size/duration so preflight feedback stays fast.
+SAMPLE_VIDEO_MAX_SECONDS = 10.0
+SAMPLE_VIDEO_PIXEL_FRAME_BUDGET = 1280 * 720 * 30 * 10
 _BROWSER_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 
@@ -106,12 +111,26 @@ def cleanup_sample_cache(paths: AppPaths) -> None:
 
 
 def _choose_segment(duration_seconds: float,
-                    rng: random.Random | None = None) -> tuple[float, float]:
+                    rng: random.Random | None = None,
+                    max_seconds: float = SAMPLE_VIDEO_MAX_SECONDS) -> tuple[float, float]:
     duration = max(0.0, float(duration_seconds))
-    if duration <= 60.0:
+    limit = max(0.1, float(max_seconds))
+    if duration <= limit:
         return (0.0, duration)
     r = rng if rng is not None else random.Random()
-    return (r.uniform(0.0, duration - 60.0), 60.0)
+    return (r.uniform(0.0, duration - limit), limit)
+
+
+def _sample_video_seconds(probe: VideoProbe) -> float:
+    """Cap preview length by pixel rate so encoding stays fast on HD/4K videos."""
+    v = probe.primary_video
+    if v is None or v.width <= 0 or v.height <= 0:
+        return SAMPLE_VIDEO_MAX_SECONDS
+    fps = v.average_frame_rate or v.real_frame_rate or 30.0
+    if fps <= 0:
+        fps = 30.0
+    adaptive = SAMPLE_VIDEO_PIXEL_FRAME_BUDGET / (float(v.width * v.height) * fps)
+    return max(2.0, min(SAMPLE_VIDEO_MAX_SECONDS, adaptive))
 
 
 def sample_file_path(paths: AppPaths, sample_id: str, name: str) -> str:
@@ -245,7 +264,7 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
         except Exception as exc:
             warnings.append(f"{candidate['relative_path']}：无法生成原图预览（{exc}）")
             continue
-        args = _image_encode_args(tools, original, "-", candidate["kind"], preset, effective)
+        args = _image_encode_args(tools, original, "-", candidate["kind"], preset, effective, sample=True)
         r = run_tool_bytes(args, 600)
         if r.returncode != 0 or not r.stdout:
             err = (r.stderr or b"").decode("utf-8", "replace").strip()[:160]
@@ -349,7 +368,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
     duration = chosen_probe.duration_seconds
     if duration <= 0:
         raise ValueError("无法确定视频时长")
-    start, length = _choose_segment(duration)
+    start, length = _choose_segment(duration, max_seconds=_sample_video_seconds(chosen_probe))
     if length <= 0:
         raise ValueError("视频试样时长为 0")
     original_clip = os.path.join(sample_dir, "video-original.mp4")
@@ -370,7 +389,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
         r2 = run_tool([
             tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-ss", f"{start:.3f}", "-i", original, "-t", f"{length:.3f}",
-            "-map", "0", "-c:v", "libx264", "-preset", "veryfast", "-crf", "16",
+            "-map", "0", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
             "-movflags", "+faststart", original_clip,
         ], 1800)
@@ -384,22 +403,30 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
     effective_obj = compute_effective_video(baseline, assessment.tier, bool(adaptive))
     effective = int(effective_obj.effective)
     args = _video_encode_args(tools, original_clip, converted_clip, clip_probe,
-                              effective, preset)
+                              effective, preset, x265_preset="ultrafast")
     enc = run_tool(args, 3600)
     if enc.returncode != 0 or not os.path.isfile(converted_clip):
         raise ValueError("视频试样编码失败："
                          + (enc.stderr or enc.stdout or "").strip()[:300])
 
-    frames: list[dict[str, str]] = []
-    for i, fraction in enumerate((0.25, 0.5, 0.75)):
+    def extract_pair(args):
+        i, fraction = args
         at = length * fraction
         original_frame = f"video-frame-{i}-original.jpg"
         converted_frame = f"video-frame-{i}-converted.jpg"
-        if (_extract_frame(tools, original_clip, at,
-                           os.path.join(sample_dir, original_frame), warnings)
-                and _extract_frame(tools, converted_clip, at,
-                                   os.path.join(sample_dir, converted_frame), warnings)):
-            frames.append({"original": original_frame, "converted": converted_frame})
+        ok_original = _extract_frame(tools, original_clip, at,
+                                     os.path.join(sample_dir, original_frame), warnings)
+        ok_converted = _extract_frame(tools, converted_clip, at,
+                                      os.path.join(sample_dir, converted_frame), warnings)
+        if ok_original and ok_converted:
+            return {"original": original_frame, "converted": converted_frame}
+        return None
+
+    frames: list[dict[str, str]] = []
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for frame in pool.map(extract_pair, list(enumerate((0.25, 0.5, 0.75)))):
+            if frame is not None:
+                frames.append(frame)
 
     primary = clip_probe.primary_video
     item = SampleItem(

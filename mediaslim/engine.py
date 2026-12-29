@@ -124,11 +124,12 @@ def _parallel(functions: Sequence[Callable[[], Any]]) -> list[Any]:
 
 
 def _image_encode_args(tools: ToolSet, source: str, temp: str, kind: str,
-                       preset: str, effective: int) -> list[str]:
+                       preset: str, effective: int, *, sample: bool = False) -> list[str]:
     if is_lossless_preset(preset) and str(kind or "").upper() != "JPEG":
-        return [tools.cwebp, "-quiet", "-lossless", "-z", "9", "-exact", "-metadata", "all",
+        z = "4" if sample else "9"
+        return [tools.cwebp, "-quiet", "-lossless", "-z", z, "-exact", "-metadata", "all",
                 "-mt", source, "-o", temp]
-    method = "6" if is_lossless_preset(preset) else "4"
+    method = "4" if (sample or not is_lossless_preset(preset)) else "6"
     return [tools.cwebp, "-quiet", "-q", str(effective), "-m", method, "-metadata", "all",
             "-mt", source, "-o", temp]
 
@@ -803,13 +804,13 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
 
 
 def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe,
-                       effective: int, preset: str) -> list[str]:
+                       effective: int, preset: str, *, x265_preset: str | None = None) -> list[str]:
     v = probe.primary_video
     if not v:
         raise ValueError("视频没有视频流")
     hdr = v.is_hdr
     pix_fmt = "yuv420p10le" if (hdr or v.bit_depth > 8) else "yuv420p"
-    x265_preset = "slow" if is_lossless_preset(preset) else "medium"
+    x265_preset = x265_preset or ("slow" if is_lossless_preset(preset) else "medium")
     args = [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
             "-c:v", "libx265", "-preset", x265_preset, "-crf", str(effective),

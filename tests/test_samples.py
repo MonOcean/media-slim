@@ -6,7 +6,8 @@ import random
 import pytest
 from mediaslim.app_paths import AppPaths
 from mediaslim.platforms import create_filesystem
-from mediaslim.sample import (_choose_segment, cleanup_sample_cache, create_sample,
+from mediaslim.sample import (_choose_segment, _sample_video_seconds,
+                              cleanup_sample_cache, create_sample,
                               load_sample, sample_file_path)
 from mediaslim.tools import discover_tools
 
@@ -24,11 +25,22 @@ def _make_jpeg(tools, path, size="640x480"):
                    check=True)
 
 
-def test_choose_segment_limits_to_sixty_seconds():
-    assert _choose_segment(30.0, random.Random(0)) == (0.0, 30.0)
+def test_choose_segment_limits_preview_duration():
+    assert _choose_segment(8.0, random.Random(0)) == (0.0, 8.0)
     start, length = _choose_segment(120.0, random.Random(0))
-    assert length == 60.0 and 0.0 <= start <= 60.0
-    assert _choose_segment(60.0, random.Random(0)) == (0.0, 60.0)
+    assert length == 10.0 and 0.0 <= start <= 110.0
+    start, length = _choose_segment(12.0, random.Random(0))
+    assert length == 10.0 and 0.0 <= start <= 2.0
+
+
+def test_sample_video_seconds_adapts_to_resolution():
+    from mediaslim.core.models import VideoProbe, VideoStreamInfo
+    def probe(w, h, fps):
+        return VideoProbe(video_streams=[VideoStreamInfo(
+            width=w, height=h, average_frame_rate=fps, real_frame_rate=fps)])
+    assert _sample_video_seconds(probe(1280, 720, 30.0)) == 10.0
+    assert _sample_video_seconds(probe(1920, 1080, 30.0)) < 5.0
+    assert _sample_video_seconds(probe(3840, 2160, 60.0)) == 2.0
 
 
 def test_image_sample_selects_top5_largest_without_touching_source(tmp_path):

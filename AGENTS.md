@@ -21,7 +21,7 @@
 - `mediaslim/engine.py`：扫描预检、F0–F8、暂停/取消/继续、并发。
 - `mediaslim/recovery.py`：journal 对账（F5 / F8 / 临时文件）。
 - `mediaslim/features.py`：MD5、pHash、`file-fp.db` 特征库、只读重复分析。
-- `mediaslim/sample.py`：图片 top5 / 单视频 1 分钟试样对比，只写应用数据目录 `samples/` 缓存。
+- `mediaslim/sample.py`：图片 top5 / 单视频自适应 2–10 秒试样对比，只写应用数据目录 `samples/` 缓存。
 - `mediaslim/tool_selftests.py`：cwebp EXIF/XMP、ffmpeg 10-bit HDR HEVC 真能力自检。
 - `mediaslim/web/`：本地 Flask UI；`mediaslim/gui.py`：pywebview 原生窗口客户端入口。
 - `tests/`：核心、适配、引擎、恢复、特征、Web API、试样、客户端与工具自检。

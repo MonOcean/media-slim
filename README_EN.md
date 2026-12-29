@@ -89,7 +89,7 @@ The local UI has four pages:
 
 The main flow has three steps: **choose directory → scan and preflight → start conversion**. Preflight shows candidates, estimated space, blocking reasons, and the selected cleanup policy. It only creates and immediately removes a probe file in the source root; it never converts or deletes media.
 
-The new-job page offers **sample comparison**: up to the 5 largest images, or the 1 largest video with a 1-minute clip (or the whole file if shorter). Outputs live only in the app data directory `samples/`; source files are untouched and no formal output is occupied. Compare side-by-side, adjust preset, quality/CRF, and source-quality adaptation, then apply to the job form.
+The new-job page offers **sample comparison**: up to the 5 largest images, or the 1 largest video with a resolution-adaptive clip of roughly 2–10 seconds; samples use fast preview settings. Outputs live only in the app data directory `samples/`; source files are untouched and no formal output is occupied. Drag the blue divider to compare, click an image for fullscreen zoom, adjust preset, quality/CRF, and source-quality adaptation, then apply to the job form.
 
 Preflight lists WebP-incompatible metadata fields per file: if allowed, those fields are ignored and the file is converted (ignored fields are recorded in `metadata_checks` and reports); otherwise those files are skipped individually and other files proceed. There is no per-file approval during a run.
 
@@ -161,7 +161,7 @@ The job database is `jobs-python.db`; reports are written to `reports/<jobId>/ma
 python3 -m pytest tests -q
 ```
 
-The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **186** tests. Tests use only temporary system directories and synthetic samples.
+The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **187** tests. Tests use only temporary system directories and synthetic samples.
 
 ### CI / releases
 
