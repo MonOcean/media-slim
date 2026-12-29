@@ -8,10 +8,14 @@ import sys
 import threading
 import time
 
-from .tools import ToolSet, run_tool
+from .tools import ToolSet, register_process, run_tool, unregister_process
 
 
 class ExifToolError(RuntimeError):
+    pass
+
+
+class ExifToolTimeout(ExifToolError):
     pass
 
 
@@ -36,7 +40,8 @@ class ExifToolSession:
     support pipes).
     """
 
-    _READY = b"{ready}\n"
+    # ExifTool on Windows may terminate the -echo4 ready marker with CRLF.
+    _READY_MARKERS = (b"{ready}\n", b"{ready}\r\n")
 
     def __init__(self, tools: ToolSet, timeout: float = 120.0) -> None:
         if not tools.exiftool:
@@ -60,6 +65,7 @@ class ExifToolSession:
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE, creationflags=creationflags,
             )
+            register_process(self._proc)
         except OSError as exc:
             raise ExifToolError(f"无法启动 ExifTool：{exc}") from exc
         for stream, target in ((self._proc.stdout, self._stdout),
@@ -68,6 +74,17 @@ class ExifToolSession:
                 target=self._pump, args=(stream, target), daemon=True,
                 name="mediaslim-exiftool-reader",
             ).start()
+
+    @classmethod
+    def _find_ready(cls, buf: bytearray) -> tuple[int, int]:
+        best_idx = -1
+        best_end = -1
+        for marker in cls._READY_MARKERS:
+            idx = buf.find(marker)
+            if idx >= 0 and (best_idx < 0 or idx < best_idx):
+                best_idx = idx
+                best_end = idx + len(marker)
+        return best_idx, best_end
 
     @staticmethod
     def _pump(stream, target: queue.Queue) -> None:
@@ -117,13 +134,13 @@ class ExifToolSession:
             idx = -1
             eof = False
             while True:
-                idx = buf.find(self._READY)
+                idx, _end = self._find_ready(buf)
                 if idx >= 0:
                     break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self.close()
-                    raise ExifToolError("ExifTool 读取超时")
+                    raise ExifToolTimeout("ExifTool 读取超时")
                 try:
                     chunk = self._stdout.get(timeout=min(remaining, 0.25))
                 except queue.Empty:
@@ -180,6 +197,7 @@ class ExifToolSession:
                         except subprocess.TimeoutExpired:
                             pass
             finally:
+                unregister_process(proc)
                 for stream in (proc.stdin, proc.stdout, proc.stderr):
                     if stream is not None:
                         try:
@@ -208,12 +226,15 @@ class ExifToolPool:
         self._idle: list[ExifToolSession] = []
         self._lock = threading.Lock()
         self._closed = False
+        self._sessions_disabled = False
 
     def read_image_metadata_json(self, path: str) -> str:
         session: ExifToolSession | None = None
         with self._lock:
             if self._closed:
                 raise ExifToolError("ExifTool 池已关闭")
+            if self._sessions_disabled:
+                return read_image_metadata_json(self.tools, path)
             if self._idle:
                 session = self._idle.pop()
         if session is None:
@@ -223,6 +244,14 @@ class ExifToolPool:
                 return read_image_metadata_json(self.tools, path)
         try:
             data = session.read_image_metadata_json(path)
+        except ExifToolTimeout:
+            try:
+                session.close()
+            except Exception:
+                pass
+            with self._lock:
+                self._sessions_disabled = True
+            return read_image_metadata_json(self.tools, path)
         except Exception:
             try:
                 session.close()

@@ -374,6 +374,19 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
     risk_warning = _preset_risk_warning(job)
     if risk_warning:
         warnings.append(risk_warning)
+    skipped_by_reason = dict(scan_skipped)
+    for i in items:
+        if i["state"] == FileState.SKIPPED.value and i.get("error_code"):
+            code = str(i["error_code"])
+            skipped_by_reason[code] = skipped_by_reason.get(code, 0) + 1
+    if not queued and skipped_by_reason:
+        summary = "，".join(f"{code} {count}" for code, count in sorted(skipped_by_reason.items()))
+        if is_lossless_preset(job.get("preset")):
+            warnings.append(
+                "无损预设已跳过全部候选（已足够好的源或已高效编码会保留原档）：" + summary
+            )
+        else:
+            warnings.append("全部候选已跳过：" + summary)
     metadata_unsupported_items = []
     for i in queued:
         fields = _load_extra(i).get("metadata_unsupported") or []
@@ -397,7 +410,7 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         "metadata_unsupported_items": metadata_unsupported_items,
         "allow_metadata_loss": bool(job.get("allow_metadata_loss")),
         "skipped_count": sum(1 for i in items if i["state"] == FileState.SKIPPED.value),
-        "skipped_by_reason": scan_skipped,
+        "skipped_by_reason": skipped_by_reason,
         "scan_issues": scan_issues[:50],
         "source_bytes": estimate.source_bytes,
         "estimated_output_bytes": estimate.estimated_output_bytes,

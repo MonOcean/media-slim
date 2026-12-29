@@ -91,3 +91,17 @@ def test_ensure_directory_creates_nested_and_refuses_file_or_symlink(tmp_path):
         pytest.skip("symlink not available")
     with pytest.raises(OSError):
         fs.ensure_directory(str(link / "d"))
+
+
+def test_terminate_active_processes_kills_registered_children():
+    import subprocess
+    import sys
+    from mediaslim.tools import register_process, terminate_active_processes
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    register_process(proc)
+    try:
+        terminate_active_processes(timeout=1.0)
+        assert proc.poll() is not None
+    finally:
+        if proc.poll() is None:
+            proc.kill()

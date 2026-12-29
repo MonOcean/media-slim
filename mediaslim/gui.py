@@ -8,6 +8,7 @@ import threading
 import time
 
 from .app_paths import resolve_data_paths
+from .tools import terminate_active_processes
 from .web.server import create_app, find_free_port
 
 
@@ -71,6 +72,24 @@ class _Api:
         return str(result)
 
 
+def _shutdown_and_exit() -> None:
+    """Force the desktop process to exit and release tool/file locks immediately."""
+    try:
+        terminate_active_processes()
+    finally:
+        os._exit(0)
+
+
+def _bind_close_hook(window, callback) -> None:
+    events = getattr(window, "events", None)
+    closed = getattr(events, "closed", None)
+    if closed is not None:
+        try:
+            closed += callback
+        except Exception:
+            pass
+
+
 def main() -> int:
     try:
         import webview
@@ -93,9 +112,24 @@ def main() -> int:
             js_api=api,
         )
         api.set_window(window)
+        closed = {"called": False}
+
+        def _on_close(*_args) -> None:
+            if closed["called"]:
+                return
+            closed["called"] = True
+            _shutdown_and_exit()
+
+        _bind_close_hook(window, _on_close)
         webview.start()
+        if not closed["called"]:
+            _on_close()
         return 0
     except Exception as exc:
+        try:
+            terminate_active_processes()
+        except Exception:
+            pass
         _show_error(f"MediaSlim 无法启动：\n\n{type(exc).__name__}: {exc}")
         return 1
 

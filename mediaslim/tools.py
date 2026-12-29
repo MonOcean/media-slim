@@ -9,8 +9,51 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+
+
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PROCESSES: set[subprocess.Popen] = set()
+
+
+def register_process(proc: subprocess.Popen) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_PROCESSES.add(proc)
+
+
+def unregister_process(proc: subprocess.Popen) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_PROCESSES.discard(proc)
+
+
+def terminate_active_processes(timeout: float = 2.0) -> None:
+    """Best-effort termination of child tools so a closed window can release files."""
+    with _ACTIVE_LOCK:
+        procs = list(_ACTIVE_PROCESSES)
+    for proc in procs:
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+    deadline = time.monotonic() + max(0.0, timeout)
+    for proc in procs:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            pass
+    for proc in procs:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
 
 TOOL_NAMES = {
@@ -89,11 +132,46 @@ def discover_tools() -> ToolSet:
 
 
 def run_tool(cmd: list[str], timeout: float = 120.0, *, env: dict | None = None) -> subprocess.CompletedProcess:
-    return subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=timeout, check=False, env=env,
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        encoding="utf-8", errors="replace", env=env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
     )
+    register_process(proc)
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.communicate()
+            raise
+    finally:
+        unregister_process(proc)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+
+
+def run_tool_bytes(cmd: list[str], timeout: float = 120.0, *, env: dict | None = None) -> subprocess.CompletedProcess:
+    proc = subprocess.Popen(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
+    )
+    register_process(proc)
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            proc.communicate()
+            raise
+    finally:
+        unregister_process(proc)
+    return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 
 def tool_versions(tools: ToolSet) -> dict[str, str]:

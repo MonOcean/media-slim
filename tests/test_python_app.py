@@ -852,6 +852,18 @@ def test_lossless_preset_skips_high_quality_jpeg_and_16bit_png(tmp_path):
     assert by_name["deep.png"]["error_code"] == "LOSSLESS_UNSUPPORTED"
     assert (source / "good.jpg").exists() and (source / "deep.png").exists()
 
+    # All-skipped lossless preflight explains why instead of looking stuck/empty.
+    only_skipped = tmp_path / "only_skipped"
+    only_skipped.mkdir()
+    Image.new("RGB", (640, 480), (120, 130, 140)).save(only_skipped / "good.jpg", "JPEG", quality=95)
+    job2 = create_and_prepare(store, fs, ToolSet(), str(only_skipped), mode="image",
+                              cleanup="keep", preset="lossless", adaptive=True,
+                              extract=False, concurrency=1)
+    pf2 = json.loads(job2["preflight_json"])
+    assert pf2["candidate_count"] == 0
+    assert pf2["skipped_by_reason"].get("SOURCE_ALREADY_GOOD") == 1
+    assert any("无损预设已跳过全部候选" in w for w in pf2["warnings"])
+
 
 def test_lossless_image_encode_args_and_pixel_verifier(tmp_path):
     from PIL import Image

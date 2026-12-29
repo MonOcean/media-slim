@@ -25,7 +25,7 @@ from .core.quality import display_dimensions
 from .platforms import create_filesystem
 from .scanner import scan_tree
 from .store import utcnow
-from .tools import ToolSet, run_tool
+from .tools import ToolSet, run_tool, run_tool_bytes
 
 
 PHASH_ALGO = "mediaslim-phash-dct-v1"
@@ -330,12 +330,11 @@ def compute_image_features(path: str) -> dict:
 
 
 def _frame_gray_binary(tools: ToolSet, path: str, t_sec: float) -> bytes | None:
-    import subprocess
-    r = subprocess.run([
+    r = run_tool_bytes([
         tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
         "-ss", f"{max(0.0, t_sec):.3f}", "-i", path, "-frames:v", "1",
         "-vf", "scale=32:32,format=gray", "-f", "rawvideo", "-",
-    ], capture_output=True, timeout=120)
+    ], 120)
     return r.stdout[:1024] if r.returncode == 0 and len(r.stdout) >= 1024 else None
 
 

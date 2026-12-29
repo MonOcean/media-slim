@@ -59,3 +59,39 @@ def test_session_raises_on_missing_file(tmp_path):
     with ExifToolSession(tools) as session:
         with pytest.raises(ExifToolError):
             session.read_image_metadata_json(str(tmp_path / "missing.jpg"))
+
+
+def test_ready_marker_accepts_lf_and_crlf():
+    lf = bytearray(b'{"a":1}\n{ready}\n')
+    crlf = bytearray(b'{"a":1}\r\n{ready}\r\n')
+    assert ExifToolSession._find_ready(lf) == (8, 16)
+    idx, end = ExifToolSession._find_ready(crlf)
+    assert idx == 9 and crlf[idx:end] == b"{ready}\r\n"
+    assert ExifToolSession._find_ready(bytearray(b'{"x":"{ready} in text"}\n')) == (-1, -1)
+
+
+def test_session_handles_crlf_ready_marker_from_helper(tmp_path):
+    import os
+    import sys
+    if sys.platform == "win32":
+        pytest.skip("shebang test helper is POSIX-only; _find_ready covers CRLF parsing")
+    from mediaslim.tools import ToolSet
+    helper = tmp_path / "fake_exiftool.py"
+    helper.write_text(
+        "#!/usr/bin/env python3\n"
+        "import sys\n"
+        "while True:\n"
+        "    line = sys.stdin.buffer.readline()\n"
+        "    if not line:\n"
+        "        break\n"
+        "    if line.strip() == b'-stay_open':\n"
+        "        break\n"
+        "    if line.strip() == b'-execute':\n"
+        "        sys.stdout.buffer.write(b'[{\"IFD0:Make\":\"Test\"}]\\r\\n{ready}\\r\\n')\n"
+        "        sys.stdout.buffer.flush()\n",
+        encoding="utf-8",
+    )
+    os.chmod(helper, 0o755)
+    with ExifToolSession(ToolSet(exiftool=str(helper)), timeout=5.0) as session:
+        data = session.read_image_metadata_json(str(tmp_path / "any.jpg"))
+    assert '"IFD0:Make"' in data
