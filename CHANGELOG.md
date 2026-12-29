@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- 修复 Windows NVIDIA NVENC 硬件编码自检在 RTX 30/40/50 系显卡上必然失败（`Invalid argument`）的问题：自检合成画面由 `128x72` 调整为 `256x144`，满足 Turing 及更新架构 HEVC 编码最小宽度 129 px 的要求；同时放宽自检错误详情截断长度，避免真正的 NVENC 初始化错误行被尾部线程错误覆盖。
+
 ## 0.7.0 — 2026-12-30
 
 ### Changed

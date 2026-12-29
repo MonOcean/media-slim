@@ -272,9 +272,10 @@ def _selftest_encode(tools: ToolSet, backend: str) -> tuple[bool, str]:
     workdir = tempfile.mkdtemp(prefix="mediaslim-hwcheck-")
     out = os.path.join(workdir, "probe.mp4")
     encoder = "hevc_nvenc" if backend == "nvenc" else "hevc_videotoolbox"
+    # Turing+ NVENC requires width >= 129 for HEVC; 128-wide clips fail with EINVAL.
     cmd = [
         tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-f", "lavfi", "-i", "testsrc2=size=128x72:rate=10", "-t", "0.3",
+        "-f", "lavfi", "-i", "testsrc2=size=256x144:rate=10", "-t", "0.3",
         "-frames:v", "3", "-c:v", encoder,
     ]
     if backend == "nvenc":
@@ -288,7 +289,7 @@ def _selftest_encode(tools: ToolSet, backend: str) -> tuple[bool, str]:
         r = run_tool(cmd, 30)
         if r.returncode != 0 or not os.path.isfile(out) or os.path.getsize(out) <= 0:
             err = (r.stderr or r.stdout or f"ffmpeg 退出码 {r.returncode}").strip()
-            return False, err[-300:]
+            return False, err[-600:]
         return True, ""
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"

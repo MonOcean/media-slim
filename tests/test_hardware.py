@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import threading
 import time
 
@@ -92,6 +93,32 @@ def test_detect_apple_videotoolbox_success_and_intel_rejection(monkeypatch):
     monkeypatch.setattr(hw.platform, "machine", lambda: "x86_64")
     cap_intel = detect_hardware(ToolSet(ffmpeg="ffmpeg"))
     assert not cap_intel.available and "Apple Silicon" in cap_intel.reason
+
+
+def test_nvenc_selftest_uses_resolution_above_turing_minimum(monkeypatch):
+    captured = {}
+
+    class _Result:
+        returncode = 1
+        stdout = ""
+        stderr = "probe-failed"
+
+    def fake_run(cmd, timeout):
+        captured["cmd"] = cmd
+        return _Result()
+
+    monkeypatch.setattr(hw, "_nvenc_tune_for_ffmpeg", lambda ffmpeg: "hq")
+    monkeypatch.setattr(hw, "run_tool", fake_run)
+    ok, detail = hw._selftest_encode(ToolSet(ffmpeg="ffmpeg"), "nvenc")
+    assert ok is False and "probe-failed" in detail
+    cmd = captured["cmd"]
+    source = cmd[cmd.index("-i") + 1]
+    match = re.search(r"size=(\d+)x(\d+)", source)
+    assert match
+    width, height = int(match.group(1)), int(match.group(2))
+    # HEVC NVENC on Turing+ rejects widths below 129 with NV_ENC_ERR_INVALID_PARAM.
+    assert width >= 130 and height >= 130
+    assert width % 2 == 0 and height % 2 == 0
 
 
 def test_hardware_encode_lock_serializes_threads():
