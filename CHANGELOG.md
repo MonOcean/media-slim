@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.1 — 2026-12-29
+
+### Fixed
+
+- Windows folder picker did nothing in the native client: pywebview 6 removed the module-level `create_file_dialog`, so both the new-job and duplicate-analysis pickers now use the window's `create_file_dialog(FileDialog.FOLDER)` (with legacy constant fallback).
+- Duplicate-analysis picker no longer flashes a console window: it uses the native pywebview dialog, and the browser fallback runs PowerShell with hidden/no-console flags.
+- Default preset is now `lossless` (visual lossless) across the web form, CLI, Web API, sample mode, and engine defaults.
+- Simplified the desktop UI copy: removed the hero tagline, decorative kickers, step/privacy descriptions, and long helper paragraphs; kept functional risk warnings and preflight results.
+
 ## 0.4.0 — 2026-12-29
 
 ### Added
