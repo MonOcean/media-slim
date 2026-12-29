@@ -13,7 +13,7 @@ def test_probe_video_uses_single_ffprobe_call(monkeypatch):
         "format": {"format_name": "mp4", "duration": "1.0", "size": "100"},
         "streams": [{"index": 0, "codec_type": "video", "codec_name": "h264",
                      "width": 320, "height": 240, "avg_frame_rate": "25/1",
-                     "r_frame_rate": "25/1", "pix_fmt": "yuv420p"}],
+                     "r_frame_rate": "25/1", "pix_fmt": "yuv420p", "bit_rate": "1000000"}],
         "chapters": [],
         "frames": [{"media_type": "video", "stream_index": 0, "side_data_list": []}],
     }
@@ -93,3 +93,69 @@ def test_jpeg_quality_estimation_from_quantization_tables():
             os.unlink(path)
         except OSError:
             pass
+
+
+def test_packet_sample_intervals_start_plus_middle_and_budget():
+    segs, total = mediaprobe.packet_sample_intervals(30.0)
+    assert segs == [(0.0, 30.0)] and total == 30.0
+    segs, total = mediaprobe.packet_sample_intervals(3600.0)
+    assert total == mediaprobe.PACKET_ESTIMATE_MAX_SECONDS
+    assert segs == [(0.0, 30.0), (1785.0, 30.0)]
+    assert mediaprobe.packet_read_intervals(3600.0) == "0.000%+30.000,49.583%+30.000"
+
+
+def test_probe_video_uses_sampled_packet_estimate_when_stream_bitrate_missing(monkeypatch):
+    calls = []
+    payload = {
+        "format": {"format_name": "matroska,webm", "duration": "120.0", "size": "100"},
+        "streams": [{"index": 0, "codec_type": "video", "codec_name": "h264",
+                     "width": 1920, "height": 1080, "avg_frame_rate": "30/1",
+                     "r_frame_rate": "30/1", "pix_fmt": "yuv420p"}],
+        "chapters": [],
+        "frames": [{"media_type": "video", "stream_index": 0, "side_data_list": []}],
+    }
+
+    class R:
+        def __init__(self, stdout):
+            self.returncode = 0
+            self.stdout = stdout
+            self.stderr = ""
+
+    def fake_run(cmd, timeout=120.0, **kw):
+        calls.append(cmd)
+        if "-show_packets" in cmd or "packet=size" in cmd:
+            return R("100000\n" * 12)  # 1.2 MB over 60 sampled seconds => 160 kbps
+        if "-show_entries" in cmd and "packet=size" in cmd:
+            return R("100000\n" * 12)
+        return R(json.dumps(payload))
+
+    monkeypatch.setattr(mediaprobe, "run_tool", fake_run)
+    probe = mediaprobe.probe_video(ToolSet(ffprobe="/bin/ffprobe"), "/tmp/x.mkv")
+    assert len(calls) == 2
+    assert any("packet=size" in c for c in calls[1])
+    assert any("-read_intervals" in c for c in calls[1])
+    assert probe.primary_video.packet_bit_rate == 160000
+    sig = mediaprobe.video_quality_signals(probe)
+    assert sig.bitrate_source.value == "PACKET_ESTIMATE"
+    assert sig.video_bitrate_bps == 160000
+
+
+def test_real_mkv_without_stream_bitrate_uses_packet_estimate(tmp_path):
+    tools = discover_tools()
+    if not (tools.ffmpeg and tools.ffprobe):
+        pytest.skip("external tools not available")
+    clip = tmp_path / "clip.mkv"
+    r = subprocess.run([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+        "-i", "testsrc2=size=320x240:rate=25", "-t", "1", "-c:v", "libx264",
+        "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip),
+    ], capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+    probe = mediaprobe.probe_video(tools, str(clip))
+    v = probe.primary_video
+    assert v is not None and not v.bit_rate
+    assert v.packet_bit_rate and v.packet_bit_rate > 0
+    sig = mediaprobe.video_quality_signals(probe)
+    assert sig.bitrate_source.value == "PACKET_ESTIMATE"
+    assert sig.video_bitrate_bps == v.packet_bit_rate

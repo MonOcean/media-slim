@@ -143,7 +143,7 @@ def test_web_ui_contains_new_presets_and_trash_option_and_trash_labels(tmp_path)
     app = create_app(paths)
     client = app.test_client()
     html = client.get("/").get_data(as_text=True)
-    for text in ("无损", "一般", "低质转化", "移入回收站", "cleanupRiskHint"):
+    for text in ("无损", "一般", "低质转化", "移入回收站", "cleanupRiskHint", "zoomViewer"):
         assert text in html
 
     from mediaslim.store import JobStore

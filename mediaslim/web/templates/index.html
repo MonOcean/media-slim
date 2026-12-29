@@ -181,6 +181,24 @@
   <span id="dataDirFooter"></span>
 </footer>
 
+<div id="zoomViewer" class="zoom-viewer" hidden>
+  <div class="zoom-toolbar">
+    <strong id="zoomTitle"></strong>
+    <span class="zoom-scale" id="zoomScale">100%</span>
+    <button type="button" class="btn quiet sm" data-zoom="out">−</button>
+    <button type="button" class="btn quiet sm" data-zoom="in">＋</button>
+    <button type="button" class="btn quiet sm" data-zoom="fit">适应</button>
+    <button type="button" class="btn quiet sm" data-zoom="actual">100%</button>
+    <label class="zoom-split-label">对比 <input type="range" id="zoomCompare" min="0" max="100" value="50"></label>
+    <button type="button" class="btn quiet sm" id="zoomClose">关闭</button>
+  </div>
+  <div class="zoom-stage" id="zoomStage">
+    <div class="zoom-canvas" id="zoomCanvas">
+      <img id="zoomBase" alt="原图">
+      <img id="zoomTop" class="zoom-top" alt="压缩后">
+    </div>
+  </div>
+</div>
 <div id="toast" class="toast" role="status"></div>
 <script src="{{ url_for('static', filename='app.js', v=app_version.split('+')[0]) }}"></script>
 </body>

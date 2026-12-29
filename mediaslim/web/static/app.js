@@ -94,7 +94,131 @@
     }
   }
 
+  const Zoom = {
+    scale: 1, x: 0, y: 0, fitScale: 1, naturalW: 0, naturalH: 0,
+    dragging: false, startX: 0, startY: 0, originX: 0, originY: 0,
+  };
+
+  function clampZoom(value) { return Math.max(0.05, Math.min(20, value)); }
+
+  function applyZoomTransform() {
+    const canvas = $("#zoomCanvas");
+    if (!canvas) return;
+    canvas.style.transform = "translate(-50%, -50%) translate(" + Zoom.x + "px, " + Zoom.y + "px) scale(" + Zoom.scale + ")";
+    const label = $("#zoomScale");
+    if (label) label.textContent = Math.round(Zoom.scale * 100) + "%";
+  }
+
+  function setZoom(scale, x, y) {
+    Zoom.scale = clampZoom(scale);
+    if (x !== undefined) Zoom.x = x;
+    if (y !== undefined) Zoom.y = y;
+    applyZoomTransform();
+  }
+
+  function fitZoom() {
+    const stage = $("#zoomStage");
+    if (!stage || !Zoom.naturalW || !Zoom.naturalH) return;
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const fit = Math.min(rect.width / Zoom.naturalW, rect.height / Zoom.naturalH, 1);
+    Zoom.fitScale = fit || 1;
+    setZoom(Zoom.fitScale, 0, 0);
+  }
+
+  function updateZoomCompare(value) {
+    const top = $("#zoomTop");
+    if (top) top.style.clipPath = "inset(0 0 0 " + Number(value) + "%)";
+  }
+
+  function closeZoomViewer() {
+    const viewer = $("#zoomViewer");
+    if (!viewer || viewer.hidden) return;
+    viewer.hidden = true;
+    document.body.classList.remove("zoom-open");
+    const base = $("#zoomBase"), top = $("#zoomTop");
+    if (base) { base.onload = null; base.removeAttribute("src"); }
+    if (top) top.removeAttribute("src");
+  }
+
+  function openZoomViewer(title, originalUrl, convertedUrl, compare) {
+    const viewer = $("#zoomViewer");
+    if (!viewer) return;
+    $("#zoomTitle").textContent = title || "";
+    const base = $("#zoomBase"), top = $("#zoomTop");
+    Zoom.naturalW = 0; Zoom.naturalH = 0; Zoom.scale = 1; Zoom.x = 0; Zoom.y = 0;
+    viewer.hidden = false;
+    document.body.classList.add("zoom-open");
+    base.style.visibility = "hidden";
+    top.style.visibility = "hidden";
+    const onLoaded = () => {
+      if (viewer.hidden) return;
+      Zoom.naturalW = base.naturalWidth;
+      Zoom.naturalH = base.naturalHeight;
+      base.style.visibility = "visible";
+      top.style.visibility = "visible";
+      fitZoom();
+    };
+    base.onload = onLoaded;
+    base.src = originalUrl;
+    top.src = convertedUrl;
+    if (base.complete && base.naturalWidth) onLoaded();
+    const cmp = $("#zoomCompare");
+    cmp.value = String(compare == null ? 50 : compare);
+    updateZoomCompare(cmp.value);
+    applyZoomTransform();
+  }
+
+  function bindZoomEvents() {
+    const viewer = $("#zoomViewer");
+    if (!viewer) return;
+    $("#zoomClose").addEventListener("click", closeZoomViewer);
+    $$("#zoomViewer [data-zoom]").forEach((btn) => btn.addEventListener("click", () => {
+      const action = btn.dataset.zoom;
+      if (action === "in") setZoom(Zoom.scale * 1.25);
+      else if (action === "out") setZoom(Zoom.scale / 1.25);
+      else if (action === "actual") setZoom(1, 0, 0);
+      else if (action === "fit") fitZoom();
+    }));
+    $("#zoomCompare").addEventListener("input", (e) => updateZoomCompare(e.target.value));
+    const stage = $("#zoomStage");
+    stage.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      setZoom(Zoom.scale * (e.deltaY < 0 ? 1.15 : 1 / 1.15));
+    }, { passive: false });
+    stage.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
+      Zoom.dragging = true;
+      stage.classList.add("is-dragging");
+      Zoom.startX = e.clientX; Zoom.startY = e.clientY;
+      Zoom.originX = Zoom.x; Zoom.originY = Zoom.y;
+      try { stage.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+    });
+    stage.addEventListener("pointermove", (e) => {
+      if (!Zoom.dragging) return;
+      Zoom.x = Zoom.originX + (e.clientX - Zoom.startX);
+      Zoom.y = Zoom.originY + (e.clientY - Zoom.startY);
+      applyZoomTransform();
+    });
+    const endDrag = (e) => {
+      if (!Zoom.dragging) return;
+      Zoom.dragging = false;
+      stage.classList.remove("is-dragging");
+      try { stage.releasePointerCapture(e.pointerId); } catch (_) { /* ignore */ }
+    };
+    stage.addEventListener("pointerup", endDrag);
+    stage.addEventListener("pointercancel", endDrag);
+    stage.addEventListener("dblclick", () => {
+      if (Math.abs(Zoom.scale - 1) < 0.01) fitZoom();
+      else setZoom(1, 0, 0);
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !viewer.hidden) closeZoomViewer();
+    });
+  }
+
   function bindGlobalEvents() {
+    bindZoomEvents();
     $$(".nav-btn").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
     $("#showAllBtn").addEventListener("click", () => switchView("history"));
     $("#newTaskFromActive").addEventListener("click", () => switchView("new"));
@@ -537,6 +661,22 @@
         if (top) top.style.clipPath = "inset(0 0 0 " + input.value + "%)";
       });
     });
+    $$(".compare-wrap", panel).forEach((wrap) => {
+      wrap.addEventListener("click", (ev) => {
+        if (ev.target && ev.target.closest("input")) return;
+        const imgs = wrap.querySelectorAll("img");
+        if (imgs.length >= 2) {
+          openZoomViewer(wrap.dataset.title || "", imgs[0].src, imgs[1].src,
+                         Number(wrap.querySelector(".compare-range")?.value ?? 50));
+        }
+      });
+    });
+    $$(".sample-frame-pair", panel).forEach((pair) => {
+      pair.addEventListener("click", () => {
+        const imgs = pair.querySelectorAll("img");
+        if (imgs.length >= 2) openZoomViewer(pair.dataset.title || "", imgs[0].src, imgs[1].src, 50);
+      });
+    });
     bindSampleVideoSync();
   }
 
@@ -615,7 +755,7 @@
             (item.unsupported_metadata.length > 8 ? " …" : "") + '（仅预览提示）</div>';
         }
         if (item.kind === "image") {
-          html += '<div class="compare-wrap">';
+          html += '<div class="compare-wrap" data-title="' + esc(item.relative_path) + '" title="点击全屏放大">';
           html += '<img class="compare-base" src="' + esc(baseUrl + encodeURIComponent(item.original_preview)) + '" alt="原图">';
           html += '<img class="compare-top" src="' + esc(baseUrl + encodeURIComponent(item.converted_preview)) + '" alt="压缩后" style="clip-path: inset(0 0 0 50%)">';
           html += '<span class="compare-tag left">原图</span><span class="compare-tag right">压缩后</span>';
@@ -634,8 +774,8 @@
           html += '</div>';
           if (item.frames && item.frames.length) {
             html += '<div class="sample-frames">';
-            item.frames.forEach((fr) => {
-              html += '<div class="sample-frame-pair">' +
+            item.frames.forEach((fr, frameIdx) => {
+              html += '<div class="sample-frame-pair" data-title="' + esc(item.relative_path + " 帧 " + (frameIdx + 1)) + '" title="点击全屏放大">' +
                 '<img src="' + esc(baseUrl + encodeURIComponent(fr.original)) + '" alt="原片帧">' +
                 '<img src="' + esc(baseUrl + encodeURIComponent(fr.converted)) + '" alt="压缩后帧">' +
                 '</div>';

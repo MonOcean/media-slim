@@ -423,6 +423,8 @@ class VideoStreamInfo:
     content_light_level: str = ""
     is_dolby_vision: bool = False
     tags: dict[str, str] = field(default_factory=dict)
+    #: Video-stream bitrate estimated by sampling packet sizes (no stream bit_rate).
+    packet_bit_rate: int | None = None
 
     @property
     def is_hdr(self) -> bool:

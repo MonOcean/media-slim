@@ -39,7 +39,7 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 ### 视频码率的来源顺序
 
 1. `ffprobe` 视频流的 `bit_rate` → `BitrateSource.Stream`。
-2. 视频流没有 `bit_rate` 时，读取视频包 `size` 求和 / 时长 → `BitrateSource.PacketEstimate`；标记 “估算 / approximate”。
+2. 视频流没有 `bit_rate` 时，用 `ffprobe -show_packets` 采样视频包 `size` 求平均码率 → `BitrateSource.PacketEstimate`；采样开头与中间两段，总采样时长上限 60 秒（短视频读取全部），标记 “估算 / approximate”。
 3. 仍无法得到视频流码率时，使用**文件总码率**作为视频码率的**上界** → `BitrateSource.TotalUpperBound`。总码率包含音频、字幕、封装开销：
    - 总码率 `bppf < 0.03` 可判 `very_low`；
    - `< 0.06` 可判至少 `low`；

@@ -21,6 +21,67 @@ class ProbeError(RuntimeError):
     pass
 
 
+#: Packet sampling for BitrateSource.PACKET_ESTIMATE: start + middle segments,
+#: total sampled duration capped at this many seconds.
+PACKET_ESTIMATE_MAX_SECONDS = 60.0
+
+
+def packet_sample_intervals(duration: float,
+                            max_seconds: float = PACKET_ESTIMATE_MAX_SECONDS
+                            ) -> tuple[list[tuple[float, float]], float]:
+    """Return (segments [(start_sec, length_sec)], total_seconds) for sampling.
+
+    Short videos are sampled in full; longer videos sample the beginning and the
+    middle, each with half of the budget, so total duration never exceeds
+    ``max_seconds``.
+    """
+    duration = max(0.0, float(duration))
+    budget = max(0.0, float(max_seconds))
+    if duration <= 0 or budget <= 0:
+        return [], 0.0
+    if duration <= budget:
+        return [(0.0, duration)], duration
+    segment = budget / 2.0
+    middle_start = max(0.0, duration / 2.0 - segment / 2.0)
+    return [(0.0, segment), (middle_start, segment)], budget
+
+
+def packet_read_intervals(duration: float,
+                          max_seconds: float = PACKET_ESTIMATE_MAX_SECONDS) -> str:
+    segments, _total = packet_sample_intervals(duration, max_seconds)
+    parts = []
+    for start, length in segments:
+        start_pct = 100.0 * start / duration if duration > 0 else 0.0
+        parts.append(f"{start_pct:.3f}%+{length:.3f}")
+    return ",".join(parts)
+
+
+def estimate_video_bitrate_from_packets(tools: ToolSet, path: str, duration: float,
+                                        timeout: float = 180.0) -> int | None:
+    """Estimate average video-stream bitrate by sampling packet sizes."""
+    if not tools.ffprobe or duration <= 0:
+        return None
+    intervals = packet_read_intervals(duration)
+    segments, total_seconds = packet_sample_intervals(duration)
+    if not intervals or total_seconds <= 0:
+        return None
+    r = run_tool([
+        tools.ffprobe, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "packet=size", "-of", "csv=p=0",
+        "-read_intervals", intervals, "--", path,
+    ], timeout)
+    if r.returncode != 0 or not (r.stdout or "").strip():
+        return None
+    total_bytes = 0
+    for line in r.stdout.splitlines():
+        value = line.strip().split(",")[0].strip()
+        if value.isdigit():
+            total_bytes += int(value)
+    if total_bytes <= 0:
+        return None
+    return int(round(total_bytes * 8.0 / total_seconds))
+
+
 # IJG Annex K luminance quantization table (natural order, matches Pillow's
 # Image.quantization[0]).
 _IJG_LUMA_QTABLE = (
@@ -360,7 +421,16 @@ def probe_video(tools: ToolSet, path: str) -> VideoProbe:
                         frame_data = candidate
                 except json.JSONDecodeError:
                     frame_data = data
-    return parse_video_probe(data, frame_data)
+    probe = parse_video_probe(data, frame_data)
+    v = probe.primary_video
+    if v is not None and not (v.bit_rate and v.bit_rate > 0) and probe.duration_seconds > 0:
+        try:
+            estimated = estimate_video_bitrate_from_packets(tools, path, probe.duration_seconds)
+        except Exception:
+            estimated = None
+        if estimated and estimated > 0:
+            v.packet_bit_rate = estimated
+    return probe
 
 
 def video_quality_signals(probe: VideoProbe) -> VideoQualitySignals:
@@ -373,6 +443,9 @@ def video_quality_signals(probe: VideoProbe) -> VideoQualitySignals:
     if v.bit_rate and v.bit_rate > 0 and fps:
         source = BitrateSource.STREAM
         video_bps = v.bit_rate
+    elif v.packet_bit_rate and v.packet_bit_rate > 0 and fps:
+        source = BitrateSource.PACKET_ESTIMATE
+        video_bps = v.packet_bit_rate
     return VideoQualitySignals(
         width=v.width, height=v.height, rotation=v.rotation, average_frame_rate=v.average_frame_rate,
         bitrate_source=source, video_bitrate_bps=video_bps,
