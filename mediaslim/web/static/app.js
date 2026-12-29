@@ -236,7 +236,7 @@
       }
     });
     $("#baseline").addEventListener("input", onBaselineInput);
-    ["concurrency", "adaptive", "extract"].forEach((id) => {
+    ["concurrency", "adaptive"].forEach((id) => {
       $("#" + id).addEventListener("change", () => invalidatePrepared());
     });
     $$("#modeGroup .seg").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
@@ -380,7 +380,6 @@
       preset: S.preset,
       baseline: Number($("#baseline").value),
       adaptive: $("#adaptive").checked,
-      extract: $("#extract").checked,
       concurrency: Number($("#concurrency").value || 2),
       allow_metadata_loss: false,
     };

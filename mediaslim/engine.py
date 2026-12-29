@@ -434,7 +434,7 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
 
 def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str = "image",
                        cleanup: str = "after", preset: str = DEFAULT_PRESET,
-                       baseline: int | None = None, adaptive: bool = True, extract: bool = True,
+                       baseline: int | None = None, adaptive: bool = True, extract: bool = False,
                        concurrency: int = 2, allow_metadata_loss: bool = False) -> dict:
     """Create a job, scan + analyse + preflight it, and return the job row."""
     mode = normalize_mode(mode)

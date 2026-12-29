@@ -409,11 +409,10 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             baseline = body.get("baseline")
             baseline = baseline_for(mode, preset, int(baseline) if baseline is not None and baseline != "" else None)
             adaptive = bool(body.get("adaptive", True))
-            extract = bool(body.get("extract", True))
             concurrency = int(body.get("concurrency", 2))
             allow_metadata_loss = bool(body.get("allow_metadata_loss", False))
             job = create_and_prepare(rt().store, rt().fs, rt().tools, root, mode, cleanup, preset,
-                                     baseline, adaptive, extract, concurrency,
+                                     baseline, adaptive, False, concurrency,
                                      allow_metadata_loss=allow_metadata_loss)
             return jsonify(rt().detail(job["id"]))
         except Exception as exc:

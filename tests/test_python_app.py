@@ -1213,3 +1213,19 @@ def test_cleanup_phase_stops_when_cancel_requested_mid_cleanup(tmp_path):
     after = store.get_item(item["id"])
     assert after["state"] == "COMMITTED"
     assert (root / "photo.jpg").exists()
+
+
+def test_compression_job_never_extracts_features(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    photo = source / "photo.jpg"
+    _make_jpeg(tools, str(photo))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
+                             preset="general", adaptive=True, extract=True, concurrency=1)
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+    assert not (source / "file-fp.db").exists()
+    assert not photo.exists()

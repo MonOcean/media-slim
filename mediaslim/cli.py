@@ -62,7 +62,7 @@ def cmd_prepare(args) -> int:
     store, fs, tools = _store(args)
     job = create_and_prepare(
         store, fs, tools, args.root, mode=args.mode, cleanup=args.cleanup, preset=args.preset,
-        baseline=args.baseline, adaptive=args.adaptive, extract=args.extract, concurrency=args.concurrency,
+        baseline=args.baseline, adaptive=args.adaptive, extract=False, concurrency=args.concurrency,
         allow_metadata_loss=getattr(args, "allow_metadata_loss", False),
     )
     if args.json:
@@ -113,7 +113,7 @@ def cmd_convert(args) -> int:
     store, fs, tools = _store(args)
     job = create_and_prepare(
         store, fs, tools, args.root, mode=args.mode, cleanup=args.cleanup, preset=args.preset,
-        baseline=args.baseline, adaptive=args.adaptive, extract=args.extract, concurrency=args.concurrency,
+        baseline=args.baseline, adaptive=args.adaptive, extract=False, concurrency=args.concurrency,
         allow_metadata_loss=getattr(args, "allow_metadata_loss", False),
     )
     pf = json.loads(job.get("preflight_json") or "{}")
@@ -322,7 +322,6 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--preset", choices=["lossless", "general", "low_quality", "custom"], default="lossless")
         sp.add_argument("--baseline", type=int, default=None)
         sp.add_argument("--adaptive", action=argparse.BooleanOptionalAction, default=True)
-        sp.add_argument("--extract", action=argparse.BooleanOptionalAction, default=True)
         sp.add_argument("--concurrency", type=int, default=2)
         sp.add_argument("--allow-metadata-loss", action="store_true",
                         help="预检时允许丢弃 WebP 不兼容元数据并继续压缩")
