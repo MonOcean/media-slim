@@ -28,6 +28,8 @@
 
 ## 本地开发环境
 
+合成测试素材：`tests/sample_media/`（拉取源码后可直接作为 UI 预检/试样/重复分析目录；发布包内为 `sample-media/`）。
+
 要求 Python 3.11+；运行转换需要外部工具：`ffmpeg`/`ffprobe`（libx265 + 10-bit 解码）、no-WIC `cwebp`、`ExifTool`。
 
 ```bash

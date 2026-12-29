@@ -157,11 +157,13 @@ python3 -m mediaslim retry-cleanup <jobId>
 
 ## 测试与开发
 
+仓库内置合成测试素材：`tests/sample_media/`（JPEG/PNG，可直接作为预检、试样对比或重复分析的测试目录）；发布包中对应 `sample-media/`。
+
 ```bash
 python3 -m pytest tests -q
 ```
 
-当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检、Web API、试样模式、元数据预扫许可与 pywebview 客户端入口，共 **188** 个测试。测试只用系统临时目录与合成样本。
+当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检、Web API、试样模式、元数据预扫许可与 pywebview 客户端入口，共 **189** 个测试。测试只用系统临时目录与合成样本。
 
 ### CI / 发布
 

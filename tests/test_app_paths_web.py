@@ -244,3 +244,25 @@ def test_windows_folder_picker_surfaces_failure(monkeypatch):
         assert "dialog failed" in str(exc)
     else:
         raise AssertionError("picker failure must surface an error")
+
+
+def test_web_duplicate_extract_and_analyze_endpoints(tmp_path):
+    from PIL import Image
+    src = tmp_path / "src"
+    src.mkdir()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(src / "a.jpg", "JPEG")
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(src / "b.jpg", "JPEG")
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    client = create_app(paths).test_client()
+    r = client.post("/api/features/extract", json={"root_path": str(src), "mode": "both"})
+    assert r.status_code == 200, r.get_data(as_text=True)[:300]
+    body = r.get_json()
+    assert body["filesSeen"] == 2 and body["computed"] == 2 and body["failed"] == 0
+    assert (src / "file-fp.db").is_file()
+    r2 = client.get("/api/duplicates", query_string={"root_path": str(src), "threshold": 8})
+    assert r2.status_code == 200, r2.get_data(as_text=True)[:300]
+    report = r2.get_json()
+    assert report["activeRows"] == 2 and len(report["exactGroups"]) == 1
+    r3 = client.post("/api/features/extract", json={"root_path": "", "mode": "both"})
+    assert r3.status_code == 400

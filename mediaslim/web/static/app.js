@@ -970,9 +970,27 @@
     return '<div class="empty-state"><b>还没有分析结果</b>' + esc(text) + '</div>';
   }
 
+  async function resolveDupRoot() {
+    let root = $("#dupRoot").value.trim();
+    if (root) return root;
+    try {
+      const picked = await pickFolderPath();
+      if (picked) {
+        $("#dupRoot").value = picked;
+        root = picked.trim();
+      }
+    } catch (err) { toast(err.message); }
+    if (!root) {
+      $("#dupStatus").textContent = "请先选择要分析的目录";
+      $("#dupRoot").focus();
+      toast("请先选择要分析的目录");
+    }
+    return root;
+  }
+
   async function extractDupFeatures() {
-    const root = $("#dupRoot").value.trim();
-    if (!root) { toast("请先选择要分析的目录"); return; }
+    const root = await resolveDupRoot();
+    if (!root) return;
     const btn = $("#dupExtract");
     if (btn.disabled) return;
     btn.disabled = true; const old = btn.textContent; btn.textContent = "提取中…";
@@ -989,8 +1007,8 @@
   }
 
   async function analyzeDup() {
-    const root = $("#dupRoot").value.trim();
-    if (!root) { toast("请先选择要分析的目录"); return; }
+    const root = await resolveDupRoot();
+    if (!root) return;
     const btn = $("#dupAnalyze");
     if (btn.disabled) return;
     btn.disabled = true; const old = btn.textContent; btn.textContent = "分析中…";

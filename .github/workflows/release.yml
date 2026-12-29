@@ -68,7 +68,10 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           binary="$(find artifacts -maxdepth 2 -type f -name MediaSlim | head -n 1)"
           test -n "$binary"
-          tar -czf "release/MediaSlim-${version}-linux-x64.tar.gz" -C "$(dirname "$binary")" MediaSlim
+          stage="$(mktemp -d)"
+          cp "$binary" "$stage/MediaSlim"
+          cp -r tests/sample_media "$stage/sample-media"
+          tar -czf "release/MediaSlim-${version}-linux-x64.tar.gz" -C "$stage" MediaSlim sample-media
 
       - name: Package Windows portable ZIP with tools
         if: runner.os == 'Windows'
@@ -84,6 +87,7 @@ jobs:
           New-Item -ItemType Directory -Force $stage | Out-Null
           Copy-Item $exe.FullName (Join-Path $stage 'MediaSlim.exe')
           Copy-Item tools (Join-Path $stage 'tools') -Recurse -Force
+          Copy-Item tests\sample_media (Join-Path $stage 'sample-media') -Recurse -Force
           Copy-Item README.md, LICENSE, THIRD_PARTY.md $stage -Force
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "release/MediaSlim-${version}-windows-x64.zip" -CompressionLevel Optimal
 
