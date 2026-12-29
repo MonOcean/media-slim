@@ -65,6 +65,7 @@ def cmd_prepare(args) -> int:
         baseline=args.baseline, adaptive=args.adaptive, extract=False, concurrency=args.concurrency,
         allow_metadata_loss=getattr(args, "allow_metadata_loss", True),
         min_saving_ratio=getattr(args, "min_saving_percent", 10.0) / 100.0,
+        x265_preset=getattr(args, "x265_preset", "auto"),
     )
     if args.json:
         _json(job)
@@ -117,6 +118,7 @@ def cmd_convert(args) -> int:
         baseline=args.baseline, adaptive=args.adaptive, extract=False, concurrency=args.concurrency,
         allow_metadata_loss=getattr(args, "allow_metadata_loss", True),
         min_saving_ratio=getattr(args, "min_saving_percent", 10.0) / 100.0,
+        x265_preset=getattr(args, "x265_preset", "auto"),
     )
     pf = json.loads(job.get("preflight_json") or "{}")
     if not pf.get("passed"):
@@ -284,12 +286,12 @@ def cmd_version(args) -> int:
     payload = {
         "version": __version__,
         "display_version": display_version(),
-        "quality_policy": "quality-policy-v3",
+        "quality_policy": "quality-policy-v4",
     }
     if getattr(args, "json", False):
         _json(payload)
     else:
-        print(f"MediaSlim Python {display_version()} (quality-policy-v3)")
+        print(f"MediaSlim Python {display_version()} (quality-policy-v4)")
     return 0
 
 
@@ -325,9 +327,15 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--preset", choices=["lossless", "general", "low_quality", "custom"], default="lossless")
         sp.add_argument("--baseline", type=int, default=None)
         sp.add_argument("--adaptive", action=argparse.BooleanOptionalAction, default=True)
-        sp.add_argument("--concurrency", type=int, default=2)
+        sp.add_argument("--concurrency", type=int, default=None,
+                        help="单任务文件并发（1–16；默认图片 8、视频 1）")
         sp.add_argument("--min-saving-percent", type=float, default=10.0,
                         help="最小节省比例（0-100，默认 10%%）")
+        sp.add_argument("--x265-preset",
+                        choices=["auto", "veryslow", "slower", "slow", "medium", "fast",
+                                 "faster", "veryfast", "superfast", "ultrafast"],
+                        default="auto",
+                        help="视频 x265 编码速度（auto：无损=medium，其他=fast）")
         sp.add_argument("--allow-metadata-loss", action=argparse.BooleanOptionalAction, default=True,
                         help="允许丢弃 WebP 不兼容元数据并继续压缩（默认允许；用 --no-allow-metadata-loss 禁止）")
 

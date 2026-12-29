@@ -1,4 +1,4 @@
-"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v3)."""
+"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v4)."""
 
 import pytest
 
@@ -32,6 +32,7 @@ from mediaslim.core.quality import (
     compute_effective_image,
     compute_effective_video,
     create_snapshot,
+    resolve_x265_preset,
     display_dimensions,
     evaluate_image,
     evaluate_video,
@@ -277,7 +278,7 @@ def test_low_gain_defaults_to_ten_percent_and_can_be_overridden():
 
 def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     snap = create_snapshot()
-    assert snap.version == "quality-policy-v3"
+    assert snap.version == "quality-policy-v4"
     assert snap.image_floors["very_low"] == 93
     assert snap.image_floors["low"] == 90
     assert snap.video_caps["very_low"] == 18
@@ -300,7 +301,7 @@ def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
 
 
 def test_quality_policy_constant_surface_and_csharp_aliases():
-    assert QualityPolicy.Version == "quality-policy-v3"
+    assert QualityPolicy.Version == "quality-policy-v4"
     assert QualityPolicy.DefaultImageQuality == 82
     assert QualityPolicy.DefaultVideoCrf == 24
     assert QualityPolicy.VeryLowImageQualityFloor == 93
@@ -311,14 +312,14 @@ def test_quality_policy_constant_surface_and_csharp_aliases():
     assert a.tier == SourceQualityTier.VERY_LOW
     assert QualityPolicy.TierName(SourceQualityTier.VERY_LOW) == "very_low"
     assert QualityPolicy.LowGainThreshold(MediaMode.VIDEO) == 0.10
-    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v3"
+    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v4"
     # snake_case functions also exist as class attributes.
     assert QualityPolicy.evaluate_image is evaluate_image
     # Default policy version is stamped on assessments and effective params.
-    assert a.policy_version == "quality-policy-v3"
+    assert a.policy_version == "quality-policy-v4"
     assert (
         compute_effective(MediaMode.IMAGE, 82, SourceQualityTier.LOW, True).policy_version
-        == "quality-policy-v3"
+        == "quality-policy-v4"
     )
 
 
@@ -443,3 +444,18 @@ def test_v2_preset_table_and_helpers():
     # Container total is an upper bound and can never prove the video stream is high quality.
     assert video_lossless_skip_reason("h264", "yuv420p", 8, 0.50, False) is None
     assert video_lossless_skip_reason("h264", "yuv420p", 8, None, True) is None
+
+def test_x265_preset_defaults_and_explicit_override():
+    assert resolve_x265_preset("lossless") == "medium"
+    assert resolve_x265_preset("general") == "fast"
+    assert resolve_x265_preset("low_quality") == "fast"
+    assert resolve_x265_preset("custom") == "fast"
+    assert resolve_x265_preset("lossless", "auto") == "medium"
+    assert resolve_x265_preset("general", "auto") == "fast"
+    assert resolve_x265_preset("lossless", "fast") == "fast"
+    assert resolve_x265_preset("general", "medium") == "medium"
+    assert resolve_x265_preset("general", "veryslow") == "veryslow"
+    assert resolve_x265_preset("general", "slow") == "slow"
+    assert resolve_x265_preset("general", "ultrafast") == "ultrafast"
+    with pytest.raises(ValueError):
+        resolve_x265_preset("general", "placebo")

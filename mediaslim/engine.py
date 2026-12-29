@@ -9,6 +9,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import subprocess
 import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -27,17 +28,19 @@ from .core.quality import (
     DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, PRESET_BASELINES, SpaceEstimator,
     compute_effective_image, compute_effective_video, evaluate_image, evaluate_video,
     image_lossless_skip_reason, is_lossless_preset, low_gain_threshold,
-    meets_low_gain_threshold, preset_baseline, video_lossless_skip_reason,
+    meets_low_gain_threshold, preset_baseline, resolve_x265_preset, video_lossless_skip_reason,
 )
 from .core.state_machine import determine_terminal
 from .filelock import JobLockError, acquire_job_lock
 from .probe import probe_root, result_to_dict
 from .scanner import scan_tree
 from .store import JobStore, utcnow
-from .tools import ToolSet, run_tool, run_tool_bytes
+from .tools import ToolCancelled, ToolSet, run_tool, run_tool_bytes, run_tool_progress
 
 
 ALLOWED_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
+#: Generous ceiling for long videos on slow CPUs; old 1h cap aborted legitimate encodes.
+VIDEO_ENCODE_TIMEOUT_SECONDS = 24 * 60 * 60
 ALLOWED_SUBTITLE = {"mov_text"}
 
 
@@ -48,6 +51,14 @@ def normalize_mode(value: str) -> str:
     if v in ("video", "视频"):
         return "video"
     raise ValueError("mode 必须是 image 或 video")
+
+
+DEFAULT_IMAGE_CONCURRENCY = 8
+DEFAULT_VIDEO_CONCURRENCY = 1
+
+
+def default_concurrency(mode: str) -> int:
+    return DEFAULT_IMAGE_CONCURRENCY if normalize_mode(mode) == "image" else DEFAULT_VIDEO_CONCURRENCY
 
 
 def normalize_cleanup(value: str) -> str:
@@ -171,6 +182,12 @@ def _fail_item(store: JobStore, item: dict, code: str, message: str) -> None:
                       error_message=message[:500])
 
 
+def _cancel_item(store: JobStore, item: dict) -> None:
+    store.update_item(item["id"], state=FileState.CANCELLED.value,
+                      error_code=ErrorCodes.CANCELLED, error_message="用户已取消",
+                      encode_progress=0)
+
+
 def _load_effective(item: dict) -> int:
     try:
         return int(json.loads(item.get("effective_params_json") or "{}").get("effective"))
@@ -181,6 +198,68 @@ def _load_effective(item: dict) -> int:
 def _job_min_saving_ratio(job: dict, mode: MediaMode) -> float:
     raw = job.get("min_saving_ratio")
     return low_gain_threshold(mode, None if raw is None else float(raw))
+
+
+def _job_x265_preset(job: dict) -> str:
+    raw = job.get("x265_preset")
+    if raw:
+        return str(raw)
+    return resolve_x265_preset(job.get("preset"), None)
+
+
+def video_encode_progress_percent(fields: dict, duration_seconds: float | None) -> float | None:
+    """Map one ffmpeg ``-progress`` block to 0..100 using the source duration."""
+    if str(fields.get("progress") or "").strip().lower() == "end":
+        return 100.0
+    if not duration_seconds or float(duration_seconds) <= 0:
+        return None
+    raw = fields.get("out_time_us") or fields.get("out_time_ms")
+    try:
+        microseconds = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if microseconds < 0:
+        return None
+    pct = 100.0 * (microseconds / 1_000_000.0) / float(duration_seconds)
+    return max(0.0, min(100.0, pct))
+
+
+def _video_progress_callback(store: JobStore, item_id: int, duration_seconds: float | None):
+    last_bucket = [-1]
+
+    def on_progress(fields: dict) -> None:
+        pct = video_encode_progress_percent(fields, duration_seconds)
+        if pct is None:
+            return
+        bucket = 100 if pct >= 100.0 else int(pct)
+        if bucket == last_bucket[0]:
+            return
+        last_bucket[0] = bucket
+        store.update_item(item_id, encode_progress=pct)
+
+    return on_progress
+
+
+def _tool_output_text(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value)
+
+
+def _cancel_requested_checker(store: JobStore, job_id: str, interval: float = 0.5):
+    state = {"at": 0.0, "value": False}
+
+    def check() -> bool:
+        now = time.monotonic()
+        if now - state["at"] >= interval:
+            current = store.get_job(job_id) or {}
+            state["value"] = bool(current.get("cancel_requested"))
+            state["at"] = now
+        return bool(state["value"])
+
+    return check
 
 
 def _load_quality(item: dict) -> dict:
@@ -458,6 +537,7 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         "adaptive": bool(job["adaptive"]),
         "baseline": int(job["baseline"]),
         "concurrency": int(job["concurrency"]),
+        "x265_preset": _job_x265_preset(job),
         "mode": job["mode"],
     }
 
@@ -465,13 +545,17 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
 def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str = "image",
                        cleanup: str = "after", preset: str = DEFAULT_PRESET,
                        baseline: int | None = None, adaptive: bool = True, extract: bool = False,
-                       concurrency: int = 2, allow_metadata_loss: bool = True,
-                       min_saving_ratio: float | None = None) -> dict:
+                       concurrency: int | None = None, allow_metadata_loss: bool = True,
+                       min_saving_ratio: float | None = None,
+                       x265_preset: str | None = None) -> dict:
     """Create a job, scan + analyse + preflight it, and return the job row."""
     mode = normalize_mode(mode)
+    if concurrency is None:
+        concurrency = default_concurrency(mode)
     cleanup = normalize_cleanup(cleanup)
     baseline = baseline_for(mode, preset, baseline)
     validate_options(mode, preset, baseline, concurrency)
+    x265_preset = resolve_x265_preset(preset, x265_preset)
     min_saving_ratio = low_gain_threshold(mode_enum(mode), min_saving_ratio)
     root = fs.normalize(root)
     if not fs.is_dir(root):
@@ -479,7 +563,8 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
 
     job = store.create_job(root, mode, cleanup, preset, baseline, adaptive, extract, concurrency,
                            allow_metadata_loss=allow_metadata_loss,
-                           min_saving_ratio=min_saving_ratio)
+                           min_saving_ratio=min_saving_ratio,
+                           x265_preset=x265_preset)
     job_id = job["id"]
     store.update_job(job_id, status="PREFLIGHTING")
     try:
@@ -745,16 +830,27 @@ def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
             _fail_item(store, item, ErrorCodes.SOURCE_CHANGED, "源文件在预检后发生变化，保留原件")
             return
         item["source_digest"] = source_digest
-        store.update_item(item["id"], state=FileState.ENCODING.value, source_digest=source_digest)
+        store.update_item(item["id"], state=FileState.ENCODING.value, source_digest=source_digest,
+                          encode_progress=0)
         if mode == "image":
             _convert_image(store, fs, tools, job, item, temp, exif_pool=exif_pool,
                            base_meta=base_meta, source_digest=source_digest)
         else:
             _convert_video(store, fs, tools, job, item, temp,
                            source_probe=source_probe, source_digest=source_digest)
+    except ToolCancelled:
+        _delete_temp(fs, temp)
+        _cancel_item(store, item)
     except Exception as exc:
         _delete_temp(fs, temp)
-        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, str(exc))
+        if isinstance(exc, subprocess.TimeoutExpired):
+            tail = _tool_output_text(exc.stderr).strip()
+            message = f"ffmpeg 执行超时（超过 {exc.timeout} 秒）"
+            if tail:
+                message += "：" + tail[-300:]
+        else:
+            message = str(exc)
+        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, message)
     finally:
         if fs.exists(temp):
             _delete_temp(fs, temp)
@@ -855,15 +951,18 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
 
 
 def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe,
-                       effective: int, preset: str, *, x265_preset: str | None = None) -> list[str]:
+                       effective: int, preset: str, *, x265_preset: str | None = None,
+                       progress: bool = False) -> list[str]:
     v = probe.primary_video
     if not v:
         raise ValueError("视频没有视频流")
     hdr = v.is_hdr
     pix_fmt = "yuv420p10le" if (hdr or v.bit_depth > 8) else "yuv420p"
-    x265_preset = x265_preset or ("slow" if is_lossless_preset(preset) else "medium")
-    args = [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
+    x265_preset = x265_preset or resolve_x265_preset(preset, None)
+    args = [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    if progress:
+        args += ["-progress", "pipe:1"]
+    args += ["-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
             "-c:v", "libx265", "-preset", x265_preset, "-crf", str(effective),
             "-pix_fmt", pix_fmt, "-tag:v", "hvc1", "-movflags", "+faststart",
             "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096",
@@ -893,12 +992,36 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
     if reason:
         _skip_item(store, item, reason, "视频特性不支持")
         return
-    args = _video_encode_args(tools, original, temp, source_probe, effective, job["preset"])
-    r = run_tool(args, 3600)
+    args = _video_encode_args(tools, original, temp, source_probe, effective, job["preset"],
+                              x265_preset=_job_x265_preset(job), progress=True)
+    started_at = utcnow()
+    cancel_check = _cancel_requested_checker(store, job["id"])
+    try:
+        r = run_tool_progress(
+            args, VIDEO_ENCODE_TIMEOUT_SECONDS,
+            on_progress=_video_progress_callback(store, item["id"], source_probe.duration_seconds),
+            cancel_check=cancel_check,
+        )
+    except ToolCancelled as exc:
+        store.add_attempt(item["id"], "libx265", _j(args[1:]), None,
+                          _tool_output_text(exc.stderr)[-2000:], effective, None,
+                          started_at=started_at)
+        raise
+    except subprocess.TimeoutExpired as exc:
+        stderr_tail = _tool_output_text(exc.stderr)[-2000:]
+        store.add_attempt(item["id"], "libx265", _j(args[1:]), None, stderr_tail,
+                          effective, None, started_at=started_at)
+        detail = stderr_tail.strip()
+        message = (f"ffmpeg 编码超时（超过 {int(VIDEO_ENCODE_TIMEOUT_SECONDS)} 秒）"
+                   + (f"：{detail[-300:]}" if detail
+                      else "；可尝试更快的视频编码速度 preset 或拆分任务"))
+        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, message)
+        return
     store.add_attempt(item["id"], "libx265", _j(args[1:]), r.returncode, (r.stderr or "")[-2000:],
-                      effective, os.path.getsize(temp) if os.path.isfile(temp) else None)
+                      effective, os.path.getsize(temp) if os.path.isfile(temp) else None,
+                      started_at=started_at)
     if r.returncode != 0 or not fs.exists(temp):
-        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, (r.stderr or r.stdout or "ffmpeg 失败")[:500])
+        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, (r.stderr or "ffmpeg 失败")[:500])
         return
     store.update_item(item["id"], state=FileState.VERIFYING.value)
 
@@ -909,8 +1032,11 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
             return exc
 
     dec, out_probe, out_digest, out_entry = _parallel([
-        lambda: run_tool([tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror",
-                          "-nostdin", "-i", temp, "-f", "null", "-"], 1800),
+        lambda: run_tool_progress(
+            [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-xerror",
+             "-nostdin", "-i", temp, "-f", "null", "-"],
+            1800, cancel_check=cancel_check,
+        ),
         probe_out,
         lambda: _sha256_file(temp),
         lambda: fs.entry(temp),

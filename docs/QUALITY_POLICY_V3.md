@@ -1,3 +1,5 @@
+> 历史文档：当前策略为 `quality-policy-v4`，见 [QUALITY_POLICY_V4.md](QUALITY_POLICY_V4.md)。
+
 # quality-policy-v3
 
 实现：`mediaslim/core/quality.py`；测试：`tests/test_quality_policy.py` 与集成测试。

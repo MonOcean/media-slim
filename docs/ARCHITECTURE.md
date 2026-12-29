@@ -6,7 +6,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| `mediaslim/core/` | 纯领域规则：`quality-policy-v3`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
+| `mediaslim/core/` | 纯领域规则：`quality-policy-v4`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
 | `mediaslim/ports.py` + `platforms/` | `Filesystem` 端口；Windows / macOS / POSIX 适配器分别处理属性、reparse/junction、大小写与 Unicode 差异。 |
 | `mediaslim/store.py` | SQLite `jobs-python.db`：jobs、items、attempts、metadata_checks、journal。 |
 | `mediaslim/engine.py` | 扫描预检、图片/视频转换、提交、清理、暂停/取消/继续、并发调度。 |
@@ -52,9 +52,9 @@
 ## 并发与状态
 
 - 每个 job 有独立的 OS 文件锁（`fcntl.flock` / `msvcrt.locking`），同一 job 只能有一个调度器。
-- `--concurrency N` 控制单任务内转换/清理线程数；`run-jobs --parallel N` 同时运行多个独立任务。
+- `--concurrency N` 控制单任务内转换/清理线程数（1–16；默认图片 8、视频 1）；`run-jobs --parallel N` 同时运行多个独立任务。
 - `JobStore` 使用每线程连接、WAL、`busy_timeout`；线程不会共享同一个 SQLite 连接。
-- 暂停/取消在文件边界生效，并等待在途任务结束后再判定终态。取消永不触发新的清理。
+- 暂停在文件边界生效，并等待在途任务结束后再判定终态；取消会请求正在编码/校验的视频子进程中止（丢弃临时文件、标记 CANCELLED、不提交不清理、保留源文件），等待在途任务到达提交/清理安全边界后再判定终态。取消永不触发新的清理。
 
 ## 特征库
 

@@ -27,7 +27,7 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v3"
+VERSION = "quality-policy-v4"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
@@ -98,6 +98,29 @@ def preset_baseline(mode: MediaMode | str, preset: str) -> int | None:
     key = "image" if _coerce_mode(mode) is MediaMode.IMAGE else "video"
     entry = PRESET_BASELINES.get(str(preset or "").strip().lower())
     return None if entry is None else entry.get(key)
+
+
+#: x265 / libx265 speed presets exposed as a per-job option (veryslow..ultrafast).
+#: Faster presets trade compression efficiency (larger output at the same CRF) for speed.
+X265_PRESETS = (
+    "veryslow", "slower", "slow", "medium", "fast", "faster", "veryfast", "superfast", "ultrafast",
+)
+X265_PRESET_AUTO = "auto"
+
+
+def default_x265_preset(preset: str | None) -> str:
+    """Default x265 preset for a quality preset (lossless=medium, others=fast)."""
+    return "medium" if is_lossless_preset(preset) else "fast"
+
+
+def resolve_x265_preset(preset: str | None, x265_preset: str | None = None) -> str:
+    """Resolve ``auto``/empty to the preset default; validate explicit medium/fast."""
+    raw = str(x265_preset or "").strip().lower()
+    if raw in ("", X265_PRESET_AUTO):
+        return default_x265_preset(preset)
+    if raw not in X265_PRESETS:
+        raise ValueError("视频编码速度必须是 veryslow 到 ultrafast 之间的 x265 preset（或 auto 使用预设默认）")
+    return raw
 
 
 def image_lossless_skip_reason(kind: str, estimated_jpeg_quality: int | None) -> str | None:
@@ -566,7 +589,9 @@ def create_snapshot() -> QualityPolicySnapshot:
             "Threshold conditions are strict less-than comparisons. Image size/bpp signals "
             "apply only to lossy JPEG sources; PNG/BMP/TIFF are tiered by resolution only. "
             "Video bitrate is taken from the stream, then packet estimate; the container "
-            "total bitrate is only an upper bound and can never prove tier=normal."
+            "total bitrate is only an upper bound and can never prove tier=normal. "
+            "Video x265 preset defaults to medium for lossless and fast for other presets; "
+            "jobs may override it with any preset from veryslow to ultrafast."
         ),
     )
 
@@ -674,8 +699,12 @@ class QualityPolicy:
     LosslessSkipVideoBppf = LOSSLESS_SKIP_VIDEO_BPPF
     IsLosslessPreset = staticmethod(is_lossless_preset)
     PresetBaseline = staticmethod(preset_baseline)
+    DefaultX265Preset = staticmethod(default_x265_preset)
+    ResolveX265Preset = staticmethod(resolve_x265_preset)
     is_lossless_preset = staticmethod(is_lossless_preset)
     preset_baseline = staticmethod(preset_baseline)
+    default_x265_preset = staticmethod(default_x265_preset)
+    resolve_x265_preset = staticmethod(resolve_x265_preset)
     ImageLowGainThreshold = IMAGE_LOW_GAIN_THRESHOLD
     VideoLowGainThreshold = VIDEO_LOW_GAIN_THRESHOLD
     DefaultMinSavingRatio = DEFAULT_MIN_SAVING_RATIO
@@ -742,6 +771,10 @@ __all__ = [
     "LOSSLESS_SKIP_VIDEO_BPPF",
     "LOSSLESS_IMAGE_MODES",
     "LOSSLESS_SKIP_VIDEO_CODECS",
+    "X265_PRESETS",
+    "X265_PRESET_AUTO",
+    "default_x265_preset",
+    "resolve_x265_preset",
     "is_lossless_preset",
     "preset_baseline",
     "image_lossless_skip_reason",

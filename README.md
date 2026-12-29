@@ -149,7 +149,7 @@ python3 scripts/build_python_app.py --console    # 保留终端日志，便于�
 | `low_quality`（低质转化） | 75 / `-m 4` | 27 / medium |
 | `custom` | 0–100 / `-m 4` | 0–51 / medium |
 
-“无损”定义为视觉无损：原档已合理压缩且质量充足（JPEG 估算 quality ≥ 90、已是 HEVC/AV1/VP9、高码率 bppf ≥ 0.15）时继续转换收益较小，跳过并保留原档；PNG/BMP/TIFF 用 WebP 无损编码并逐字节校验像素；HDR/10-bit 色彩参数与音频流复制保留。选择非无损预设且清理策略会删除/移动原档时，界面与预检会显示风险提醒。源质量自适应默认开启：源分辨率/体积/码率偏低时自动提高画质下限（图片 quality 下限 90/93，视频 CRF 上限 20/18），只升不降，可关闭；详见 `docs/QUALITY_POLICY_V3.md`。最小节省比例默认 10%，可在高级选项中调整。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
+“无损”定义为视觉无损：原档已合理压缩且质量充足（JPEG 估算 quality ≥ 90、已是 HEVC/AV1/VP9、高码率 bppf ≥ 0.15）时继续转换收益较小，跳过并保留原档；PNG/BMP/TIFF 用 WebP 无损编码并逐字节校验像素；HDR/10-bit 色彩参数与音频流复制保留。选择非无损预设且清理策略会删除/移动原档时，界面与预检会显示风险提醒。源质量自适应默认开启：源分辨率/体积/码率偏低时自动提高画质下限（图片 quality 下限 90/93，视频 CRF 上限 20/18），只升不降，可关闭；详见 `docs/QUALITY_POLICY_V4.md`。最小节省比例默认 10%，可在高级选项中调整。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
 
 ## 命令行与数据
 
@@ -169,7 +169,7 @@ python3 -m mediaslim recover
 python3 -m mediaslim retry-cleanup <jobId>
 ```
 
-- `--concurrency N`：单任务文件并发（1–16，默认 2）
+- `--concurrency N`：单任务文件并发（1–16；默认图片 8、视频 1）
 - `--min-saving-percent N`：最小节省比例（0–100，默认 10）
 - `--parallel N`：`run-jobs` 同时运行的任务数（1–16，默认 2）
 - `--data-dir DIR`：覆盖数据目录
@@ -206,7 +206,7 @@ python3 -m pytest tests -q
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；但仍未与转换 lineage 回填联动。
 - 未启用硬件编码；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等会安全跳过。
 - Windows 真机验证、长路径、SMB 断线、托盘/通知等跨平台场景仍需补充。
-- `quality-policy-v3` 的阈值与 lossless 跳过线（JPEG 估算 quality 90、视频 bppf 0.15）仍是最初经验值，未用大量真实设备样本校准。
+- `quality-policy-v4` 的阈值与 lossless 跳过线（JPEG 估算 quality 90、视频 bppf 0.15）仍是最初经验值，未用大量真实设备样本校准。
 
 ## 许可证
 

@@ -94,11 +94,28 @@
               </label>
               <label class="mini-field">
                 <span>文件并发</span>
-                <input id="concurrency" class="text-input number-input" type="number" min="1" max="16" value="2">
+                <input id="concurrency" class="text-input number-input" type="number" min="1" max="16" value="8">
               </label>
               <label class="mini-field">
                 <span>最小节省 %</span>
                 <input id="minSaving" class="text-input number-input" type="number" min="0" max="100" step="1" value="10">
+              </label>
+            </div>
+            <div class="mini-grid mini-grid-single" id="videoPresetRow" style="margin-top:10px">
+              <label class="mini-field">
+                <span>视频编码速度（x265 preset，仅正式转换生效）</span>
+                <select id="x265Preset" class="text-input number-input">
+                  <option value="auto" selected>自动（无损 → medium，其他 → fast）</option>
+                  <option value="veryslow">veryslow · 最慢，压缩率最高</option>
+                  <option value="slower">slower</option>
+                  <option value="slow">slow</option>
+                  <option value="medium">medium · 画质优先</option>
+                  <option value="fast">fast · 速度优先</option>
+                  <option value="faster">faster</option>
+                  <option value="veryfast">veryfast</option>
+                  <option value="superfast">superfast</option>
+                  <option value="ultrafast">ultrafast · 最快，压缩率最低</option>
+                </select>
               </label>
             </div>
             <label class="check-row"><input id="adaptive" type="checkbox" checked><span>源质量自适应<small>低质量源自动提高画质下限，只升不降</small></span></label>

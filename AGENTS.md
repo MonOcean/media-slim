@@ -12,11 +12,11 @@
 6. 不覆盖已有目标 / `.orig`，不自动加序号；临时输出只能叫 `.mediaslim.<uuid>.tmp`，永不成为正式输出。
 7. 跳过 / 失败 / 取消时不删除源；实际释放字节只在 F8 成功落账后计且只计一次。崩溃恢复不能自动开始新的 F8。
 8. 特征库只读分析不得建库 / 补算 / 改媒体；同 lineage 的源 / 输出配对与待对账行必须排除。
-9. 并发不改变单文件安全条件：每个文件仍独占 F0–F8；调度器只能从持久化队列选取，并发批次也必须等待在途任务到安全边界后才判定暂停/取消/终态。同一 job 只能有一个调度器（job 文件锁）。不要绕过 job 锁或用“共享一个 SqliteConnection”并发访问；`JobStore` 依赖每线程连接 + WAL/busy_timeout。
+9. 并发不改变单文件安全条件：每个文件仍独占 F0–F8；调度器只能从持久化队列选取，并发批次也必须等待在途任务到安全边界后才判定暂停/取消/终态（取消可中止视频编码/校验子进程以尽快到达该边界，但不得在提交后回滚，也不得触发新清理）。同一 job 只能有一个调度器（job 文件锁）。不要绕过 job 锁或用“共享一个 SqliteConnection”并发访问；`JobStore` 依赖每线程连接 + WAL/busy_timeout。
 
 ## 代码地图
 
-- `mediaslim/core/`：`quality-policy-v3`（预设表、视觉无损跳过规则）、路径角色与排除名、回收站路径、状态机、元数据比对。
+- `mediaslim/core/`：`quality-policy-v4`（预设表、视觉无损跳过规则）、路径角色与排除名、回收站路径、状态机、元数据比对。
 - `mediaslim/ports.py` + `platforms/`：`Filesystem` 端口与 Windows / macOS / POSIX 适配。
 - `mediaslim/engine.py`：扫描预检、F0–F8、暂停/取消/继续、并发。
 - `mediaslim/recovery.py`：journal 对账（F5 / F8 / 临时文件）。
@@ -35,7 +35,7 @@ python3 -m pytest tests -q
 python3 scripts/build_python_app.py     # 需要 PyInstaller
 ```
 
-并发入口：`--concurrency N`（单任务文件并发，默认 2，1–16）、`run-jobs <id>... --parallel N`（多任务并行）。`CONCURRENCY` 使用 job 持久化值；不要让它与同一 job 的第二调度器并行。
+并发入口：`--concurrency N`（单任务文件并发，1–16；默认图片 8、视频 1）、`run-jobs <id>... --parallel N`（多任务并行）。`CONCURRENCY` 使用 job 持久化值；不要让它与同一 job 的第二调度器并行。
 
 工具环境变量：`MEDIASLIM_FFMPEG`、`MEDIASLIM_FFPROBE`、`MEDIASLIM_CWEBP`、`MEDIASLIM_EXIFTOOL`、`MEDIASLIM_PERL`、`MEDIASLIM_TOOL_DIR`、`MEDIASLIM_DATA_DIR`。CI 使用 Ubuntu + `ffmpeg webp libimage-exiftool-perl`。
 
@@ -45,7 +45,7 @@ python3 scripts/build_python_app.py     # 需要 PyInstaller
 - 不要把 `.tools/`、`.work/`、`bin/`、`obj/`、`build/`、`*.egg-info/`、`*.db`、测试临时目录或真实媒体提交到仓库。
 - 不要提交任何密钥、token、个人路径、真实用户名 / 邮箱或私有样本。测试路径必须是 `tempfile` 临时目录。
 - 提交前运行全部测试与 `git diff --check`；不要削弱或跳过失败测试来“修绿”。新增安全路径必须有测试。
-- 不改变 `quality-policy-v3` 常量、预设或阈值而不同时更新 `docs/QUALITY_POLICY_V3.md` 与测试、策略版本。
+- 不改变 `quality-policy-v4` 常量、预设或阈值而不同时更新 `docs/QUALITY_POLICY_V4.md` 与测试、策略版本。
 - 不执行涉及用户真实媒体目录的清理命令；验证使用临时合成样本。
 
 ## 已知未完成（不要无依据声称已完成）

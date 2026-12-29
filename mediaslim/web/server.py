@@ -105,7 +105,9 @@ class Runtime:
         unresolved = sum(c["by_state"].get(s, 0) for s in (
             "QUEUED", "ENCODING", "VERIFYING", "COMMITTING", "CLEANUP_PENDING", "CLEANING"
         ))
-        return max(0, min(100, round(100 * (c["total"] - unresolved) / c["total"])))
+        partial = self.store.encoding_progress_total(job_id)
+        score = 100.0 * (c["total"] - unresolved) / c["total"] + partial / c["total"]
+        return max(0, min(100, round(score)))
 
     def item_dict(self, item: dict) -> dict:
         d = dict(item)
@@ -116,6 +118,7 @@ class Runtime:
         if item.get("state") == "CLEANED" and item.get("trash_path"):
             d["state_label"] = "已移入回收站"
         d["file_name"] = os.path.basename(item.get("original_path") or "")
+        d["encode_progress"] = round(float(item.get("encode_progress") or 0.0), 1)
         d["tone"] = {
             "CLEANED": "good", "COMMITTED": "good", "SKIPPED": "warn",
             "FAILED": "bad", "CLEANUP_FAILED": "bad", "CANCELLED": "muted",
@@ -429,16 +432,19 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             baseline = body.get("baseline")
             baseline = baseline_for(mode, preset, int(baseline) if baseline is not None and baseline != "" else None)
             adaptive = bool(body.get("adaptive", True))
-            concurrency = int(body.get("concurrency", 2))
+            raw_concurrency = body.get("concurrency")
+            concurrency = None if raw_concurrency in (None, "") else int(raw_concurrency)
             allow_metadata_loss = bool(body.get("allow_metadata_loss", True))
             raw_min_saving = body.get("min_saving_percent", 10)
             min_saving_percent = float(raw_min_saving)
             if not 0.0 <= min_saving_percent <= 100.0:
                 raise ValueError("最小节省比例必须在 0–100 之间")
+            x265_preset = body.get("x265_preset")
             job = create_and_prepare(rt().store, rt().fs, rt().tools, root, mode, cleanup, preset,
                                      baseline, adaptive, False, concurrency,
                                      allow_metadata_loss=allow_metadata_loss,
-                                     min_saving_ratio=min_saving_percent / 100.0)
+                                     min_saving_ratio=min_saving_percent / 100.0,
+                                     x265_preset=x265_preset)
             return jsonify(rt().detail(job["id"]))
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400

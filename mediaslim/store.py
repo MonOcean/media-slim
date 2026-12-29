@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     extract INTEGER NOT NULL,
     concurrency INTEGER NOT NULL,
     min_saving_ratio REAL NOT NULL DEFAULT 0.10,
+    x265_preset TEXT,
     allow_metadata_loss INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL,
     created_at TEXT NOT NULL,
@@ -63,6 +64,7 @@ CREATE TABLE IF NOT EXISTS items (
     released_bytes INTEGER NOT NULL DEFAULT 0,
     trash_path TEXT,
     extra_json TEXT,
+    encode_progress REAL NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_items_job_state ON items(job_id, state);
@@ -108,7 +110,8 @@ INSERT OR IGNORE INTO meta(key,value) VALUES('app_id','mediaslim');
 
 JOBS_COLUMNS = {
     "root_path", "mode", "cleanup", "preset", "baseline", "adaptive", "extract",
-    "concurrency", "min_saving_ratio", "allow_metadata_loss", "status", "created_at", "started_at",
+    "concurrency", "min_saving_ratio", "x265_preset", "allow_metadata_loss", "status",
+    "created_at", "started_at",
     "finished_at", "pause_requested", "cancel_requested", "preflight_json",
     "error_message", "report_dir",
 }
@@ -117,7 +120,7 @@ ITEM_COLUMNS = {
     "cleanup_target_path", "kind", "source_size", "source_mtime_ns", "source_digest",
     "source_tier", "source_quality_json", "effective_params_json", "state", "output_size",
     "output_digest", "error_code", "error_message", "released_bytes", "trash_path",
-    "extra_json", "updated_at",
+    "extra_json", "encode_progress", "updated_at",
 }
 
 
@@ -147,13 +150,23 @@ class JobStore:
              "ALTER TABLE metadata_checks ADD COLUMN ignored_fields_json TEXT NOT NULL DEFAULT '[]'"),
             ("items", "trash_path",
              "ALTER TABLE items ADD COLUMN trash_path TEXT"),
+            ("items", "encode_progress",
+             "ALTER TABLE items ADD COLUMN encode_progress REAL NOT NULL DEFAULT 0"),
             ("jobs", "min_saving_ratio",
              "ALTER TABLE jobs ADD COLUMN min_saving_ratio REAL NOT NULL DEFAULT 0.10"),
+            ("jobs", "x265_preset",
+             "ALTER TABLE jobs ADD COLUMN x265_preset TEXT"),
         )
         for table, column, sql in additions:
             cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
             if column not in cols:
                 conn.execute(sql)
+                if table == "jobs" and column == "x265_preset":
+                    # Existing jobs keep the preset mapping they were created under.
+                    conn.execute(
+                        "UPDATE jobs SET x265_preset = CASE "
+                        "WHEN lower(preset)='lossless' THEN 'slow' ELSE 'medium' END"
+                    )
         conn.commit()
 
     def _conn(self) -> sqlite3.Connection:
@@ -180,17 +193,17 @@ class JobStore:
     def create_job(self, root_path: str, mode: str, cleanup: str, preset: str, baseline: int,
                    adaptive: bool, extract: bool, concurrency: int, preflight_json: str | None = None,
                    status: str = "DRAFT", allow_metadata_loss: bool = False,
-                   min_saving_ratio: float = 0.10) -> dict:
+                   min_saving_ratio: float = 0.10, x265_preset: str | None = None) -> dict:
         job_id = time.strftime("%Y%m%d-%H%M%S-", time.gmtime()) + f"{time.time_ns() % 1_000_000:06d}"
         now = utcnow()
         with self._conn() as conn:
             conn.execute(
                 "INSERT INTO jobs(id,root_path,mode,cleanup,preset,baseline,adaptive,extract,concurrency,"
-                "min_saving_ratio,allow_metadata_loss,status,created_at,preflight_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "min_saving_ratio,x265_preset,allow_metadata_loss,status,created_at,preflight_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (job_id, root_path, mode, cleanup, preset, baseline, int(adaptive), int(extract),
-                 int(concurrency), float(min_saving_ratio), int(bool(allow_metadata_loss)),
-                 status, now, preflight_json),
+                 int(concurrency), float(min_saving_ratio), x265_preset,
+                 int(bool(allow_metadata_loss)), status, now, preflight_json),
             )
         return self.get_job(job_id) or {}
 
@@ -263,10 +276,19 @@ class JobStore:
 
     def update_item(self, item_id: int, **fields: Any) -> None:
         fields = {k: v for k, v in fields.items() if k in ITEM_COLUMNS or k == "updated_at"}
+        if "encode_progress" in fields:
+            fields["encode_progress"] = max(0.0, min(100.0, float(fields["encode_progress"])))
         fields.setdefault("updated_at", utcnow())
         q = "UPDATE items SET " + ", ".join(f"{k}=?" for k in fields) + " WHERE id=?"
         with self._conn() as conn:
             conn.execute(q, [*fields.values(), item_id])
+
+    def encoding_progress_total(self, job_id: str) -> float:
+        row = self._conn().execute(
+            "SELECT COALESCE(SUM(encode_progress), 0) AS total FROM items "
+            "WHERE job_id=? AND state='ENCODING'", (job_id,)
+        ).fetchone()
+        return float(row["total"]) if row else 0.0
 
     def counts(self, job_id: str) -> dict:
         rows = self._conn().execute(

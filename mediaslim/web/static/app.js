@@ -11,6 +11,7 @@
     low_quality: { image: 75, video: 27 },
     custom: { image: null, video: null },
   };
+  const CONCURRENCY_DEFAULTS = { image: 8, video: 1 };
   const ACTIVE = new Set(["RUNNING", "CLEANING"]);
 
   const S = {
@@ -243,7 +244,7 @@
       }
     });
     $("#baseline").addEventListener("input", onBaselineInput);
-    ["concurrency", "adaptive", "minSaving"].forEach((id) => {
+    ["concurrency", "adaptive", "minSaving", "x265Preset"].forEach((id) => {
       $("#" + id).addEventListener("change", () => invalidatePrepared());
     });
     $$("#modeGroup .seg").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
@@ -316,6 +317,8 @@
     $$("#modeGroup .seg").forEach((b) => b.classList.toggle("is-active", b.dataset.mode === S.mode));
     $("#modeHint").textContent = S.mode === "image" ? "图片 → WebP" : "视频 → HEVC";
     $("#baselineLabel").textContent = S.mode === "image" ? "图片 quality" : "视频 CRF";
+    const conc = $("#concurrency");
+    if (conc) conc.value = CONCURRENCY_DEFAULTS[S.mode];
     const b = $("#baseline");
     b.min = "0";
     b.max = S.mode === "image" ? "100" : "51";
@@ -331,6 +334,8 @@
 
   function updateModeCopy() {
     // Preset copy stays intentionally short; baseline numbers make the tradeoff concrete.
+    const videoPresetRow = $("#videoPresetRow");
+    if (videoPresetRow) videoPresetRow.style.display = S.mode === "video" ? "" : "none";
     const labels = { lossless: "无损", general: "一般", low_quality: "低质转化", custom: "自定义" };
     $$("#presetGroup .preset-btn").forEach((b) => {
       const p = b.dataset.preset;
@@ -394,9 +399,10 @@
       preset: S.preset,
       baseline: Number($("#baseline").value),
       adaptive: $("#adaptive").checked,
-      concurrency: Number($("#concurrency").value || 2),
+      concurrency: Number($("#concurrency").value || CONCURRENCY_DEFAULTS[S.mode]),
       min_saving_percent: Number($("#minSaving").value || 0),
       allow_metadata_loss: true,
+      x265_preset: ($("#x265Preset") && $("#x265Preset").value) || "auto",
     };
   }
 
@@ -522,7 +528,8 @@
     html += "<div class=\"mini-stat\"><b>" + fmtBytes(save) + "</b><span>预计可省</span></div>";
     html += "</div>";
     html += "<p class=\"hint\">清理：" + esc(pf.cleanup_name || j.cleanup_label || "") +
-      " · 最小节省 " + esc(pf.min_saving_percent != null ? pf.min_saving_percent : 10) + "%</p>";
+      " · 最小节省 " + esc(pf.min_saving_percent != null ? pf.min_saving_percent : 10) + "%" +
+      (j.mode === "video" && pf.x265_preset ? " · x265 " + esc(pf.x265_preset) : "") + "</p>";
     if (pf.trash_root) html += "<p class=\"hint\">回收站：" + esc(pf.trash_root) + "</p>";
     if (reasons.length) {
       html += "<ul class=\"reason-list\">" + reasons.map((r) => "<li>✗ " + esc(r) + "</li>").join("") + "</ul>";
@@ -1039,10 +1046,15 @@
       } catch (_) { /* ignore */ }
     }
     const reason = [it.error_code, it.error_message].filter(Boolean).join(" · ");
+    let stateLabel = it.state_label;
+    const progress = Number(it.encode_progress || 0);
+    if (it.state === "ENCODING" && progress > 0) {
+      stateLabel += " " + Math.round(progress) + "%";
+    }
     const rowClass = ["ENCODING", "VERIFYING", "COMMITTING", "CLEANING"].includes(it.state) ? ' class="is-active-row"' : "";
     return '<tr' + rowClass + '><td><div class="file-name">' + esc(it.relative_path || it.file_name) + '</div>' +
       (reason ? '<div class="file-reason">' + esc(reason) + '</div>' : "") + '</td>' +
-      '<td><span class="status-badge ' + esc(it.tone || "muted") + '">' + esc(it.state_label) + '</span>' +
+      '<td><span class="status-badge ' + esc(it.tone || "muted") + '">' + esc(stateLabel) + '</span>' +
       (extra ? '<div class="file-reason">' + esc(extra) + '</div>' : "") + '</td></tr>';
   }
 
@@ -1404,7 +1416,7 @@
       let d = null;
       const job = (S.detail && S.detail.job && S.detail.job.id === id) ? S.detail.job : S.jobs.find((j) => j.id === id);
       if (action === "cancel") {
-        if (!window.confirm("确定取消该任务？未开始的项会取消，已提交的文件不会回滚。")) return;
+        if (!window.confirm("确定取消该任务？正在处理的当前文件会中止并保留源文件，未开始的项会取消，已提交的文件不会回滚。")) return;
       } else if (action === "start" || action === "resume") {
         if (job && job.cleanup !== "keep") {
           if (!window.confirm("任务清理策略：" + (job.cleanup_label || job.cleanup) + "。原档会被删除或移入回收站，继续？")) return;

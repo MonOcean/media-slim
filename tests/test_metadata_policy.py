@@ -27,12 +27,28 @@ def test_store_migrates_old_database_and_persists_metadata_policy(tmp_path):
       missing_fields_json TEXT NOT NULL DEFAULT '[]', changed_fields_json TEXT NOT NULL DEFAULT '[]',
       passed INTEGER NOT NULL, source_digest TEXT, output_digest TEXT, checked_at TEXT NOT NULL);
     """)
+    conn.execute(
+        "INSERT INTO jobs(id,root_path,mode,cleanup,preset,baseline,adaptive,extract,concurrency,"
+        "status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        ("legacy-lossless", str(tmp_path), "video", "keep", "lossless", 18, 1, 0, 1,
+         "READY", utcnow()),
+    )
+    conn.execute(
+        "INSERT INTO jobs(id,root_path,mode,cleanup,preset,baseline,adaptive,extract,concurrency,"
+        "status,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        ("legacy-general", str(tmp_path), "video", "keep", "general", 24, 1, 0, 1,
+         "READY", utcnow()),
+    )
+    conn.commit()
     conn.close()
     store = JobStore(str(db))
+    assert store.get_job("legacy-lossless")["x265_preset"] == "slow"
+    assert store.get_job("legacy-general")["x265_preset"] == "medium"
     job = store.create_job(str(tmp_path), "image", "keep", "general", 82, True, False, 2,
-                           allow_metadata_loss=True)
+                           allow_metadata_loss=True, x265_preset="fast")
     assert store.get_job(job["id"])["allow_metadata_loss"] == 1
     assert store.get_job(job["id"])["min_saving_ratio"] == 0.10
+    assert store.get_job(job["id"])["x265_preset"] == "fast"
     store.add_items(job["id"], [{
         "relative_path": "a.jpg", "original_path": "/tmp/a.jpg",
         "final_output_path": "/tmp/a.webp", "backup_path": None,

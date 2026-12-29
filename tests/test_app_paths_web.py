@@ -84,6 +84,106 @@ def test_web_prepare_returns_preflight_without_starting_conversion(tmp_path):
     assert (src / "photo.jpg").exists() and not (src / "photo.webp").exists()
 
 
+def test_web_progress_includes_partial_encoding_progress(tmp_path):
+    from mediaslim.store import JobStore, utcnow
+    from mediaslim.web.server import Runtime, create_app as make_app
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    runtime = Runtime(paths)
+    store = JobStore(paths.jobs_db)
+    root = tmp_path / "src"
+    root.mkdir()
+    job = store.create_job(str(root), "video", "keep", "general", 24, True, False, 1)
+    store.update_job(job["id"], status="RUNNING", started_at=utcnow())
+    store.add_items(job["id"], [
+        {"relative_path": "a.mp4", "original_path": str(root / "a.mp4"),
+         "final_output_path": str(root / "a.mp4"), "backup_path": None,
+         "cleanup_target_path": str(root / "a.mp4"), "kind": "VIDEO",
+         "source_size": 100, "source_mtime_ns": 1},
+        {"relative_path": "b.mp4", "original_path": str(root / "b.mp4"),
+         "final_output_path": str(root / "b.mp4"), "backup_path": None,
+         "cleanup_target_path": str(root / "b.mp4"), "kind": "VIDEO",
+         "source_size": 100, "source_mtime_ns": 1},
+    ])
+    items = store.get_items(job["id"])
+    store.update_item(items[0]["id"], state="COMMITTED")
+    store.update_item(items[1]["id"], state="ENCODING", encode_progress=50.0)
+    client = make_app(runtime).test_client()
+    r = client.get(f"/api/jobs/{job['id']}")
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["progress"] == 75
+    enc = [i for i in body["items"] if i["state"] == "ENCODING"][0]
+    assert enc["encode_progress"] == 50.0
+    js = client.get("/static/app.js")
+    assert b"encode_progress" in js.data
+
+
+def test_web_prepare_concurrency_defaults_by_mode(tmp_path):
+    from mediaslim.tools import discover_tools
+    if not discover_tools().is_complete:
+        pytest.skip("external tools not available")
+    from tests_helpers import make_jpeg
+    tools = discover_tools()
+    src = tmp_path / "src"
+    src.mkdir()
+    make_jpeg(tools, str(src / "photo.jpg"))
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    client = create_app(paths).test_client()
+    r = client.post("/api/prepare", json={
+        "root_path": str(src), "mode": "image", "cleanup": "keep", "preset": "general",
+    })
+    assert r.status_code == 200, r.get_data(as_text=True)[:500]
+    assert r.get_json()["job"]["concurrency"] == 8
+    assert r.get_json()["preflight"]["concurrency"] == 8
+    r = client.post("/api/prepare", json={
+        "root_path": str(src), "mode": "video", "cleanup": "keep", "preset": "general",
+    })
+    assert r.status_code == 200, r.get_data(as_text=True)[:500]
+    assert r.get_json()["job"]["concurrency"] == 1
+    assert r.get_json()["preflight"]["concurrency"] == 1
+    page = client.get("/")
+    assert b'id="concurrency"' in page.data
+    assert b'value="8"' in page.data
+
+
+def test_web_prepare_exposes_configurable_video_x265_preset(tmp_path):
+    from mediaslim.tools import discover_tools
+    if not discover_tools().is_complete:
+        pytest.skip("external tools not available")
+    from tests_helpers import make_jpeg
+    tools = discover_tools()
+    src = tmp_path / "src"
+    src.mkdir()
+    make_jpeg(tools, str(src / "photo.jpg"))
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    app = create_app(paths)
+    client = app.test_client()
+    r = client.post("/api/prepare", json={
+        "root_path": str(src), "mode": "image", "cleanup": "keep",
+        "preset": "general", "adaptive": True, "extract": False, "concurrency": 1,
+        "x265_preset": "medium",
+    })
+    assert r.status_code == 200, r.get_data(as_text=True)[:500]
+    d = r.get_json()
+    assert d["job"]["x265_preset"] == "medium"
+    assert d["preflight"]["x265_preset"] == "medium"
+    r = client.post("/api/prepare", json={
+        "root_path": str(src), "mode": "image", "cleanup": "keep",
+        "preset": "general", "adaptive": True, "extract": False, "concurrency": 1,
+        "x265_preset": "placebo",
+    })
+    assert r.status_code == 400
+    page = client.get("/")
+    assert b'id="x265Preset"' in page.data
+    for value in (b"veryslow", b"medium", b"fast", b"ultrafast"):
+        assert b'value="' + value + b'"' in page.data
+    js = client.get("/static/app.js")
+    assert b"x265_preset" in js.data
+
+
 def test_web_metadata_policy_endpoint_updates_job(tmp_path):
     from mediaslim.tools import discover_tools
     if not discover_tools().is_complete:

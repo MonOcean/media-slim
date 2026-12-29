@@ -50,6 +50,7 @@ def write_report(store: JobStore, job_id: str) -> str:
             "adaptive": bool(job["adaptive"]), "extract": bool(job["extract"]),
             "allow_metadata_loss": bool(job.get("allow_metadata_loss")),
             "min_saving_ratio": float(job.get("min_saving_ratio") or 0.10),
+            "x265_preset": job.get("x265_preset"),
             "concurrency": job["concurrency"], "status": job["status"],
             "created_at": job["created_at"], "started_at": job["started_at"],
             "finished_at": job["finished_at"], "error_message": job.get("error_message"),

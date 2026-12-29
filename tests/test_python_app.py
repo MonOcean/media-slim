@@ -1064,7 +1064,7 @@ def test_trash_cleanup_phase_and_retry_cleanup_run_without_reencode(tmp_path):
     assert (tmp_path / "B-trash" / "photo.jpg").exists()
 
 
-def test_video_encode_args_preserve_10bit_sdr_and_lossless_preset_slow():
+def test_video_encode_args_default_to_medium_and_fast_with_explicit_override():
     from mediaslim.core.models import VideoProbe, VideoStreamInfo
     from mediaslim.engine import _video_encode_args
     probe = VideoProbe(video_streams=[VideoStreamInfo(
@@ -1072,13 +1072,248 @@ def test_video_encode_args_preserve_10bit_sdr_and_lossless_preset_slow():
         color_primaries="bt709", color_transfer="bt709", color_space="bt709",
         color_range="tv",
     )])
-    args = _video_encode_args(ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 18, "lossless")
-    assert args[args.index("-pix_fmt") + 1] == "yuv420p10le"
-    assert args[args.index("-preset") + 1] == "slow"
-    assert args[args.index("-crf") + 1] == "18"
+    lossless = _video_encode_args(ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 18, "lossless")
+    assert lossless[lossless.index("-pix_fmt") + 1] == "yuv420p10le"
+    assert lossless[lossless.index("-preset") + 1] == "medium"
+    assert lossless[lossless.index("-crf") + 1] == "18"
     general = _video_encode_args(ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 24, "general")
-    assert general[general.index("-preset") + 1] == "medium"
+    assert general[general.index("-preset") + 1] == "fast"
     assert general[general.index("-pix_fmt") + 1] == "yuv420p10le"
+    explicit_fast = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 18, "lossless", x265_preset="fast"
+    )
+    assert explicit_fast[explicit_fast.index("-preset") + 1] == "fast"
+    explicit_medium = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 24, "general", x265_preset="medium"
+    )
+    assert explicit_medium[explicit_medium.index("-preset") + 1] == "medium"
+    legacy = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 18, "lossless", x265_preset="slow"
+    )
+    assert legacy[legacy.index("-preset") + 1] == "slow"
+    assert "-progress" not in lossless
+    with_progress = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 18, "lossless", progress=True
+    )
+    assert with_progress[with_progress.index("-progress") + 1] == "pipe:1"
+
+
+def test_run_tool_progress_parses_progress_blocks_and_times_out():
+    import sys
+    import time
+    import subprocess
+    from mediaslim.tools import run_tool_progress
+
+    script = (
+        "import sys\n"
+        "print('out_time_us=500000', flush=True)\n"
+        "print('progress=continue', flush=True)\n"
+        "print('out_time_us=1000000', flush=True)\n"
+        "print('progress=end', flush=True)\n"
+    )
+    seen = []
+    r = run_tool_progress([sys.executable, "-c", script], 5, on_progress=seen.append)
+    assert r.returncode == 0
+    assert [b.get("out_time_us") for b in seen] == ["500000", "1000000"]
+    assert [b.get("progress") for b in seen] == ["continue", "end"]
+
+    slow = [sys.executable, "-c",
+            "import sys, time; print('err-tail', file=sys.stderr, flush=True); time.sleep(5)"]
+    start = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired) as exc:
+        run_tool_progress(slow, 0.3)
+    assert time.monotonic() - start < 3
+    assert "err-tail" in str(exc.value.stderr or "")
+
+
+def test_run_tool_progress_cancel_check_kills_tool_promptly():
+    import sys
+    import time
+    import mediaslim.tools as tools_mod
+    started = time.monotonic()
+
+    def cancel_check():
+        return time.monotonic() - started > 0.2
+
+    with pytest.raises(tools_mod.ToolCancelled):
+        tools_mod.run_tool_progress(
+            [sys.executable, "-c", "import time; time.sleep(10)"], 5,
+            cancel_check=cancel_check,
+        )
+    assert time.monotonic() - started < 3
+
+
+def test_cancel_during_video_encode_stops_promptly_and_preserves_source(tmp_path, monkeypatch):
+    import threading
+    import time
+    import mediaslim.engine as eng
+    from mediaslim.core.models import VideoProbe, VideoStreamInfo
+    from mediaslim.tools import ToolCancelled
+    store, _ = _store(tmp_path)
+    root = tmp_path / "src"
+    root.mkdir()
+    source = root / "clip.mkv"
+    source.write_bytes(b"source-bytes")
+    final = root / "clip.mp4"
+    st = source.stat()
+    job = store.create_job(str(root), "video", "after", "general", 24, True, False, 1,
+                           x265_preset="fast")
+    store.update_job(job["id"], status="READY",
+                     preflight_json=json.dumps({"passed": True}))
+    store.add_items(job["id"], [{
+        "relative_path": "clip.mkv", "original_path": str(source),
+        "final_output_path": str(final), "backup_path": None,
+        "cleanup_target_path": str(source), "kind": "VIDEO",
+        "source_size": st.st_size, "source_mtime_ns": st.st_mtime_ns,
+    }])
+    item = store.get_items(job["id"])[0]
+    store.update_item(item["id"], effective_params_json='{"effective": 24}')
+    probe = VideoProbe(duration_seconds=100.0, video_streams=[VideoStreamInfo(
+        width=1920, height=1080, bit_depth=8, pixel_format="yuv420p",
+    )])
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", lambda tools, path: probe)
+    started = threading.Event()
+
+    def fake_progress(cmd, timeout=120.0, *, on_progress=None, env=None, cancel_check=None):
+        started.set()
+        if on_progress:
+            on_progress({"out_time_us": "50000000", "progress": "continue"})
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if cancel_check and cancel_check():
+                raise ToolCancelled(cmd, stderr="cancelled")
+            time.sleep(0.02)
+        raise AssertionError("cancel_check never observed")
+
+    monkeypatch.setattr(eng, "run_tool_progress", fake_progress)
+    fs = create_filesystem()
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.setdefault(
+            "job", eng.run_job(store, fs, ToolSet(ffmpeg="ffmpeg"), job["id"])
+        ),
+        daemon=True,
+    )
+    worker.start()
+    assert started.wait(3)
+    store.set_cancel(job["id"], True)
+    worker.join(3)
+    assert not worker.is_alive(), "cancel must interrupt in-flight encoding"
+    assert store.get_job(job["id"])["status"] == "CANCELLED"
+    after = store.get_item(item["id"])
+    assert after["state"] == "CANCELLED" and after["error_code"] == "CANCELLED"
+    assert source.read_bytes() == b"source-bytes"
+    assert not final.exists()
+    assert not list(root.glob(".mediaslim.*"))
+    assert store.counts(job["id"])["released_bytes"] == 0
+    assert store.get_journals() == []
+
+
+def test_video_encode_progress_percent_from_ffmpeg_fields():
+    from mediaslim.engine import video_encode_progress_percent
+    assert video_encode_progress_percent({"out_time_us": "500000"}, 10.0) == 5.0
+    assert video_encode_progress_percent({"out_time_ms": "2500000", "progress": "continue"}, 10.0) == 25.0
+    assert video_encode_progress_percent({"progress": "end"}, 10.0) == 100.0
+    assert video_encode_progress_percent({"out_time_us": "N/A"}, 10.0) is None
+    assert video_encode_progress_percent({"out_time_us": "1000000"}, 0.0) is None
+    assert video_encode_progress_percent({"out_time_us": "999999999"}, 10.0) == 100.0
+
+
+def test_video_encode_timeout_reports_readable_error_and_attempt(tmp_path, monkeypatch):
+    import subprocess
+    import mediaslim.engine as eng
+    from mediaslim.core.models import VideoProbe, VideoStreamInfo
+    store, _ = _store(tmp_path)
+    root = tmp_path / "src"
+    root.mkdir()
+    source = root / "clip.mp4"
+    source.write_bytes(b"source")
+    st = source.stat()
+    job = store.create_job(str(root), "video", "keep", "general", 24, True, False, 1,
+                           x265_preset="fast")
+    store.add_items(job["id"], [{
+        "relative_path": "clip.mp4", "original_path": str(source),
+        "final_output_path": str(root / "clip.mp4"), "backup_path": None,
+        "cleanup_target_path": str(source), "kind": "VIDEO",
+        "source_size": st.st_size, "source_mtime_ns": st.st_mtime_ns,
+    }])
+    item = store.get_items(job["id"])[0]
+    store.update_item(item["id"], state="ENCODING",
+                      effective_params_json='{"effective": 24}')
+    probe = VideoProbe(duration_seconds=120.0, video_streams=[VideoStreamInfo(
+        width=1920, height=1080, bit_depth=8, pixel_format="yuv420p",
+    )])
+    fs = create_filesystem()
+    temp = tmp_path / "clip.mediaslim.tmp"
+    calls = []
+
+    def fake_progress(cmd, timeout=120.0, *, on_progress=None, cancel_check=None, env=None):
+        calls.append((cmd, timeout))
+        raise subprocess.TimeoutExpired(cmd, timeout, stderr="encoder stalled tail")
+
+    monkeypatch.setattr(eng, "run_tool_progress", fake_progress)
+    eng._convert_video(store, fs, ToolSet(ffmpeg="ffmpeg"), job, item, str(temp),
+                       source_probe=probe, source_digest="d")
+    after = store.get_item(item["id"])
+    assert after["state"] == "FAILED"
+    assert after["error_code"] == "ENCODE_FAILED"
+    assert "超时" in after["error_message"]
+    assert "encoder stalled tail" in after["error_message"]
+    assert not after["error_message"].startswith("Command '")
+    assert calls and calls[0][1] == eng.VIDEO_ENCODE_TIMEOUT_SECONDS
+    assert eng.VIDEO_ENCODE_TIMEOUT_SECONDS >= 24 * 3600
+    row = store._conn().execute(
+        "SELECT exit_code, stderr_tail FROM attempts WHERE item_id=?", (item["id"],)
+    ).fetchone()
+    assert row is not None and row["exit_code"] is None and "encoder stalled tail" in row["stderr_tail"]
+
+
+def test_job_concurrency_defaults_to_8_for_image_and_1_for_video(tmp_path):
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    image_job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                                   preset="general", adaptive=True, extract=False)
+    assert image_job["concurrency"] == 8
+    assert json.loads(image_job["preflight_json"])["concurrency"] == 8
+    video_job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                                   preset="general", adaptive=True, extract=False)
+    assert video_job["concurrency"] == 1
+    assert json.loads(video_job["preflight_json"])["concurrency"] == 1
+    override = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                                  preset="general", adaptive=True, extract=False, concurrency=4)
+    assert override["concurrency"] == 4
+
+
+def test_video_job_persists_x265_preset_and_preflight_reports_it(tmp_path):
+    tools = _tools_or_skip()
+    if "libx265" not in (subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True
+    ).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    source = tmp_path / "src"
+    source.mkdir()
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                             preset="general", adaptive=True, extract=False, concurrency=1,
+                             x265_preset="medium")
+    assert job["x265_preset"] == "medium"
+    assert json.loads(job["preflight_json"])["x265_preset"] == "medium"
+    default_job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                                     preset="lossless", adaptive=True, extract=False, concurrency=1)
+    assert default_job["x265_preset"] == "medium"
+    assert json.loads(default_job["preflight_json"])["x265_preset"] == "medium"
+    fast_job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                                  preset="lossless", adaptive=True, extract=False, concurrency=1,
+                                  x265_preset="fast")
+    assert fast_job["x265_preset"] == "fast"
+    with pytest.raises(ValueError):
+        create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                           preset="general", adaptive=True, extract=False, concurrency=1,
+                           x265_preset="placebo")
 
 
 def test_lossless_preset_skips_hevc_and_high_bitrate_h264_videos(tmp_path):

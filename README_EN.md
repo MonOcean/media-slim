@@ -149,7 +149,7 @@ Four cleanup policies:
 | `low_quality` | 75 / `-m 4` | 27 / medium |
 | `custom` | 0–100 / `-m 4` | 0–51 / medium |
 
-“Lossless” means visually lossless: sources already reasonably compressed with sufficient quality (JPEG estimated quality ≥ 90, already HEVC/AV1/VP9, high bitrate bppf ≥ 0.15) offer little gain and are skipped; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning. Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18), never lower, and can be disabled; see `docs/QUALITY_POLICY_V3.md`. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
+“Lossless” means visually lossless: sources already reasonably compressed with sufficient quality (JPEG estimated quality ≥ 90, already HEVC/AV1/VP9, high bitrate bppf ≥ 0.15) offer little gain and are skipped; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning. Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18), never lower, and can be disabled; see `docs/QUALITY_POLICY_V4.md`. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
 
 ## CLI and data
 
@@ -169,7 +169,7 @@ python3 -m mediaslim recover
 python3 -m mediaslim retry-cleanup <jobId>
 ```
 
-- `--concurrency N`: per-job file concurrency (1–16, default 2)
+- `--concurrency N`: per-job file concurrency (1–16; default 8 for images, 1 for videos)
 - `--min-saving-percent N`: minimum saving ratio (0–100, default 10)
 - `--parallel N`: number of jobs `run-jobs` runs at once (1–16, default 2)
 - `--data-dir DIR`: override data directory
@@ -206,7 +206,7 @@ The Python test suite covers core policy, path/state rules, metadata comparison,
 - Subdirectory fingerprint extraction reuses verified rows from a parent `file-fp.db`; conversion lineage backfill is still not wired in.
 - Hardware encoding is not enabled; VFR, multiple video streams, attachments/data streams, and non-`mov_text` subtitles are safely skipped.
 - Real Windows validation, long paths, SMB disconnects, tray/notifications, and similar cross-platform scenarios still need coverage.
-- The `quality-policy-v3` thresholds and lossless skip lines (JPEG estimated quality 90, video bppf 0.15) are still initial empirical values, not calibrated on a large real-device sample set.
+- The `quality-policy-v4` thresholds and lossless skip lines (JPEG estimated quality 90, video bppf 0.15) are still initial empirical values, not calibrated on a large real-device sample set.
 
 ## License
 
