@@ -30,6 +30,13 @@
     prepareSeq: 0,
     sampleSeq: 0,
     sampleTimer: null,
+    followLatest: true,
+    runScrollTop: 0,
+    renderedJobId: null,
+    policyBusy: false,
+    preflightStale: false,
+    preflightError: "",
+    lastJobsRefresh: 0,
   };
 
   let initialPreflightHTML = "";
@@ -338,8 +345,8 @@
     let text = "";
     if (cleanup === "trash") {
       text = lossless
-        ? "原档移入同级“分析目录-trash”，清空后不可恢复。"
-        : "非无损：画质可能下降；原档移入“分析目录-trash”，清空后不可恢复。";
+        ? "原档移入同级“<目录名>-trash”，清空后不可恢复。"
+        : "非无损：画质可能下降；原档移入同级“<目录名>-trash”，清空后不可恢复。";
     } else if (cleanup === "keep") {
       text = lossless ? "保留源文件。" : "非无损：画质可能下降；保留源文件。";
     } else {
@@ -389,8 +396,11 @@
   function invalidatePrepared() {
     S.prepareSeq += 1;
     if (S.sampleTimer) { clearTimeout(S.sampleTimer); S.sampleTimer = null; }
-    if (S.newDetail) {
-      S.newDetail = null;
+    const hadPreflight = !!S.newDetail || !!S.preflightError || S.preflightStale;
+    if (S.newDetail) S.newDetail = null;
+    if (hadPreflight) {
+      S.preflightStale = true;
+      S.preflightError = "";
       renderPreflight();
     }
     if (S.sample || S.sampleLoading) {
@@ -419,6 +429,8 @@
     const cfg = collectConfig();
     if (!cfg.root_path) { toast("请先选择或输入一个目录"); $("#rootPath").focus(); return; }
     S.busy = true;
+    S.preflightStale = false;
+    S.preflightError = "";
     const seq = S.prepareSeq;
     const btn = $("#prepareBtn");
     btn.disabled = true;
@@ -433,6 +445,7 @@
     } catch (err) {
       if (seq === S.prepareSeq) {
         S.newDetail = null;
+        S.preflightError = err.message || "预检失败";
         renderPreflight();
         toast(err.message);
       }
@@ -470,7 +483,15 @@
 
   function preflightHTML() {
     const d = S.newDetail;
-    if (!d || !d.preflight) return initialPreflightHTML;
+    if (!d || !d.preflight) {
+      if (S.preflightError) {
+        return '<h2>预检</h2><p class="soft-copy">预检失败：' + esc(S.preflightError) + '</p>';
+      }
+      if (S.preflightStale) {
+        return '<h2>预检</h2><p class="soft-copy">参数已更改，请重新扫描并预检。</p>';
+      }
+      return initialPreflightHTML;
+    }
     const pf = d.preflight, j = d.job;
     const passed = !!pf.passed;
     const reasons = pf.reasons || [];
@@ -509,7 +530,7 @@
         (fieldPairs.length ? "：" + fieldPairs.slice(0, 6).map(([f, n]) => esc(f) + " ×" + n).join("、") +
           (fieldPairs.length > 6 ? " …" : "") : "") + "</p>";
       html += "<label class=\"check-row\"><input type=\"checkbox\" id=\"allowMetadataLoss\"" +
-        (pf.allow_metadata_loss ? " checked" : "") +
+        (pf.allow_metadata_loss ? " checked" : "") + (S.policyBusy ? " disabled" : "") +
         "><span>允许丢弃这些字段并继续压缩（默认）</span></label>";
       html += "<p class=\"hint\">不勾选时仅跳过这些文件。</p>";
       if (metaItems.length) {
@@ -530,7 +551,8 @@
     if (passed) {
       const startHint = pf.cleanup === "keep" ? "不删除源文件。"
         : (pf.cleanup === "trash" ? "原档移入回收站。" : "清理后不可恢复。");
-      html += "<div class=\"preflight-actions\"><button class=\"btn primary\" type=\"button\" data-action=\"start-prepared\" data-job-id=\"" + esc(j.id) + "\">" + esc(pf.start_button_text || "开始转换") + " →</button></div>";
+      html += "<div class=\"preflight-actions\"><button class=\"btn primary\" type=\"button\" data-action=\"start-prepared\" data-job-id=\"" + esc(j.id) + "\"" +
+        (S.policyBusy ? " disabled" : "") + ">" + esc(pf.start_button_text || "开始转换") + " →</button></div>";
       html += "<p class=\"hint center\" style=\"margin-top:10px\">" + esc(startHint) + "</p>";
     }
     html += "<p class=\"hint\" style=\"margin-top:10px\">可用 " + esc(fmtBytes(pf.available_free_bytes)) + " · 预计峰值 " + esc(fmtBytes(pf.estimated_peak_bytes)) + "</p>";
@@ -544,14 +566,19 @@
   }
 
   async function setMetadataPolicy(allow) {
-    if (!S.newDetail) return;
+    if (!S.newDetail || S.policyBusy) return;
     const jobId = S.newDetail.job.id;
+    S.policyBusy = true;
+    renderPreflight();
     try {
       const d = await postJSON("/api/jobs/" + encodeURIComponent(jobId) + "/metadata-policy",
                                { allow: !!allow });
       S.newDetail = d;
+    } catch (err) { toast(err.message); }
+    finally {
+      S.policyBusy = false;
       renderPreflight();
-    } catch (err) { toast(err.message); renderPreflight(); }
+    }
   }
 
   function readSampleParamsFromForm() {
@@ -568,6 +595,17 @@
     S.sampleParams = readSampleParamsFromForm();
     S.sample = null;
     generateSample();
+    setTimeout(() => {
+      const panel = $("#samplePanel");
+      if (panel && !panel.hidden) panel.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }, 60);
+  }
+
+  function updateSampleButton() {
+    const btn = $("#sampleBtn");
+    if (!btn) return;
+    btn.disabled = !!S.sampleLoading;
+    btn.textContent = S.sampleLoading ? "正在试样…" : "试样对比";
   }
 
   function scheduleSampleRegenerate() {
@@ -732,6 +770,7 @@
   }
 
   function renderSample() {
+    updateSampleButton();
     const panel = $("#samplePanel");
     if (!panel) return;
     if (!S.sample && !S.sampleLoading) {
@@ -862,9 +901,11 @@
     const candidates = S.jobs.filter((j) => j.status === "READY" || j.status === "PAUSED");
     const ids = candidates.map((j) => j.id);
     if (!ids.length) { toast("没有待开始或已暂停的任务"); return; }
-    if (candidates.some((j) => j.cleanup !== "keep")
-        && !window.confirm("所选任务包含清理原档或移入回收站的策略，继续运行？")) {
-      return;
+    if (candidates.some((j) => j.cleanup !== "keep")) {
+      const lines = candidates.slice(0, 8).map((j) =>
+        "· " + j.root_path + " — " + (j.cleanup_label || j.cleanup));
+      if (candidates.length > lines.length) lines.push("… 共 " + candidates.length + " 个任务");
+      if (!window.confirm("以下任务包含删除/移入回收站策略，确定并行运行？\n" + lines.join("\n"))) return;
     }
     const btn = $("#runReadyJobs");
     if (btn.disabled) return;
@@ -887,12 +928,48 @@
     return verb + "转换并清理";
   }
 
+  function orderedRunItems(items) {
+    const stateRank = {
+      ENCODING: 0, VERIFYING: 0, COMMITTING: 0, CLEANING: 0, CLEANUP_PENDING: 0,
+    };
+    return (items || []).slice().sort((a, b) => {
+      const ra = stateRank[a.state] != null ? stateRank[a.state] : 1;
+      const rb = stateRank[b.state] != null ? stateRank[b.state] : 1;
+      if (ra !== rb) return ra - rb;
+      const ua = String(a.updated_at || "");
+      const ub = String(b.updated_at || "");
+      if (ua !== ub) return ub.localeCompare(ua);
+      return Number(b.id || 0) - Number(a.id || 0);
+    });
+  }
+
+  function failureReportHTML(job, items, failedItems) {
+    const failed = (failedItems && failedItems.length)
+      ? failedItems
+      : items.filter((it) => it.state === "FAILED" || it.state === "CLEANUP_FAILED");
+    if (!failed.length) return "";
+    const totalFailed = Number((job.__counts || {}).failed || 0) + Number((job.__counts || {}).cleanup_failed || 0);
+    const total = totalFailed || failed.length;
+    let html = '<div class="panel-box failure-report"><h3>失败报告（' + total + '）</h3>';
+    html += '<ul class="failure-list">' + failed.map((it) => {
+      const reason = [it.error_code, it.error_message].filter(Boolean).join(" · ");
+      return '<li><div class="failure-path">' + esc(it.relative_path || it.file_name || "") + '</div>' +
+        '<div class="failure-reason">' + esc(reason || "未知错误") + '</div></li>';
+    }).join("") + '</ul>';
+    if (total > failed.length) html += '<p class="hint">仅显示前 ' + failed.length + ' 个失败项，共 ' + total + ' 个。</p>';
+    if (job.report_dir) html += '<p class="hint">完整报告：' + esc(job.report_dir) + '</p>';
+    html += '</div>';
+    return html;
+  }
+
   function runCardHTML(d) {
     const j = d.job, c = d.counts || {}, p = Number(d.progress || 0);
     const status = j.status;
     const active = isActive(status);
     const canResume = status === "PAUSED" || status === "READY";
-    const items = d.items || [];
+    const items = orderedRunItems(d.items || []);
+    const pausePending = !!j.pause_requested && active;
+    const cancelPending = !!j.cancel_requested && active;
     let html = '<article class="card run-card">';
     html += '<div class="run-top"><div><h2>' + esc(j.status_label) + '</h2>' +
       '<p class="run-root">' + esc(j.root_path) + '</p></div>' +
@@ -908,8 +985,10 @@
     html += '</div>';
     html += '<div class="run-actions">';
     if (active) {
-      html += '<button class="btn quiet sm" type="button" data-action="pause" data-job-id="' + esc(j.id) + '">暂停</button>';
-      html += '<button class="btn danger sm" type="button" data-action="cancel" data-job-id="' + esc(j.id) + '">取消</button>';
+      html += '<button class="btn quiet sm" type="button" data-action="pause" data-job-id="' + esc(j.id) + '"' +
+        ((pausePending || cancelPending) ? " disabled" : "") + '>' + (pausePending ? "正在暂停…" : "暂停") + '</button>';
+      html += '<button class="btn danger sm" type="button" data-action="cancel" data-job-id="' + esc(j.id) + '"' +
+        (cancelPending ? " disabled" : "") + '>' + (cancelPending ? "正在取消…" : "取消") + '</button>';
     }
     if (canResume) {
       const verb = status === "READY" ? "开始" : "继续";
@@ -918,12 +997,19 @@
     html += '<span class="spacer"></span><button class="btn quiet sm" type="button" data-action="new-task">＋ 新建任务</button>';
     html += '</div>';
     if (j.error_message) html += '<div class="panel-box" style="background:var(--danger-soft);border-color:#f1c7be"><h3>错误</h3><p style="word-break:break-word">' + esc(j.error_message) + '</p></div>';
+    html += failureReportHTML(Object.assign({}, j, { __counts: c }), items, d.failed_items || []);
     if (items.length) {
       const shown = items.slice(0, 200);
+      html += '<div class="run-list-bar"><span id="runFollowState" class="hint">' +
+        (S.followLatest === false ? "已暂停跟随" : "自动跟随最新进展") + '</span>' +
+        '<button class="btn quiet sm" id="followLatestBtn" type="button"' +
+        (S.followLatest === false ? "" : " hidden") + '>回到最新</button></div>';
+      html += '<div class="run-items-scroll" id="runItemsScroll">';
       html += '<table class="file-table"><thead><tr><th>文件</th><th>状态</th></tr></thead><tbody>';
       html += shown.map(itemRowHTML).join("");
-      html += '</tbody></table>';
-      if (items.length > shown.length) html += '<p class="hint">仅显示前 ' + shown.length + ' 个，共 ' + items.length + ' 个。</p>';
+      html += '</tbody></table></div>';
+      const total = Number(c.total || items.length);
+      if (total > shown.length) html += '<p class="hint">显示最近更新的 ' + shown.length + ' 个，共 ' + total + ' 个。</p>';
     } else {
       html += '<div class="empty-state" style="margin-top:18px">这个任务没有候选文件。</div>';
     }
@@ -940,7 +1026,8 @@
       } catch (_) { /* ignore */ }
     }
     const reason = [it.error_code, it.error_message].filter(Boolean).join(" · ");
-    return '<tr><td><div class="file-name">' + esc(it.relative_path || it.file_name) + '</div>' +
+    const rowClass = ["ENCODING", "VERIFYING", "COMMITTING", "CLEANING"].includes(it.state) ? ' class="is-active-row"' : "";
+    return '<tr' + rowClass + '><td><div class="file-name">' + esc(it.relative_path || it.file_name) + '</div>' +
       (reason ? '<div class="file-reason">' + esc(reason) + '</div>' : "") + '</td>' +
       '<td><span class="status-badge ' + esc(it.tone || "muted") + '">' + esc(it.state_label) + '</span>' +
       (extra ? '<div class="file-reason">' + esc(extra) + '</div>' : "") + '</td></tr>';
@@ -955,13 +1042,43 @@
       return;
     }
     dot.hidden = !isActive(S.detail.job.status);
+    const jobId = S.detail.job.id;
+    if (S.renderedJobId !== jobId) {
+      S.renderedJobId = jobId;
+      S.followLatest = true;
+      S.runScrollTop = 0;
+    }
     body.innerHTML = runCardHTML(S.detail);
+    const scroll = $("#runItemsScroll");
+    const followBtn = $("#followLatestBtn");
+    function updateFollowUi() {
+      const state = $("#runFollowState");
+      if (state) state.textContent = S.followLatest === false ? "已暂停跟随" : "自动跟随最新进展";
+      if (followBtn) followBtn.hidden = S.followLatest !== false;
+    }
+    if (followBtn) followBtn.addEventListener("click", () => {
+      S.followLatest = true;
+      S.runScrollTop = 0;
+      if (scroll) scroll.scrollTop = 0;
+      updateFollowUi();
+    });
+    if (scroll) {
+      scroll.addEventListener("scroll", () => {
+        S.runScrollTop = scroll.scrollTop;
+        S.followLatest = scroll.scrollTop <= 8;
+        updateFollowUi();
+      });
+      scroll.scrollTop = S.followLatest === false ? (S.runScrollTop || 0) : 0;
+    }
+    updateFollowUi();
     S.detailSig = detailSignature(S.detail);
   }
 
   function detailSignature(d) {
-    return [d.job.status, d.progress, JSON.stringify(d.counts || {}),
-      (d.items || []).map((i) => i.state + ":" + (i.error_code || "")).join("|")].join("~");
+    return [d.job.status, d.job.pause_requested, d.job.cancel_requested, d.progress,
+      JSON.stringify(d.counts || {}),
+      (d.items || []).map((i) => i.state + ":" + (i.error_code || "") + ":" + (i.updated_at || "")).join("|"),
+      (d.failed_items || []).map((i) => i.state + ":" + (i.error_code || "")).join("|")].join("~");
   }
 
   async function refreshJobs() {
@@ -970,6 +1087,10 @@
       S.jobs = r.jobs || [];
       renderRecent();
       if (S.view === "history") renderHistory();
+      const dot = $("#activeDot");
+      if (dot && (S.view !== "active" || !S.detail)) {
+        dot.hidden = !S.jobs.some((j) => isActive(j.status));
+      }
     } catch (_) { /* the page still works with the last snapshot */ }
   }
 
@@ -1003,7 +1124,8 @@
     btn.disabled = true; const old = btn.textContent; btn.textContent = "提取中…";
     $("#dupStatus").textContent = "正在计算 MD5 / pHash / 代表帧并写入 file-fp.db…";
     try {
-      const r = await postJSON("/api/features/extract", { root_path: root, mode: "both" });
+      const concurrency = Math.max(1, Math.min(16, Number($("#dupConcurrency").value || 8)));
+      const r = await postJSON("/api/features/extract", { root_path: root, mode: "both", concurrency });
       $("#dupStatus").textContent = "特征库已更新：扫描 " + r.filesSeen + "，计算 " + r.computed + "，复用父库 " + (r.reused || 0) + "，未变 " + r.unchanged + "，失败 " + r.failed;
       if (r.errors && r.errors.length) toast("有 " + r.failed + " 个文件特征提取失败：" + r.errors[0]);
       await analyzeDup();
@@ -1031,32 +1153,136 @@
     } finally { btn.disabled = false; btn.textContent = old; }
   }
 
+  function _normPath(value) {
+    return String(value || "").replace(/\\/g, "/").replace(/\/+$/, "");
+  }
+
+  function _relativeParts(rootPath, fullPath) {
+    const root = _normPath(rootPath);
+    const full = _normPath(fullPath);
+    let rel = full;
+    if (root) {
+      const prefix = root + "/";
+      if (full.toLowerCase().startsWith(prefix.toLowerCase())) rel = full.slice(prefix.length);
+      else if (full.toLowerCase() === root.toLowerCase()) rel = "";
+    }
+    return rel.split("/").filter(Boolean);
+  }
+
+  function _commonDirParts(rootPath, paths) {
+    const dirs = paths.map((p) => _relativeParts(rootPath, p).slice(0, -1));
+    if (!dirs.length) return [];
+    let common = dirs[0].slice();
+    for (const dir of dirs.slice(1)) {
+      let n = 0;
+      while (n < common.length && n < dir.length &&
+             common[n].toLowerCase() === dir[n].toLowerCase()) n++;
+      common = common.slice(0, n);
+    }
+    return common;
+  }
+
+  function _newDupNode(name) {
+    return { name, children: new Map(), exact: [], image: [], video: [],
+             totalExact: 0, totalImage: 0, totalVideo: 0 };
+  }
+
+  function _dupNodeFor(root, parts) {
+    let node = root;
+    for (const part of parts) {
+      if (!node.children.has(part)) node.children.set(part, _newDupNode(part));
+      node = node.children.get(part);
+    }
+    return node;
+  }
+
+  function _finalizeDupNode(node) {
+    node.totalExact = node.exact.length;
+    node.totalImage = node.image.length;
+    node.totalVideo = node.video.length;
+    node.children = new Map([...node.children.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh")));
+    for (const child of node.children.values()) {
+      const c = _finalizeDupNode(child);
+      node.totalExact += c.totalExact;
+      node.totalImage += c.totalImage;
+      node.totalVideo += c.totalVideo;
+    }
+    return node;
+  }
+
+  function _dupCountBadges(node) {
+    const parts = [];
+    if (node.totalExact) parts.push("完全重复 " + node.totalExact);
+    if (node.totalImage) parts.push("图片 " + node.totalImage);
+    if (node.totalVideo) parts.push("视频 " + node.totalVideo);
+    return parts.join(" · ");
+  }
+
+  function _dupEntriesHTML(node) {
+    let html = "";
+    node.exact.forEach((g) => {
+      html += '<div class="dup-entry exact"><div class="dup-entry-head"><b>完全重复</b><span>' +
+        g.count + ' 个文件 · 可回收 ' + esc(fmtBytes(g.reclaimableBytes)) + ' · ' + esc(g.contentMd5) +
+        '</span></div><ul class="dup-file-list">' +
+        g.files.map((f) => '<li>' + esc(f.fullPath) + '</li>').join("") + '</ul></div>';
+    });
+    node.image.forEach((pair) => {
+      html += '<div class="dup-pair"><div class="dup-pair-paths"><b>' + esc(pair.a.fullPath) + '</b><br>' +
+        esc(pair.b.fullPath) + '</div><div class="dup-pair-metric"><strong>Hamming ' +
+        esc(pair.hammingDistance) + '</strong>宽高比差 ' + esc(pair.aspectRatioDifference) + '</div></div>';
+    });
+    node.video.forEach((pair) => {
+      html += '<div class="dup-pair"><div class="dup-pair-paths"><b>' + esc(pair.a.fullPath) + '</b><br>' +
+        esc(pair.b.fullPath) + '</div><div class="dup-pair-metric"><strong>' +
+        esc(pair.matchedKeyframes) + ' / ' + esc(pair.comparedFrames) + ' 帧</strong>时长差 ' +
+        esc(pair.durationDifferenceRatio) + '</div></div>';
+    });
+    return html;
+  }
+
+  function _renderDupNode(node, depth, rootPath) {
+    const childHtml = [...node.children.values()].map((child) =>
+      _renderDupNode(child, depth + 1, rootPath)).join("");
+    const entries = _dupEntriesHTML(node);
+    const open = depth <= 1 ? " open" : "";
+    const label = depth === 0 ? (String(rootPath).split(/[\\/]/).filter(Boolean).pop() || rootPath) : node.name;
+    return '<details class="dup-tree-node"' + open + '><summary><span class="dup-dir-name"' +
+      (depth === 0 ? ' title="' + esc(rootPath) + '"' : '') + '>' + esc(label) + '</span>' +
+      '<span class="dup-node-counts">' + esc(_dupCountBadges(node)) + '</span></summary>' +
+      '<div class="dup-tree-body">' + childHtml + entries + '</div></details>';
+  }
+
   function renderDuplicateReport(r) {
     const groups = r.exactGroups || [], imgs = r.imageSimilar || [], vids = r.videoSimilar || [];
+    const shownGroups = groups.slice(0, 100), shownImgs = imgs.slice(0, 100), shownVids = vids.slice(0, 100);
     let html = '<div class="duplicates-results">';
     html += '<div class="dup-summary"><span class="pill soft">只读 · 候选</span>' +
       '<span class="pill soft">完全重复 ' + groups.length + ' 组</span>' +
       '<span class="pill soft">图片相似 ' + imgs.length + ' 对</span>' +
       '<span class="pill soft">视频相似 ' + vids.length + ' 对</span></div>';
     if (r.needsReconciliation) html += '<div class="panel-box"><p>另有 ' + r.needsReconciliation + ' 条待对账特征，已从候选中排除。</p></div>';
-    if (groups.length) {
-      html += '<div class="dup-group"><div class="dup-group-head"><h3>完全重复</h3><span>MD5 + 大小相同</span></div>';
-      html += groups.map((g) => '<div style="padding:8px 0;border-top:1px solid #eef3ef"><div class="job-meta">' + g.count + ' 个文件 · 可回收 ' + esc(fmtBytes(g.reclaimableBytes)) + ' · ' + esc(g.contentMd5) + '</div><ul class="dup-file-list">' + g.files.map((f) => '<li>' + esc(f.fullPath) + '</li>').join('') + '</ul></div>').join('');
-      html += '</div>';
-    }
-    if (imgs.length) {
-      html += '<div class="dup-group"><div class="dup-group-head"><h3>图片相似候选</h3><span>pHash 距离 ≤ ' + esc((r.thresholds || {}).hammingThreshold) + '</span></div>';
-      html += imgs.slice(0, 100).map((p) => '<div class="dup-pair"><div class="dup-pair-paths"><b>' + esc(p.a.fullPath) + '</b><br>' + esc(p.b.fullPath) + '</div><div class="dup-pair-metric"><strong>Hamming ' + p.hammingDistance + '</strong>宽高比差 ' + p.aspectRatioDifference + '</div></div>').join('');
-      if (imgs.length > 100) html += '<p class="hint">仅显示前 100 对，共 ' + imgs.length + ' 对。</p>';
-      html += '</div>';
-    }
-    if (vids.length) {
-      html += '<div class="dup-group"><div class="dup-group-head"><h3>视频相似候选</h3><span>时长 ±10% · 至少 3 帧匹配</span></div>';
-      html += vids.slice(0, 100).map((p) => '<div class="dup-pair"><div class="dup-pair-paths"><b>' + esc(p.a.fullPath) + '</b><br>' + esc(p.b.fullPath) + '</div><div class="dup-pair-metric"><strong>' + p.matchedKeyframes + ' / ' + p.comparedFrames + ' 帧</strong>时长差 ' + p.durationDifferenceRatio + '</div></div>').join('');
-      if (vids.length > 100) html += '<p class="hint">仅显示前 100 对，共 ' + vids.length + ' 对。</p>';
-      html += '</div>';
-    }
-    if (!groups.length && !imgs.length && !vids.length) {
+    if (shownGroups.length || shownImgs.length || shownVids.length) {
+      const rootParts = _relativeParts(r.rootPath || "", r.rootPath || "");
+      const root = _newDupNode("");
+      shownGroups.forEach((g) => {
+        const node = _dupNodeFor(root, _commonDirParts(r.rootPath || "", g.files.map((f) => f.fullPath)));
+        node.exact.push(g);
+      });
+      shownImgs.forEach((p) => {
+        const node = _dupNodeFor(root, _commonDirParts(r.rootPath || "", [p.a.fullPath, p.b.fullPath]));
+        node.image.push(p);
+      });
+      shownVids.forEach((p) => {
+        const node = _dupNodeFor(root, _commonDirParts(r.rootPath || "", [p.a.fullPath, p.b.fullPath]));
+        node.video.push(p);
+      });
+      _finalizeDupNode(root);
+      html += '<div class="dup-tree">' + _renderDupNode(root, 0, r.rootPath || "") + '</div>';
+      const truncated = groups.length > 100 || imgs.length > 100 || vids.length > 100;
+      if (truncated) {
+        html += '<p class="hint">目录树每类仅展示前 100 组/对；完整结果可用 CLI `duplicates --out` 导出。</p>';
+      }
+    } else {
       html += '<div class="empty-state"><b>没有发现重复或相似候选</b></div>';
     }
     html += '<div class="panel-box"><p>仅为候选，不提供删除入口。</p></div></div>';
@@ -1076,6 +1302,14 @@
   async function jobAction(id, action) {
     try {
       let d = null;
+      const job = (S.detail && S.detail.job && S.detail.job.id === id) ? S.detail.job : S.jobs.find((j) => j.id === id);
+      if (action === "cancel") {
+        if (!window.confirm("确定取消该任务？未开始的项会取消，已提交的文件不会回滚。")) return;
+      } else if (action === "start" || action === "resume") {
+        if (job && job.cleanup !== "keep") {
+          if (!window.confirm("任务清理策略：" + (job.cleanup_label || job.cleanup) + "。原档会被删除或移入回收站，继续？")) return;
+        }
+      }
       if (action === "pause") d = await postJSON("/api/jobs/" + encodeURIComponent(id) + "/pause");
       else if (action === "cancel") d = await postJSON("/api/jobs/" + encodeURIComponent(id) + "/cancel");
       else if (action === "resume") d = await postJSON("/api/jobs/" + encodeURIComponent(id) + "/resume");
@@ -1088,7 +1322,15 @@
   }
 
   async function startPrepared() {
-    if (!S.newDetail) return;
+    if (!S.newDetail || S.policyBusy) return;
+    const pf = S.newDetail.preflight || {};
+    const jobInfo = S.newDetail.job;
+    if (pf.cleanup !== "keep") {
+      const msg = "目录：" + jobInfo.root_path + "\n候选文件：" + (pf.candidate_count || 0) +
+        "\n清理策略：" + (pf.cleanup_name || jobInfo.cleanup_label || pf.cleanup) +
+        "\n原档将被删除或移入回收站，确定开始？";
+      if (!window.confirm(msg)) return;
+    }
     try {
       const d = await postJSON("/api/jobs/" + encodeURIComponent(S.newDetail.job.id) + "/start");
       if (d.error) { toast(d.error); return; }
@@ -1124,7 +1366,16 @@
   }
 
   async function pollActive() {
-    if (S.pollBusy || S.view !== "active" || !S.detail || !isActive(S.detail.job.status)) return;
+    if (S.pollBusy) return;
+    if (S.view !== "active" || !S.detail || !isActive(S.detail.job.status)) {
+      if (Date.now() - (S.lastJobsRefresh || 0) > 2000) {
+        S.pollBusy = true;
+        S.lastJobsRefresh = Date.now();
+        try { await refreshJobs(); } catch (_) { /* ignore */ }
+        finally { S.pollBusy = false; }
+      }
+      return;
+    }
     S.pollBusy = true;
     try {
       const d = await fetchJSON("/api/jobs/" + encodeURIComponent(S.detail.job.id));

@@ -112,7 +112,7 @@ The local UI has four pages:
 | New job | Pick directory, image/video mode, cleanup policy, quality preset; scan and preflight |
 | Current job | Progress, converted / skipped / failed, bytes actually freed, per-file state; pause / resume / cancel |
 | History | Reopen past jobs; run multiple ready/paused jobs in parallel |
-| Duplicate analysis | Extract fingerprints, read-only exact/similar candidate analysis |
+| Duplicate analysis | Extract fingerprints (default 8 concurrent), read-only exact/similar candidates in a directory tree |
 
 The main flow has three steps: **choose directory → scan and preflight → start conversion**. Preflight shows candidates, estimated space, blocking reasons, and the selected cleanup policy. It only creates and immediately removes a probe file in the source root; it never converts or deletes media.
 
@@ -191,7 +191,7 @@ Bundled synthetic test media: `tests/sample_media/` (JPEG/PNG, ready to use as a
 python3 -m pytest tests -q
 ```
 
-The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **193** tests. Tests use only temporary system directories and synthetic samples.
+The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **194** tests. Tests use only temporary system directories and synthetic samples.
 
 ### CI / releases
 

@@ -170,6 +170,9 @@
         <label class="mini-field threshold-field">pHash 阈值
           <input id="dupThreshold" class="text-input number-input" type="number" min="0" max="64" value="8">
         </label>
+        <label class="mini-field threshold-field">并发
+          <input id="dupConcurrency" class="text-input number-input" type="number" min="1" max="16" value="8">
+        </label>
         <button id="dupExtract" class="btn quiet" type="button">提取 / 更新特征</button>
         <button id="dupAnalyze" class="btn primary" type="button">分析重复</button>
         <span id="dupStatus" class="hint"></span>

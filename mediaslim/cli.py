@@ -246,7 +246,8 @@ def cmd_extract(args) -> int:
     tools = discover_tools()
     from .features import extract_features
     try:
-        summary = extract_features(fs, tools, args.root, args.mode)
+        summary = extract_features(fs, tools, args.root, args.mode,
+                                    concurrency=getattr(args, "concurrency", 8))
     except Exception as exc:
         print(f"特征提取失败：{exc}", file=sys.stderr)
         return 1
@@ -384,6 +385,7 @@ def build_parser() -> argparse.ArgumentParser:
     ex = sub.add_parser("extract", help="计算并写入 <root>/file-fp.db 特征库")
     ex.add_argument("root")
     ex.add_argument("--mode", choices=["image", "video", "both"], default="both")
+    ex.add_argument("--concurrency", type=int, default=8, help="特征提取并发（1–16，默认 8）")
     ex.add_argument("--json", action="store_true")
     ex.set_defaults(func=cmd_extract)
 

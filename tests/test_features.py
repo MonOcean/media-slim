@@ -214,3 +214,21 @@ def test_feature_extraction_indexes_webp_images_for_duplicates(tmp_path):
     # Conversion scan must still skip already-efficient WebP outputs.
     from mediaslim.scanner import scan_tree
     assert scan_tree(fs, str(source), "image").items == []
+
+
+def test_extract_features_concurrency_validation_and_parallel(tmp_path):
+    from PIL import Image
+    from mediaslim.platforms import create_filesystem
+    tools = discover_tools()
+    if not tools.is_complete:
+        pytest.skip("external tools not available")
+    source = tmp_path / "imgs"; source.mkdir()
+    for i in range(4):
+        Image.new("RGB", (48, 48), (i * 20, 40, 80)).save(source / f"p{i}.jpg", "JPEG")
+    fs = create_filesystem()
+    with pytest.raises(ValueError):
+        extract_features(fs, tools, str(source), "image", concurrency=0)
+    with pytest.raises(ValueError):
+        extract_features(fs, tools, str(source), "image", concurrency=17)
+    summary = extract_features(fs, tools, str(source), "image", concurrency=4)
+    assert summary.files_seen == 4 and summary.computed == 4 and summary.failed == 0

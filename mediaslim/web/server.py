@@ -130,7 +130,8 @@ class Runtime:
             return None
         out_job = self.job_dict(job)
         counts = self.store.counts(job_id)
-        items = [self.item_dict(i) for i in self.store.get_items(job_id)]
+        items = [self.item_dict(i) for i in self.store.get_recent_items(job_id, 200)]
+        failed_items = [self.item_dict(i) for i in self.store.get_failed_items(job_id, 100)]
         pf = None
         if job.get("preflight_json"):
             try:
@@ -139,6 +140,7 @@ class Runtime:
                 pf = None
         return {
             "job": out_job, "counts": counts, "items": items,
+            "failed_items": failed_items,
             "preflight": pf, "progress": self.progress(job_id, counts),
             "tools": self.tools.to_dict(), "data_dir": self.paths.root,
             "fallback_notice": self.paths.notice,
@@ -523,7 +525,8 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             return jsonify({"error": "请先选择目录"}), 400
         try:
             from ..features import extract_features
-            summary = extract_features(rt().fs, rt().tools, root, scope)
+            concurrency = int(body.get("concurrency", 8))
+            summary = extract_features(rt().fs, rt().tools, root, scope, concurrency=concurrency)
             return jsonify({
                 "rootPath": summary.root, "databasePath": summary.database_path,
                 "scope": summary.scope, "filesSeen": summary.files_seen,

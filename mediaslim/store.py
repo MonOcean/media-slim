@@ -244,6 +244,19 @@ class JobStore:
             "SELECT * FROM items WHERE job_id=? ORDER BY relative_path COLLATE NOCASE, id", (job_id,)
         ).fetchall())
 
+    def get_recent_items(self, job_id: str, limit: int = 200) -> list[dict]:
+        return _rows(self._conn().execute(
+            "SELECT * FROM items WHERE job_id=? ORDER BY updated_at DESC, id DESC LIMIT ?",
+            (job_id, int(limit)),
+        ).fetchall())
+
+    def get_failed_items(self, job_id: str, limit: int = 100) -> list[dict]:
+        return _rows(self._conn().execute(
+            "SELECT * FROM items WHERE job_id=? AND state IN ('FAILED','CLEANUP_FAILED') "
+            "ORDER BY relative_path COLLATE NOCASE, id LIMIT ?",
+            (job_id, int(limit)),
+        ).fetchall())
+
     def get_item(self, item_id: int) -> dict | None:
         r = self._conn().execute("SELECT * FROM items WHERE id=?", (item_id,)).fetchone()
         return dict(r) if r else None

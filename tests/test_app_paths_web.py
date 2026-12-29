@@ -255,7 +255,7 @@ def test_web_duplicate_extract_and_analyze_endpoints(tmp_path):
     paths = AppPaths(str(tmp_path / "data"))
     paths.ensure()
     client = create_app(paths).test_client()
-    r = client.post("/api/features/extract", json={"root_path": str(src), "mode": "both"})
+    r = client.post("/api/features/extract", json={"root_path": str(src), "mode": "both", "concurrency": 4})
     assert r.status_code == 200, r.get_data(as_text=True)[:300]
     body = r.get_json()
     assert body["filesSeen"] == 2 and body["computed"] == 2 and body["failed"] == 0
