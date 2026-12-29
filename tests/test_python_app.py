@@ -434,11 +434,10 @@ def test_low_gain_is_skipped_and_original_is_kept(tmp_path):
     store, _ = _store(tmp_path)
     fs = create_filesystem()
     job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="after",
-                             preset="custom", baseline=100, adaptive=False, extract=False, concurrency=1)
+                             preset="custom", baseline=100, adaptive=False, extract=False, concurrency=1,
+                             min_saving_ratio=0.90)
     out = run_job(store, fs, tools, job["id"])
     item = store.get_items(job["id"])[0]
-    if item["state"] == "COMMITTED":
-        pytest.skip("fixture happened to satisfy low-gain threshold")
     assert item["state"] == "SKIPPED" and item["error_code"] == "LOW_GAIN"
     assert photo.exists() and not (source / "photo.webp").exists()
     assert out["status"] == "COMPLETED"
