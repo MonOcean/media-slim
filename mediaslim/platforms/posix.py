@@ -1,4 +1,4 @@
-"""POSIX filesystem adapter (Linux / generic Unix)."""
+"""Shared POSIX-like filesystem base inherited by the macOS and Windows adapters."""
 from __future__ import annotations
 
 import errno

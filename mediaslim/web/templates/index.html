@@ -118,6 +118,16 @@
                 </select>
               </label>
             </div>
+            <div class="mini-grid mini-grid-single" id="videoEncoderRow" style="margin-top:10px">
+              <label class="mini-field">
+                <span>视频编码方式</span>
+                <select id="videoEncoder" class="text-input number-input">
+                  <option value="software" selected>软件 x265（默认）</option>
+                  <option value="hardware">硬件加速（自动检测）</option>
+                </select>
+              </label>
+            </div>
+            <p class="hint" id="hardwareHint"></p>
             <label class="check-row"><input id="adaptive" type="checkbox" checked><span>源质量自适应<small>低质量源自动提高画质下限，只升不降</small></span></label>
           </div>
         </details>

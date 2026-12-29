@@ -27,7 +27,7 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v4"
+VERSION = "quality-policy-v5"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
@@ -591,7 +591,8 @@ def create_snapshot() -> QualityPolicySnapshot:
             "Video bitrate is taken from the stream, then packet estimate; the container "
             "total bitrate is only an upper bound and can never prove tier=normal. "
             "Video x265 preset defaults to medium for lossless and fast for other presets; "
-            "jobs may override it with any preset from veryslow to ultrafast."
+            "jobs may override it with any preset from veryslow to ultrafast. "
+            "Hardware video encoding uses provisional community-hardware-v1 quality mapping."
         ),
     )
 

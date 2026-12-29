@@ -4,7 +4,7 @@
 
 **本地图片 / 视频压缩工具（Python 3.11+）。** 选一个目录，把图片压成 WebP、视频压成 HEVC MP4；逐文件校验，只在转换成功且复核通过后按所选策略清理源文件。完全在本机运行，不需要账号，不上传文件。
 
-Windows、macOS、Linux 共用同一套核心逻辑；Windows 属性、macOS 路径特性和 POSIX 权限等系统差异收在独立适配层里。
+支持 Windows 和 macOS（仅 Windows x64 / macOS arm64）；两端的属性、路径、大小写与 Unicode 差异收在独立适配层里。Linux 支持已移除。
 
 ## 愿景：视觉无损，少占空间
 
@@ -51,18 +51,17 @@ Windows、macOS、Linux 共用同一套核心逻辑；Windows 属性、macOS 路
 
 - **版本 0.6.0**：核心规则、SQLite 任务库、扫描/预检、图片 WebP / 视频 HEVC 转换、元数据复核、清理、journal 恢复、重复分析、报告、CLI 与本地 Web UI。
 - 支持 Python **3.11+**；需要 ffmpeg / ffprobe / cwebp / ExifTool。
-- 本机 macOS arm64 已用 PyInstaller 构建并实跑 `.app`；Windows / Linux 需在对应系统各自构建，尚未签名/公证。
+- 本机 macOS arm64 已用 PyInstaller 构建并实跑 `.app`；Windows 需在对应系统构建，尚未签名/公证。
 
 ## 下载
 
 [v0.6.0 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.6.0)：
 
 - `MediaSlim-0.6.0-windows-x64.zip`：Windows x64 便携包，内含校验过的 ffmpeg / ffprobe / no-WIC cwebp / ExifTool
-- `MediaSlim-0.6.0-linux-x64.tar.gz`：Linux x64 可执行文件
 - `MediaSlim-0.6.0-macos-arm64.zip`：macOS arm64 `.app`
-- `SHA256SUMS`：以上三个资产的 SHA-256
+- `SHA256SUMS`：以上资产的 SHA-256
 
-macOS / Linux 还需在系统中提供 ffmpeg / ffprobe / cwebp / ExifTool（Windows 包已内置）。
+macOS 还需在系统中提供 ffmpeg / ffprobe / cwebp / ExifTool（Windows 包已内置）。
 
 ## 从源码运行
 
@@ -83,7 +82,7 @@ python3 -m mediaslim ui
 
 界面顶部与页脚会显示当前版本号。更新源码后若版本号未变化，请在仓库目录重新执行 `python3 -m pip install -e .` 并重启程序（不要继续运行旧的打包产物）。
 
-`python3 -m mediaslim.gui`（或安装后的 `mediaslim-gui`）使用 pywebview 打开独立桌面窗口，不再唤起系统浏览器；需要平台 WebView 运行时（macOS 内置 WKWebView，Windows 需 WebView2，Linux 需 WebKitGTK/Qt 系统库）。`mediaslim ui` 保留为浏览器模式/开发入口，界面地址是 `http://127.0.0.1:8765/`；端口被占用时会自动顺延。`--no-browser` 不自动打开浏览器，`--port` 可指定端口。
+`python3 -m mediaslim.gui`（或安装后的 `mediaslim-gui`）使用 pywebview 打开独立桌面窗口，不再唤起系统浏览器；需要平台 WebView 运行时（macOS 内置 WKWebView，Windows 需 WebView2）。`mediaslim ui` 保留为浏览器模式/开发入口，界面地址是 `http://127.0.0.1:8765/`；端口被占用时会自动顺延。`--no-browser` 不自动打开浏览器，`--port` 可指定端口。
 
 外部工具要求：
 
@@ -101,7 +100,7 @@ python3 scripts/build_python_app.py              # 无控制台窗口的桌面�
 python3 scripts/build_python_app.py --console    # 保留终端日志，便于诊断
 ```
 
-输出在 `artifacts/<平台>-<架构>/`：macOS 是 `MediaSlim.app`，Windows 是 `MediaSlim.exe`，Linux 是可执行文件。构建必须在本机进行，PyInstaller 不能交叉编译。独立应用会在启动时打开本地界面，并在系统数据目录创建任务库。Windows/macOS 的代码签名、公证与安装包尚未完成。
+输出在 `artifacts/<平台>-<架构>/`：macOS 是 `MediaSlim.app`，Windows 是 `MediaSlim.exe`。构建必须在本机进行，PyInstaller 不能交叉编译。独立应用会在启动时打开本地界面，并在系统数据目录创建任务库。Windows/macOS 的代码签名、公证与安装包尚未完成。
 
 ## 使用界面
 
@@ -149,7 +148,7 @@ python3 scripts/build_python_app.py --console    # 保留终端日志，便于�
 | `low_quality`（低质转化） | 75 / `-m 4` | 27 / medium |
 | `custom` | 0–100 / `-m 4` | 0–51 / medium |
 
-“无损”定义为视觉无损：原档已合理压缩且质量充足（JPEG 估算 quality ≥ 90、已是 HEVC/AV1/VP9、高码率 bppf ≥ 0.15）时继续转换收益较小，跳过并保留原档；PNG/BMP/TIFF 用 WebP 无损编码并逐字节校验像素；HDR/10-bit 色彩参数与音频流复制保留。选择非无损预设且清理策略会删除/移动原档时，界面与预检会显示风险提醒。源质量自适应默认开启：源分辨率/体积/码率偏低时自动提高画质下限（图片 quality 下限 90/93，视频 CRF 上限 20/18），只升不降，可关闭；详见 `docs/QUALITY_POLICY_V4.md`。最小节省比例默认 10%，可在高级选项中调整。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
+“无损”定义为视觉无损：原档已合理压缩且质量充足（JPEG 估算 quality ≥ 90、已是 HEVC/AV1/VP9、高码率 bppf ≥ 0.15）时继续转换收益较小，跳过并保留原档；PNG/BMP/TIFF 用 WebP 无损编码并逐字节校验像素；HDR/10-bit 色彩参数与音频流复制保留。选择非无损预设且清理策略会删除/移动原档时，界面与预检会显示风险提醒。源质量自适应默认开启：源分辨率/体积/码率偏低时自动提高画质下限（图片 quality 下限 90/93，视频 CRF 上限 20/18），只升不降，可关闭；详见 `docs/QUALITY_POLICY_V5.md`。最小节省比例默认 10%，可在高级选项中调整。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
 
 ## 命令行与数据
 
@@ -179,7 +178,6 @@ python3 -m mediaslim retry-cleanup <jobId>
 
 - Windows：`%LOCALAPPDATA%\MediaSlim\`
 - macOS：`~/Library/Application Support/MediaSlim/`
-- Linux：`$XDG_DATA_HOME/MediaSlim/` 或 `~/.local/share/MediaSlim/`
 
 任务数据库是 `jobs-python.db`，报告保存在 `reports/<jobId>/manifest.json` 和 `manifest.csv`。源目录的特征库是 `file-fp.db`（只在特征提取时写入；重复分析只读）。试样缓存位于数据目录 `samples/`，启动时清理，不写源目录。
 
@@ -191,22 +189,22 @@ python3 -m mediaslim retry-cleanup <jobId>
 python3 -m pytest tests -q
 ```
 
-当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检、Web API、试样模式、元数据预扫许可与 pywebview 客户端入口，共 **196** 个测试。测试只用系统临时目录与合成样本。
+当前 Python 测试覆盖核心策略、路径/状态规则、元数据比对、文件系统适配器、SQLite 任务库、扫描预检、转换/清理、暂停恢复、journal 恢复、重复分析、工具自检、Web API、试样模式、元数据预扫许可与 pywebview 客户端入口，全量测试。测试只用系统临时目录与合成样本。
 
 ### CI / 发布
 
-- `.github/workflows/python.yml`：push、PR、手动触发时在 Ubuntu / Windows 运行测试；Windows 通过 pinned no-WIC 工具包执行真实转换测试。
+- `.github/workflows/python.yml`：push、PR、手动触发时在 Windows 运行测试；通过 pinned no-WIC 工具包执行真实转换测试。
 - `.github/workflows/macos.yml`：GitHub macOS runner 容量不足时使用的手动 macOS arm64 测试工作流。
-- `.github/workflows/release.yml`：推送 `v*` tag 后先跑完整验证，再构建 Linux x64、Windows x64 的 PyInstaller 资产，上传 GitHub Release 与 `SHA256SUMS`。macOS arm64 包由本机 macOS 构建后附加到同一 Release。
-- Windows 发布包内含已校验的 ffmpeg / ffprobe / no-WIC cwebp / ExifTool；macOS / Linux 需要系统安装这些外部工具。
+- `.github/workflows/release.yml`：推送 `v*` tag 后先跑完整验证，再构建 Windows x64 的 PyInstaller 资产，上传 GitHub Release 与 `SHA256SUMS`。macOS arm64 包由本机 macOS 构建后附加到同一 Release。
+- Windows 发布包内含已校验的 ffmpeg / ffprobe / no-WIC cwebp / ExifTool；macOS 需要系统安装这些外部工具。
 
 ## 已知限制
 
-- Windows / Linux 的独立构建、pywebview 原生窗口与各平台安装包尚未验收；macOS arm64 已在本机构建验证。
+- Windows 的独立构建、pywebview 原生窗口与安装包尚未验收；macOS arm64 已在本机构建验证。
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；但仍未与转换 lineage 回填联动。
-- 未启用硬件编码；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等会安全跳过。
+- 硬件加速（高级选项）支持 Windows NVIDIA RTX 30 系及以上（NVENC/NVDEC）与 macOS Apple M1 及以上（VideoToolbox），采用社区经验基线映射 `community-hardware-v1`（尚未做真实设备矩阵标定），仅支持 8-bit H.264/HEVC 4:2:0 SDR 源；HDR/10-bit/其他编码等直接跳过并保留源文件，硬件模式固定并发 1；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等会安全跳过。
 - Windows 真机验证、长路径、SMB 断线、托盘/通知等跨平台场景仍需补充。
-- `quality-policy-v4` 的阈值与 lossless 跳过线（JPEG 估算 quality 90、视频 bppf 0.15）仍是最初经验值，未用大量真实设备样本校准。
+- `quality-policy-v5` 的阈值与 lossless 跳过线（JPEG 估算 quality 90、视频 bppf 0.15）仍是最初经验值，未用大量真实设备样本校准。
 
 ## 许可证
 

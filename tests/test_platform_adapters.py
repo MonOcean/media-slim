@@ -18,10 +18,16 @@ def test_platform_factory_selects_matching_adapter():
     assert isinstance(fs, Filesystem)
     if sys.platform == "win32":
         assert isinstance(fs, WindowsFilesystem) and fs.id == "windows"
-    elif sys.platform == "darwin":
-        assert isinstance(fs, MacFilesystem) and fs.id == "macos"
     else:
-        assert isinstance(fs, PosixFilesystem) and fs.id == "posix"
+        assert sys.platform == "darwin"
+        assert isinstance(fs, MacFilesystem) and fs.id == "macos"
+
+
+def test_platform_factory_rejects_unsupported_platform(monkeypatch):
+    import mediaslim.platforms as platforms
+    monkeypatch.setattr(platforms.sys, "platform", "linux")
+    with pytest.raises(RuntimeError, match="仅支持 Windows 和 macOS"):
+        platforms.create_filesystem()
 
 
 def test_posix_is_case_sensitive_while_mac_and_windows_keys_casefold():

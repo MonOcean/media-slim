@@ -10,17 +10,18 @@ permissions:
 jobs:
   verify:
     name: Verify before release
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-      - name: Install synthetic-media toolchain
+      - name: Install external tools (Windows, pinned no-WIC bundle)
+        shell: pwsh
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg webp libimage-exiftool-perl
+          python scripts/install_windows_tools.py --dest tools
+          "MEDIASLIM_TOOL_DIR=$((Get-Location).Path)\tools" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Install Python package
         run: |
           python -m pip install --upgrade pip
@@ -37,8 +38,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
-            platform: linux-x64
           - os: windows-latest
             platform: windows-x64
     steps:
@@ -59,19 +58,6 @@ jobs:
 
       - name: Build standalone application
         run: python scripts/build_python_app.py
-
-      - name: Package Linux archive
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          version="${GITHUB_REF_NAME#v}"
-          binary="$(find artifacts -maxdepth 2 -type f -name MediaSlim | head -n 1)"
-          test -n "$binary"
-          stage="$(mktemp -d)"
-          cp "$binary" "$stage/MediaSlim"
-          cp -r tests/sample_media "$stage/sample-media"
-          tar -czf "release/MediaSlim-${version}-linux-x64.tar.gz" -C "$stage" MediaSlim sample-media
 
       - name: Package Windows portable ZIP with tools
         if: runner.os == 'Windows'

@@ -4,7 +4,7 @@
 
 **Local image / video compression tool (Python 3.11+).** Pick a directory, convert images to WebP and videos to HEVC MP4, verify every file, and clean up sources with the selected cleanup policy only after conversion and verification succeed. Everything runs locally: no account, no uploads.
 
-Windows, macOS, and Linux share the same core logic; platform differences such as Windows attributes, macOS path semantics, and POSIX permissions live behind dedicated adapters.
+Supports Windows and macOS only (Windows x64 / macOS arm64); platform differences such as file attributes, path semantics, case folding, and Unicode live behind dedicated adapters. Linux support has been removed.
 
 ## Vision: visually lossless, smaller storage
 
@@ -51,18 +51,17 @@ Help people save disk space for image/video collections: reduce size as much as 
 
 - **Version 0.6.0**: core rules, SQLite job store, scan/preflight, WebP image / HEVC video conversion, metadata verification, cleanup, journal recovery, duplicate analysis, reports, CLI, and local Web UI.
 - Requires Python **3.11+**; external tools: ffmpeg / ffprobe / cwebp / ExifTool.
-- Built and smoke-tested locally as a PyInstaller `.app` on macOS arm64; Windows / Linux builds must be produced on those systems and are not signed/notarised yet.
+- Built and smoke-tested locally as a PyInstaller `.app` on macOS arm64; the Windows build must be produced on Windows and is not signed/notarised yet.
 
 ## Download
 
 [v0.6.0 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.6.0):
 
 - `MediaSlim-0.6.0-windows-x64.zip`: Windows x64 portable package bundled with verified ffmpeg / ffprobe / no-WIC cwebp / ExifTool
-- `MediaSlim-0.6.0-linux-x64.tar.gz`: Linux x64 executable
 - `MediaSlim-0.6.0-macos-arm64.zip`: macOS arm64 `.app`
-- `SHA256SUMS`: SHA-256 checksums for the three assets above
+- `SHA256SUMS`: SHA-256 checksums for the assets above
 
-On macOS / Linux, ffmpeg / ffprobe / cwebp / ExifTool must also be available on the system (the Windows package bundles them).
+On macOS, ffmpeg / ffprobe / cwebp / ExifTool must also be available on the system (the Windows package bundles them).
 
 ## Run from source
 
@@ -83,7 +82,7 @@ python3 -m mediaslim ui
 
 The UI top bar and footer show the current version. If the version does not change after updating the source, re-run `python3 -m pip install -e .` from the repo root and restart (do not keep using an older packaged build).
 
-`python3 -m mediaslim.gui` (or the installed `mediaslim-gui` script) opens a standalone pywebview window instead of the system browser; it needs the platform WebView runtime (WKWebView on macOS, WebView2 on Windows, WebKitGTK/Qt libraries on Linux). `mediaslim ui` is kept as the browser/development entry and serves `http://127.0.0.1:8765/`; occupied ports fall forward automatically. `--no-browser` skips opening a browser and `--port` selects a port.
+`python3 -m mediaslim.gui` (or the installed `mediaslim-gui` script) opens a standalone pywebview window instead of the system browser; it needs the platform WebView runtime (WKWebView on macOS, WebView2 on Windows). `mediaslim ui` is kept as the browser/development entry and serves `http://127.0.0.1:8765/`; occupied ports fall forward automatically. `--no-browser` skips opening a browser and `--port` selects a port.
 
 External tool requirements:
 
@@ -101,7 +100,7 @@ python3 scripts/build_python_app.py              # console-less desktop app
 python3 scripts/build_python_app.py --console    # keep terminal logs for diagnostics
 ```
 
-Output goes to `artifacts/<platform>-<arch>/`: `MediaSlim.app` on macOS, `MediaSlim.exe` on Windows, an executable on Linux. Builds must run on the target OS; PyInstaller cannot cross-compile. The standalone app opens the local UI on launch and creates the job database in the platform data directory. Code signing, notarisation, and installers for Windows/macOS are not finished yet.
+Output goes to `artifacts/<platform>-<arch>/`: `MediaSlim.app` on macOS, `MediaSlim.exe` on Windows. Builds must run on the target OS; PyInstaller cannot cross-compile. The standalone app opens the local UI on launch and creates the job database in the platform data directory. Code signing, notarisation, and installers for Windows/macOS are not finished yet.
 
 ## UI
 
@@ -149,7 +148,7 @@ Four cleanup policies:
 | `low_quality` | 75 / `-m 4` | 27 / medium |
 | `custom` | 0–100 / `-m 4` | 0–51 / medium |
 
-“Lossless” means visually lossless: sources already reasonably compressed with sufficient quality (JPEG estimated quality ≥ 90, already HEVC/AV1/VP9, high bitrate bppf ≥ 0.15) offer little gain and are skipped; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning. Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18), never lower, and can be disabled; see `docs/QUALITY_POLICY_V4.md`. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
+“Lossless” means visually lossless: sources already reasonably compressed with sufficient quality (JPEG estimated quality ≥ 90, already HEVC/AV1/VP9, high bitrate bppf ≥ 0.15) offer little gain and are skipped; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning. Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18), never lower, and can be disabled; see `docs/QUALITY_POLICY_V5.md`. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
 
 ## CLI and data
 
@@ -179,7 +178,6 @@ Default data directories:
 
 - Windows: `%LOCALAPPDATA%\MediaSlim\`
 - macOS: `~/Library/Application Support/MediaSlim/`
-- Linux: `$XDG_DATA_HOME/MediaSlim/` or `~/.local/share/MediaSlim/`
 
 The job database is `jobs-python.db`; reports are written to `reports/<jobId>/manifest.json` and `manifest.csv`. The source-directory fingerprint database is `file-fp.db` (written only by fingerprint extraction; duplicate analysis is read-only). Sample cache lives in the app data directory `samples/` and is cleaned at startup; it never writes to source directories.
 
@@ -191,22 +189,22 @@ Bundled synthetic test media: `tests/sample_media/` (JPEG/PNG, ready to use as a
 python3 -m pytest tests -q
 ```
 
-The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry: **196** tests. Tests use only temporary system directories and synthetic samples.
+The Python test suite covers core policy, path/state rules, metadata comparison, filesystem adapters, SQLite job store, scan/preflight, conversion/cleanup, pause/resume, journal recovery, duplicate analysis, tool self-tests, Web API, sample mode, metadata pre-scan consent, and pywebview client entry. Tests use only temporary system directories and synthetic samples.
 
 ### CI / releases
 
-- `.github/workflows/python.yml`: runs tests on Ubuntu / Windows for push, PR, and manual triggers; Windows runs real conversion tests with a pinned no-WIC tool package.
+- `.github/workflows/python.yml`: runs tests on Windows for push, PR, and manual triggers using a pinned no-WIC tool package for real conversion tests.
 - `.github/workflows/macos.yml`: manual macOS arm64 test workflow used when GitHub macOS runner capacity is unavailable.
-- `.github/workflows/release.yml`: after a `v*` tag is pushed, runs full verification, builds Linux x64 and Windows x64 PyInstaller assets, and uploads the GitHub Release and `SHA256SUMS`. The macOS arm64 package is built locally and attached to the same release.
-- The Windows release bundles verified ffmpeg / ffprobe / no-WIC cwebp / ExifTool; macOS / Linux need those external tools installed.
+- `.github/workflows/release.yml`: after a `v*` tag is pushed, runs full verification, builds the Windows x64 PyInstaller asset, and uploads the GitHub Release and `SHA256SUMS`. The macOS arm64 package is built locally and attached to the same release.
+- The Windows release bundles verified ffmpeg / ffprobe / no-WIC cwebp / ExifTool; macOS needs those external tools installed.
 
 ## Known limitations
 
-- Standalone builds, pywebview native windows, and installers for Windows / Linux are not yet validated; macOS arm64 has been built and smoke-tested locally.
+- The Windows standalone build, pywebview native window, and installer are not yet validated; macOS arm64 has been built and smoke-tested locally.
 - Subdirectory fingerprint extraction reuses verified rows from a parent `file-fp.db`; conversion lineage backfill is still not wired in.
-- Hardware encoding is not enabled; VFR, multiple video streams, attachments/data streams, and non-`mov_text` subtitles are safely skipped.
+- Hardware acceleration (advanced option) supports Windows NVIDIA RTX 30 series and later (NVENC/NVDEC) and macOS Apple M1 and later (VideoToolbox) using the provisional community baseline mapping `community-hardware-v1` (not yet calibrated on a real-device matrix); only 8-bit H.264/HEVC 4:2:0 SDR sources are supported, HDR/10-bit/other codecs are skipped with sources preserved, and hardware mode forces concurrency 1. VFR, multiple video streams, attachments/data streams, and non-`mov_text` subtitles are safely skipped.
 - Real Windows validation, long paths, SMB disconnects, tray/notifications, and similar cross-platform scenarios still need coverage.
-- The `quality-policy-v4` thresholds and lossless skip lines (JPEG estimated quality 90, video bppf 0.15) are still initial empirical values, not calibrated on a large real-device sample set.
+- The `quality-policy-v5` thresholds and lossless skip lines (JPEG estimated quality 90, video bppf 0.15) are still initial empirical values, not calibrated on a large real-device sample set.
 
 ## License
 

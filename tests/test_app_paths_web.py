@@ -23,6 +23,17 @@ def test_data_dir_falls_back_when_first_candidate_is_a_file(tmp_path, monkeypatc
     assert "备用数据目录" in (paths.notice or "")
 
 
+def test_unsupported_platform_is_rejected(monkeypatch, capsys):
+    import mediaslim.app_paths as app_paths_mod
+    import mediaslim.cli as cli
+    monkeypatch.setattr(app_paths_mod.sys, "platform", "linux")
+    with pytest.raises(RuntimeError, match="仅支持 Windows 和 macOS"):
+        app_paths_mod._default_candidates()
+    monkeypatch.setattr(cli.sys, "platform", "linux")
+    assert cli.main(["version"]) == 2
+    assert "仅支持 Windows 和 macOS" in capsys.readouterr().err
+
+
 def test_explicit_data_dir_is_never_silently_replaced(tmp_path):
     blocked = tmp_path / "MediaSlim"
     blocked.write_text("not a directory")
@@ -148,6 +159,63 @@ def test_web_prepare_concurrency_defaults_by_mode(tmp_path):
     assert b'value="8"' in page.data
 
 
+def test_web_hardware_encoder_plumbing_and_bootstrap_capability(tmp_path):
+    import json
+    from mediaslim.tools import discover_tools
+    if not discover_tools().is_complete:
+        pytest.skip("external tools not available")
+    src = tmp_path / "src"
+    src.mkdir()
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    client = create_app(paths).test_client()
+    b = client.get("/api/bootstrap")
+    assert b.status_code == 200
+    body = b.get_json()
+    assert "hardware" in body and "available" in body["hardware"]
+    r = client.post("/api/prepare", json={
+        "root_path": str(src), "mode": "video", "cleanup": "keep", "preset": "general",
+        "concurrency": 4, "video_encoder": "hardware",
+    })
+    assert r.status_code == 200, r.get_data(as_text=True)[:500]
+    d = r.get_json()
+    assert d["job"]["video_encoder"] == "hardware"
+    assert d["job"]["concurrency"] == 1
+    assert d["preflight"]["video_encoder"] == "hardware"
+    assert d["preflight"]["concurrency"] == 1
+    assert d["preflight"]["hardware"] is not None
+    assert isinstance(d["preflight"]["skipped_groups"], list)
+    if d["preflight"]["hardware"]["available"] and d["preflight"]["hardware"].get("conversion_ready"):
+        assert d["preflight"]["passed"] is True, d["preflight"]["reasons"]
+    else:
+        assert d["preflight"]["passed"] is False
+    r = client.post("/api/prepare", json={
+        "root_path": str(src), "mode": "video", "cleanup": "keep", "preset": "general",
+        "video_encoder": "auto",
+    })
+    assert r.status_code == 400
+    r = client.post("/api/prepare", json={
+        "root_path": str(src), "mode": "image", "cleanup": "keep", "preset": "general",
+        "video_encoder": "hardware",
+    })
+    assert r.status_code == 400
+    page = client.get("/")
+    assert b'id="videoEncoder"' in page.data
+    js = client.get("/static/app.js")
+    assert b"video_encoder" in js.data and b"skipped_groups" in js.data
+    tools_json = client.get("/api/tools").get_json()
+    assert "hardware" in tools_json
+
+
+def test_cli_tools_json_includes_hardware_capability(tmp_path, capsys):
+    import json
+    from mediaslim import cli
+    rc = cli.main(["--data-dir", str(tmp_path / "data"), "tools", "--json"])
+    assert rc in (0, 4)
+    data = json.loads(capsys.readouterr().out)
+    assert "hardware" in data and "available" in data["hardware"]
+
+
 def test_web_prepare_exposes_configurable_video_x265_preset(tmp_path):
     from mediaslim.tools import discover_tools
     if not discover_tools().is_complete:
@@ -235,6 +303,16 @@ def test_web_sample_api_creates_and_serves_samples(tmp_path):
     r = client.get(f"/api/samples/{sample['id']}/file/..%2Foutside")
     assert r.status_code == 404
     assert (src / "photo.jpg").exists() and not list(src.glob("*.webp"))
+    r = client.post("/api/samples", json={
+        "root_path": str(src), "mode": "image", "preset": "general",
+        "baseline": 82, "adaptive": True, "video_encoder": "hardware",
+    })
+    assert r.status_code == 400
+    r = client.post("/api/samples", json={
+        "root_path": str(src), "mode": "image", "preset": "general",
+        "baseline": 82, "adaptive": True, "video_encoder": "bogus",
+    })
+    assert r.status_code == 400
 
 
 def test_web_ui_contains_new_presets_and_trash_option_and_trash_labels(tmp_path):

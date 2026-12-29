@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## 项目概要
 
-MediaSlim 是 Python 3.11+ 的本地图片 / 视频压缩工具：图片转 WebP，视频转 HEVC MP4，逐文件校验元数据后按清理策略删除源文件。Windows / macOS / Linux 共用核心逻辑，系统差异封装在 `mediaslim/platforms/`。
+MediaSlim 是 Python 3.11+ 的本地图片 / 视频压缩工具：图片转 WebP，视频转 HEVC MP4，逐文件校验元数据后按清理策略删除源文件。仅支持 Windows 和 macOS（Linux 支持已移除），系统差异封装在 `mediaslim/platforms/`。
 
 先读 `AGENTS.md`（安全底线）、`docs/ARCHITECTURE.md`（运行流程）与 `docs/DEVELOPMENT.md`。
 
@@ -28,8 +28,8 @@ CLI 主要子命令：`tools`、`scan`、`prepare`、`convert`、`run-job`、`ru
 
 ## 架构要点
 
-- **纯领域层 `mediaslim/core/`**：无 UI / 外部进程依赖。`quality.py` 实现 `quality-policy-v4`（lossless/general/low_quality/custom 预设、阈值、有效 quality/CRF、可配置低收益门槛默认 10%）；`path_policy.py` 计算路径角色、清理目标与同级 `A-trash` 回收站路径；`state_machine.py` 定义终态；`metadata_compare.py` 逐字段比对元数据。
-- **文件系统端口 `ports.py` + `platforms/`**：引擎只依赖 `Filesystem` 协议；Windows / macOS / POSIX 适配器分别处理隐藏属性、大小写、Unicode、reparse/symlink 等差异。
+- **纯领域层 `mediaslim/core/`**：无 UI / 外部进程依赖。`quality.py` 实现 `quality-policy-v5`（lossless/general/low_quality/custom 预设、阈值、有效 quality/CRF、可配置低收益门槛默认 10%）；`path_policy.py` 计算路径角色、清理目标与同级 `A-trash` 回收站路径；`state_machine.py` 定义终态；`metadata_compare.py` 逐字段比对元数据。
+- **文件系统端口 `ports.py` + `platforms/`**：引擎只依赖 `Filesystem` 协议；Windows / macOS 适配器（共享 POSIX 基类）处理隐藏属性、大小写、Unicode、reparse/symlink 等差异；不支持平台直接拒绝。
 - **引擎 `engine.py`**：`create_and_prepare` 扫描 + 源目录写删探针 + 工具能力自检 + 质量/元数据基线 + WebP 不兼容元数据预扫；`run_job` 获取跨进程 job 锁后，以有界线程池处理 `QUEUED` item。每个文件独占 F0–F8 全流程（预检、编码、校验、提交、清理）。提交前写 F5 `commit` journal，删除前写 F8 `cleanup` journal。图片使用线程安全的 `ExifToolPool` 常驻会话，源/输出摘要、元数据与 probe/解码校验做文件内并行；`probe_video` 默认合并为单次 ffprobe 调用，若首帧不是主视频流（如音频流在前的文件）再回退一次 `-select_streams v:0` 取主视频首帧 side data，保持 HDR mastering/CLL 字段等价。
 - **任务库 `store.py`**：SQLite `jobs-python.db`（jobs / items / attempts / metadata_checks / journal），WAL + `busy_timeout`，**每线程连接**；绝不可让多个线程共享同一连接并发访问。`jobs.allow_metadata_loss` 与 `metadata_checks.ignored_fields_json` 由启动时增量迁移添加。
 - **试样 `sample.py`**：图片取最大 5 张、视频取最大 1 个的自适应 2–10 秒片段（快速预览参数），输出只写应用数据目录 `samples/<id>/` 缓存；不创建 job/item/journal/proof，不写源目录。
@@ -55,7 +55,7 @@ CLI 主要子命令：`tools`、`scan`、`prepare`、`convert`、`run-job`、`ru
 ## 编辑约定
 
 - 中文文档与 UI 字符串；Python 使用类型标注；除现有 Flask / Pillow / pywebview 与测试依赖外尽量不加包。
-- 修改 `quality-policy-v4` 常量、预设或阈值时必须同步更新 `docs/QUALITY_POLICY_V4.md`、相关测试与策略版本。
+- 修改 `quality-policy-v5` 常量、预设或阈值时必须同步更新 `docs/QUALITY_POLICY_V5.md`、相关测试与策略版本。
 - 新增安全路径必须有测试；测试只使用 `tempfile` 临时目录与合成样本，不触碰真实媒体目录，不提交 `.tools/`、`.work/`、`artifacts/`、`*.db` 或任何密钥/个人路径。
 - 不创建未获许可的简化实现或用模拟数据绕过问题；遇到难以修复的问题应汇报而非降级健壮性。
-- 不无依据声称已知未完成项（三平台签名/安装包、Windows 真机 SMB/长路径/占用验收、硬件编码校准、真实样本阈值标定、lineage 回填、托盘/通知、视频关键帧缩略图）已完成。
+- 不无依据声称已知未完成项（Windows/macOS 签名/安装包、Windows 真机 SMB/长路径/占用验收、硬件编码跨设备矩阵标定/Windows NVIDIA 实机验收、真实样本阈值标定、lineage 回填、托盘/通知、视频关键帧缩略图）已完成。

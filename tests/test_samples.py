@@ -119,3 +119,63 @@ def test_lossless_sample_skips_non_sampleable_silently_and_picks_next(tmp_path):
                            "lossless", None, True)
     assert [it.relative_path for it in result.items] == ["low.jpg"]
     assert not any("跳过" in w or "high.jpg" in w for w in result.warnings)
+
+def test_video_sample_hardware_falls_back_to_software_for_unsupported_source(tmp_path, monkeypatch):
+    import mediaslim.sample as sample_mod
+    from mediaslim.hardware import HardwareCapability
+    tools = _tools_or_skip()
+    if "libx265" not in (subprocess.run([tools.ffmpeg, "-hide_banner", "-encoders"],
+                                        capture_output=True, text=True).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    source = tmp_path / "src"; source.mkdir()
+    r = subprocess.run([tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+                        "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        str(source / "clip.mp4")], capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+    cap = HardwareCapability(
+        platform="macos", available=True, backend="videotoolbox",
+        encoder_name="hevc_videotoolbox", decoder_name="videotoolbox",
+        hwaccel="videotoolbox", gpu_name="Apple M2", reason="",
+        conversion_ready=True, encode_ready=True,
+    )
+    monkeypatch.setattr(sample_mod.hardware, "detect_hardware", lambda t: cap)
+    monkeypatch.setattr(
+        sample_mod.hardware, "video_source_skip_reason",
+        lambda probe: ("HARDWARE_HDR_UNSUPPORTED", "硬件加速跳过 HDR 视频"),
+    )
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    result = create_sample(paths, create_filesystem(), tools, str(source), "video",
+                           "general", None, True, video_encoder="hardware")
+    assert result.video_encoder == "software"
+    assert result.hardware_backend == ""
+    assert any("改用软件 x265 预览" in w for w in result.warnings)
+    assert result.items and result.items[0].output_size > 0
+
+
+def test_video_sample_uses_hardware_encoder_when_available(tmp_path):
+    tools = _tools_or_skip()
+    if "libx265" not in (subprocess.run([tools.ffmpeg, "-hide_banner", "-encoders"],
+                                        capture_output=True, text=True).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    import mediaslim.hardware as hw
+    hw.clear_hardware_cache()
+    cap = hw.detect_hardware(tools)
+    if not (cap.available and cap.conversion_ready and cap.encode_ready and cap.hwaccel):
+        pytest.skip("hardware acceleration unavailable: " + (cap.reason or "not ready"))
+    source = tmp_path / "src"; source.mkdir()
+    r = subprocess.run([tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+                        "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+                        "-t", "1", "-c:v", "libx264", "-b:v", "2M", "-pix_fmt", "yuv420p",
+                        str(source / "clip.mp4")], capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    result = create_sample(paths, create_filesystem(), tools, str(source), "video",
+                           "general", None, True, video_encoder="hardware")
+    assert result.video_encoder == "hardware"
+    assert result.hardware_backend == cap.backend
+    assert result.hardware_gpu == cap.gpu_name
+    assert result.items and result.items[0].output_size > 0
+    assert not any("改用软件 x265 预览" in w for w in result.warnings)

@@ -44,11 +44,17 @@ def test_store_migrates_old_database_and_persists_metadata_policy(tmp_path):
     store = JobStore(str(db))
     assert store.get_job("legacy-lossless")["x265_preset"] == "slow"
     assert store.get_job("legacy-general")["x265_preset"] == "medium"
+    assert store.get_job("legacy-lossless")["video_encoder"] == "software"
+    assert store.get_job("legacy-general")["video_encoder"] == "software"
     job = store.create_job(str(tmp_path), "image", "keep", "general", 82, True, False, 2,
                            allow_metadata_loss=True, x265_preset="fast")
     assert store.get_job(job["id"])["allow_metadata_loss"] == 1
     assert store.get_job(job["id"])["min_saving_ratio"] == 0.10
     assert store.get_job(job["id"])["x265_preset"] == "fast"
+    assert store.get_job(job["id"])["video_encoder"] == "software"
+    hw_job = store.create_job(str(tmp_path), "video", "keep", "general", 24, True, False, 1,
+                              video_encoder="hardware")
+    assert store.get_job(hw_job["id"])["video_encoder"] == "hardware"
     store.add_items(job["id"], [{
         "relative_path": "a.jpg", "original_path": "/tmp/a.jpg",
         "final_output_path": "/tmp/a.webp", "backup_path": None,

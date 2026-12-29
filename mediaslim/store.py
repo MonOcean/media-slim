@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     cleanup TEXT NOT NULL,
     preset TEXT NOT NULL,
     baseline INTEGER NOT NULL,
+    video_encoder TEXT NOT NULL DEFAULT 'software',
     adaptive INTEGER NOT NULL,
     extract INTEGER NOT NULL,
     concurrency INTEGER NOT NULL,
@@ -109,9 +110,9 @@ INSERT OR IGNORE INTO meta(key,value) VALUES('app_id','mediaslim');
 """
 
 JOBS_COLUMNS = {
-    "root_path", "mode", "cleanup", "preset", "baseline", "adaptive", "extract",
-    "concurrency", "min_saving_ratio", "x265_preset", "allow_metadata_loss", "status",
-    "created_at", "started_at",
+    "root_path", "mode", "cleanup", "preset", "baseline", "video_encoder", "adaptive",
+    "extract", "concurrency", "min_saving_ratio", "x265_preset", "allow_metadata_loss",
+    "status", "created_at", "started_at",
     "finished_at", "pause_requested", "cancel_requested", "preflight_json",
     "error_message", "report_dir",
 }
@@ -156,6 +157,8 @@ class JobStore:
              "ALTER TABLE jobs ADD COLUMN min_saving_ratio REAL NOT NULL DEFAULT 0.10"),
             ("jobs", "x265_preset",
              "ALTER TABLE jobs ADD COLUMN x265_preset TEXT"),
+            ("jobs", "video_encoder",
+             "ALTER TABLE jobs ADD COLUMN video_encoder TEXT NOT NULL DEFAULT 'software'"),
         )
         for table, column, sql in additions:
             cols = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
@@ -193,17 +196,19 @@ class JobStore:
     def create_job(self, root_path: str, mode: str, cleanup: str, preset: str, baseline: int,
                    adaptive: bool, extract: bool, concurrency: int, preflight_json: str | None = None,
                    status: str = "DRAFT", allow_metadata_loss: bool = False,
-                   min_saving_ratio: float = 0.10, x265_preset: str | None = None) -> dict:
-        job_id = time.strftime("%Y%m%d-%H%M%S-", time.gmtime()) + f"{time.time_ns() % 1_000_000:06d}"
+                   min_saving_ratio: float = 0.10, x265_preset: str | None = None,
+                   video_encoder: str = "software") -> dict:
+        job_id = time.strftime("%Y%m%d-%H%M%S-", time.gmtime()) + f"{time.time_ns() % 1_000_000_000:09d}"
         now = utcnow()
         with self._conn() as conn:
             conn.execute(
-                "INSERT INTO jobs(id,root_path,mode,cleanup,preset,baseline,adaptive,extract,concurrency,"
-                "min_saving_ratio,x265_preset,allow_metadata_loss,status,created_at,preflight_json) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (job_id, root_path, mode, cleanup, preset, baseline, int(adaptive), int(extract),
-                 int(concurrency), float(min_saving_ratio), x265_preset,
-                 int(bool(allow_metadata_loss)), status, now, preflight_json),
+                "INSERT INTO jobs(id,root_path,mode,cleanup,preset,baseline,video_encoder,"
+                "adaptive,extract,concurrency,min_saving_ratio,x265_preset,allow_metadata_loss,"
+                "status,created_at,preflight_json) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (job_id, root_path, mode, cleanup, preset, baseline, video_encoder,
+                 int(adaptive), int(extract), int(concurrency), float(min_saving_ratio),
+                 x265_preset, int(bool(allow_metadata_loss)), status, now, preflight_json),
             )
         return self.get_job(job_id) or {}
 

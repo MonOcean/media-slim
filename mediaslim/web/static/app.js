@@ -38,6 +38,7 @@
     preflightStale: false,
     preflightError: "",
     lastJobsRefresh: 0,
+    hardwareCapability: null,
   };
 
   let initialPreflightHTML = "";
@@ -247,6 +248,13 @@
     ["concurrency", "adaptive", "minSaving", "x265Preset"].forEach((id) => {
       $("#" + id).addEventListener("change", () => invalidatePrepared());
     });
+    const videoEncoderEl = $("#videoEncoder");
+    if (videoEncoderEl) {
+      videoEncoderEl.addEventListener("change", () => {
+        updateHardwareUi();
+        invalidatePrepared();
+      });
+    }
     $$("#modeGroup .seg").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.mode)));
     $$("#presetGroup .preset-btn").forEach((b) => b.addEventListener("click", () => setPreset(b.dataset.preset)));
     $$("#cleanupGroup .cleanup-option input").forEach((i) => i.addEventListener("change", () => {
@@ -332,10 +340,67 @@
     invalidatePrepared();
   }
 
+  function backendLabel(cap) {
+    return (cap && (cap.backend_label || cap.backend)) || "";
+  }
+
+  function applyHardwareCapability(cap) {
+    S.hardwareCapability = cap || null;
+    const sel = $("#videoEncoder");
+    if (sel) {
+      const hwOpt = sel.querySelector('option[value="hardware"]');
+      const available = !!(cap && cap.available);
+      if (hwOpt) {
+        hwOpt.disabled = !available;
+        hwOpt.textContent = available ? "硬件加速（自动检测）" : "硬件加速（不可用）";
+      }
+      if (!available && sel.value === "hardware") sel.value = "software";
+    }
+    updateHardwareUi();
+  }
+
+  function updateHardwareUi() {
+    const sel = $("#videoEncoder");
+    const conc = $("#concurrency");
+    const hint = $("#hardwareHint");
+    const row = $("#videoEncoderRow");
+    const isVideo = S.mode === "video";
+    if (row) row.style.display = isVideo ? "" : "none";
+    if (hint) hint.style.display = isVideo ? "" : "none";
+    const hardware = !!(isVideo && sel && sel.value === "hardware");
+    if (conc) {
+      if (hardware) {
+        conc.value = "1";
+        conc.disabled = true;
+      } else {
+        conc.disabled = false;
+      }
+    }
+    if (!hint) return;
+    const cap = S.hardwareCapability;
+    if (hardware) {
+      if (cap && cap.available) {
+        const modeNote = cap.encode_ready
+          ? "；硬件编码固定并发 1；硬件编码体积通常更大，可能更多触发 10% 低收益跳过。"
+          : "；当前仅硬件解码，编码仍为软件 x265；硬件模式固定并发 1。";
+        hint.textContent = "检测到 " + (cap.gpu_name || "受支持硬件") + " · " + backendLabel(cap) + modeNote;
+      } else if (cap && cap.reason) {
+        hint.textContent = "硬件加速不可用：" + cap.reason;
+      } else {
+        hint.textContent = "正在检测硬件加速能力…";
+      }
+    } else {
+      hint.textContent = (cap && cap.available)
+        ? ("可选用硬件加速：" + (cap.gpu_name || "") + " · " + backendLabel(cap))
+        : ("硬件加速不可用：" + ((cap && cap.reason) || "未检测到受支持的硬件"));
+    }
+  }
+
   function updateModeCopy() {
     // Preset copy stays intentionally short; baseline numbers make the tradeoff concrete.
     const videoPresetRow = $("#videoPresetRow");
     if (videoPresetRow) videoPresetRow.style.display = S.mode === "video" ? "" : "none";
+    updateHardwareUi();
     const labels = { lossless: "无损", general: "一般", low_quality: "低质转化", custom: "自定义" };
     $$("#presetGroup .preset-btn").forEach((b) => {
       const p = b.dataset.preset;
@@ -403,6 +468,8 @@
       min_saving_percent: Number($("#minSaving").value || 0),
       allow_metadata_loss: true,
       x265_preset: ($("#x265Preset") && $("#x265Preset").value) || "auto",
+      video_encoder: S.mode === "video"
+        ? (($("#videoEncoder") && $("#videoEncoder").value) || "software") : "software",
     };
   }
 
@@ -527,9 +594,18 @@
     html += "<div class=\"mini-stat\"><b>" + fmtBytes(pf.source_bytes || 0) + "</b><span>原档大小</span></div>";
     html += "<div class=\"mini-stat\"><b>" + fmtBytes(save) + "</b><span>预计可省</span></div>";
     html += "</div>";
+    const encoderLabel = pf.video_encoder === "hardware" ? "硬件加速" : "软件 x265";
     html += "<p class=\"hint\">清理：" + esc(pf.cleanup_name || j.cleanup_label || "") +
       " · 最小节省 " + esc(pf.min_saving_percent != null ? pf.min_saving_percent : 10) + "%" +
-      (j.mode === "video" && pf.x265_preset ? " · x265 " + esc(pf.x265_preset) : "") + "</p>";
+      (j.mode === "video" ? " · 编码 " + esc(encoderLabel) : "") +
+      (j.mode === "video" && pf.video_encoder !== "hardware" && pf.x265_preset
+        ? " · x265 " + esc(pf.x265_preset) : "") + "</p>";
+    if (j.mode === "video" && pf.video_encoder === "hardware" && pf.hardware) {
+      const cap = pf.hardware;
+      html += "<p class=\"hint\">硬件：" + esc((cap.gpu_name || "未知") +
+        (cap.backend_label ? " · " + cap.backend_label : "") +
+        (cap.available ? (cap.encode_ready ? "（硬件编码）" : "（硬件解码）") : "（不可用）")) + "</p>";
+    }
     if (pf.trash_root) html += "<p class=\"hint\">回收站：" + esc(pf.trash_root) + "</p>";
     if (reasons.length) {
       html += "<ul class=\"reason-list\">" + reasons.map((r) => "<li>✗ " + esc(r) + "</li>").join("") + "</ul>";
@@ -539,6 +615,29 @@
     }
     if (pf.preset_risk_warning) {
       html += "<div class=\"panel-box\" style=\"background:var(--danger-soft);border-color:#f1c7be\"><h3>风险提醒</h3><p>" + esc(pf.preset_risk_warning) + "</p></div>";
+    }
+    const skipGroups = pf.skipped_groups || [];
+    if (skipGroups.length) {
+      html += "<div class=\"panel-box skipped-groups\"><h3>已跳过文件（按原因分类）</h3>";
+      skipGroups.forEach((g) => {
+        const items = g.items || [];
+        html += "<details class=\"skipped-group\"><summary>" + esc(g.label || g.reason_code) +
+          "<span class=\"pill soft\">" + Number(g.count || 0) + "</span></summary>";
+        if (items.length) {
+          html += "<ul class=\"skip-list\">" + items.map((it) =>
+            "<li><span class=\"skip-path\">" + esc(it.relative_path || "") + "</span>" +
+            (it.error_message ? "<small>" + esc(it.error_message) + "</small>" : "") + "</li>"
+          ).join("") + "</ul>";
+        } else {
+          html += "<p class=\"hint\">扫描阶段按文件名/类型规则跳过（未逐个读取内容）。</p>";
+        }
+        if (g.truncated) {
+          html += "<p class=\"hint\">仅显示前 " + items.length + " 个，共 " +
+            Number(g.count || 0) + " 个；完整明细见任务报告。</p>";
+        }
+        html += "</details>";
+      });
+      html += "</div>";
     }
     const metaCount = Number(pf.metadata_unsupported_count || 0);
     if (metaCount > 0) {
@@ -606,6 +705,8 @@
       preset: S.preset,
       baseline: Number($("#baseline").value || 0),
       adaptive: $("#adaptive").checked,
+      video_encoder: S.mode === "video"
+        ? (($("#videoEncoder") && $("#videoEncoder").value) || "software") : "software",
     };
   }
 
@@ -655,6 +756,7 @@
         preset: p.preset,
         baseline: Number(p.baseline),
         adaptive: !!p.adaptive,
+        video_encoder: p.video_encoder || "software",
       });
       if (seq !== S.sampleSeq) return;
       S.sample = r;
@@ -824,6 +926,10 @@
       (S.sampleLoading ? "正在试样…" : "重新试样") + '</button>' +
       '<button class="btn quiet" id="sampleApplyBtn" type="button">应用参数到任务</button></div>';
     html += '</div>';
+    if (sample && sample.video_encoder === "hardware" && sample.hardware_backend) {
+      html += '<p class="hint">试样硬件编码：' + esc(sample.hardware_gpu || "") + ' · ' +
+        esc(sample.hardware_backend) + '</p>';
+    }
     if (sample && sample.warnings && sample.warnings.length) {
       html += '<ul class="reason-list warn sample-warnings">' +
         sample.warnings.slice(0, 8).map((w) => "<li>· " + esc(w) + "</li>").join("") + '</ul>';
@@ -1516,6 +1622,7 @@
         if (versionEl) versionEl.textContent = "v" + (r.display_version || r.version);
       }
       setToolChip(r.tools || {});
+      applyHardwareCapability(r.hardware || null);
       S.jobs = r.jobs || [];
       $("#dataDirFooter").textContent = r.data_dir ? "数据目录 · " + r.data_dir : "";
       const notices = [];

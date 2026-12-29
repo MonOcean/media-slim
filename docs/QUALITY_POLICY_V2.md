@@ -1,4 +1,4 @@
-> 历史文档：当前策略为 `quality-policy-v4`，见 [QUALITY_POLICY_V4.md](QUALITY_POLICY_V4.md)。
+> 历史文档：当前策略为 `quality-policy-v5`，见 [QUALITY_POLICY_V5.md](QUALITY_POLICY_V5.md)。
 
 # quality-policy-v2
 

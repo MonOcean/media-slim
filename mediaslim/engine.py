@@ -15,7 +15,7 @@ import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any, Callable, Sequence
 
-from . import exiftool, mediaprobe
+from . import exiftool, hardware, mediaprobe
 from .core import path_policy
 from .core.metadata_compare import (
     compare_images, compare_videos, find_fields_unsupported_by_webp,
@@ -42,6 +42,48 @@ ALLOWED_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
 #: Generous ceiling for long videos on slow CPUs; old 1h cap aborted legitimate encodes.
 VIDEO_ENCODE_TIMEOUT_SECONDS = 24 * 60 * 60
 ALLOWED_SUBTITLE = {"mov_text"}
+SKIPPED_GROUP_ITEM_LIMIT = 100
+
+SKIP_REASON_LABELS = {
+    # Scanner-level skips
+    "SYMLINK_OR_REPARSE": "符号链接 / reparse 点",
+    "EXCLUDED_DIRECTORY": "排除目录或隐藏目录",
+    "APPLICATION_TEMP": "应用临时文件",
+    "FINGERPRINT_DATABASE": "特征库文件",
+    "HIDDEN_OR_SYSTEM": "隐藏或系统文件",
+    "SIDECAR": "附属 sidecar 文件",
+    "UNSUPPORTED_EXTENSION": "不支持的扩展名",
+    "UNSUPPORTED_OR_SUSPICIOUS": "不支持或可疑的文件内容",
+    "OTHER_MODE": "其他媒体类型（图片/视频不匹配）",
+    "ALREADY_EFFICIENT_OR_UNSUPPORTED": "已高效格式或不支持转换",
+    "UNSUPPORTED_VIDEO": "不支持的视频格式",
+    "ZERO_LENGTH": "空文件",
+    # Item-level skips
+    ErrorCodes.TARGET_EXISTS: "目标输出已存在（不覆盖）",
+    ErrorCodes.ORIG_EXISTS: "同名视频的 .orig 备份已存在",
+    ErrorCodes.SOURCE_ALREADY_GOOD: "原档已合理压缩/收益较小",
+    ErrorCodes.ALREADY_EFFICIENT: "已是高效编码",
+    ErrorCodes.LOSSLESS_UNSUPPORTED: "无损预设不支持源色彩格式",
+    ErrorCodes.HARDWARE_HDR_UNSUPPORTED: "硬件加速不支持 HDR 视频",
+    ErrorCodes.HARDWARE_UNSUPPORTED_FORMAT: "硬件加速不支持该像素格式/位深",
+    ErrorCodes.DOLBY_VISION: "Dolby Vision 视频",
+    ErrorCodes.VFR_UNSUPPORTED: "可变帧率视频",
+    ErrorCodes.AUDIO_UNSUPPORTED: "不支持的音频编码",
+    ErrorCodes.SUBTITLE_UNSUPPORTED: "不支持的字幕编码",
+    ErrorCodes.ATTACHMENT_UNSUPPORTED: "含附件流",
+    ErrorCodes.DATA_STREAM_UNSUPPORTED: "含数据流",
+    ErrorCodes.VIDEO_STREAM_UNSUPPORTED: "视频流数量不受支持",
+    ErrorCodes.ANIMATED_UNSUPPORTED: "动态图片",
+    ErrorCodes.METADATA_UNSUPPORTED: "WebP 无法保留元数据",
+    ErrorCodes.SOURCE_UNREADABLE: "无法读取源文件",
+    ErrorCodes.HDR_IMAGE_UNSUPPORTED: "HDR 图片不支持",
+    ErrorCodes.RAW_UNSUPPORTED: "RAW 图片不支持",
+    ErrorCodes.LOW_GAIN: "节省不足门槛",
+}
+
+
+def skip_reason_label(code: str) -> str:
+    return SKIP_REASON_LABELS.get(code, code)
 
 
 def normalize_mode(value: str) -> str:
@@ -376,6 +418,11 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                                f"无损预设：原档码率与质量已充足（bppf={assessment.bppf:.3f}），"
                                "继续转换收益较小，跳过并保留原档")
                     return False
+            if str(job.get("video_encoder") or "software") == "hardware":
+                hardware_skip = hardware.video_source_skip_reason(probe)
+                if hardware_skip:
+                    _skip_item(store, item, hardware_skip[0], hardware_skip[1])
+                    return False
     except (mediaprobe.ProbeError, OSError, ValueError) as exc:
         _skip_item(store, item, ErrorCodes.SOURCE_UNREADABLE, f"无法读取源文件信息：{exc}")
         return False
@@ -419,7 +466,7 @@ def _preset_risk_warning(job: dict) -> str | None:
 
 def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skipped: dict,
                      scan_issues: list[str], reasons: list[str], warnings: list[str],
-                     probe_result) -> dict:
+                     probe_result, hardware_capability: hardware.HardwareCapability | None = None) -> dict:
     items = store.get_items(job["id"])
     queued = [i for i in items if i["state"] == FileState.QUEUED.value]
     mode = mode_enum(job["mode"])
@@ -462,18 +509,41 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
     if risk_warning:
         warnings.append(risk_warning)
     skipped_by_reason = dict(scan_skipped)
+    skipped_item_groups: dict[str, dict] = {}
     for i in items:
         if i["state"] == FileState.SKIPPED.value and i.get("error_code"):
             code = str(i["error_code"])
             skipped_by_reason[code] = skipped_by_reason.get(code, 0) + 1
+            group = skipped_item_groups.setdefault(code, {
+                "reason_code": code,
+                "label": skip_reason_label(code),
+                "items": [],
+                "truncated": False,
+            })
+            if len(group["items"]) < SKIPPED_GROUP_ITEM_LIMIT:
+                group["items"].append({
+                    "item_id": i["id"],
+                    "relative_path": i["relative_path"],
+                    "original_path": i["original_path"],
+                    "error_code": code,
+                    "error_message": i.get("error_message") or "",
+                })
+            else:
+                group["truncated"] = True
+    skipped_groups = []
+    for code, count in skipped_by_reason.items():
+        item_group = skipped_item_groups.get(code) or {}
+        skipped_groups.append({
+            "reason_code": code,
+            "label": skip_reason_label(code),
+            "count": int(count),
+            "items": item_group.get("items", []),
+            "truncated": bool(item_group.get("truncated", False)),
+        })
+    skipped_groups.sort(key=lambda g: (-g["count"], g["reason_code"]))
     if not queued and skipped_by_reason:
-        code_labels = {
-            ErrorCodes.SOURCE_ALREADY_GOOD: "原档已合理压缩/收益较小",
-            ErrorCodes.ALREADY_EFFICIENT: "已是高效编码",
-            ErrorCodes.LOSSLESS_UNSUPPORTED: "色彩模式不支持无损保留",
-        }
         summary = "，".join(
-            f"{code_labels.get(code, code)} {count}"
+            f"{skip_reason_label(code)} {count}"
             for code, count in sorted(skipped_by_reason.items())
         )
         if is_lossless_preset(job.get("preset")):
@@ -519,6 +589,7 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         "allow_metadata_loss": bool(job.get("allow_metadata_loss")),
         "skipped_count": sum(1 for i in items if i["state"] == FileState.SKIPPED.value),
         "skipped_by_reason": skipped_by_reason,
+        "skipped_groups": skipped_groups,
         "scan_issues": scan_issues[:50],
         "source_bytes": estimate.source_bytes,
         "estimated_output_bytes": estimate.estimated_output_bytes,
@@ -538,6 +609,8 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         "baseline": int(job["baseline"]),
         "concurrency": int(job["concurrency"]),
         "x265_preset": _job_x265_preset(job),
+        "video_encoder": job.get("video_encoder") or "software",
+        "hardware": hardware_capability.to_dict() if hardware_capability else None,
         "mode": job["mode"],
     }
 
@@ -547,11 +620,17 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
                        baseline: int | None = None, adaptive: bool = True, extract: bool = False,
                        concurrency: int | None = None, allow_metadata_loss: bool = True,
                        min_saving_ratio: float | None = None,
-                       x265_preset: str | None = None) -> dict:
+                       x265_preset: str | None = None,
+                       video_encoder: str = "software") -> dict:
     """Create a job, scan + analyse + preflight it, and return the job row."""
     mode = normalize_mode(mode)
+    video_encoder = hardware.normalize_video_encoder(video_encoder)
+    if video_encoder == hardware.VIDEO_ENCODER_HARDWARE and mode != "video":
+        raise ValueError("硬件编码仅适用于视频任务")
     if concurrency is None:
         concurrency = default_concurrency(mode)
+    if video_encoder == hardware.VIDEO_ENCODER_HARDWARE:
+        concurrency = 1
     cleanup = normalize_cleanup(cleanup)
     baseline = baseline_for(mode, preset, baseline)
     validate_options(mode, preset, baseline, concurrency)
@@ -564,7 +643,8 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
     job = store.create_job(root, mode, cleanup, preset, baseline, adaptive, extract, concurrency,
                            allow_metadata_loss=allow_metadata_loss,
                            min_saving_ratio=min_saving_ratio,
-                           x265_preset=x265_preset)
+                           x265_preset=x265_preset,
+                           video_encoder=video_encoder)
     job_id = job["id"]
     store.update_job(job_id, status="PREFLIGHTING")
     try:
@@ -605,8 +685,24 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
         probe_result = probe_root(fs, root)
         if not probe_result.succeeded:
             reasons.append(probe_result.message)
+        hw_capability = None
+        if mode == "video" and video_encoder == hardware.VIDEO_ENCODER_HARDWARE:
+            hw_capability = hardware.detect_hardware(tools)
+            if not hw_capability.available:
+                reasons.append(f"硬件加速不可用：{hw_capability.reason}")
+            elif not hw_capability.conversion_ready:
+                reasons.append(
+                    "硬件加速暂不可用：硬件编解码转换后端尚未启用"
+                    "（当前版本仅完成能力检测与选项配置）"
+                )
+            elif hw_capability.encode_ready:
+                warnings.append("硬件编码输出体积通常大于 x265，可能更多触发 10% 低收益跳过。")
+            else:
+                warnings.append(
+                    "当前硬件加速仅用于源视频硬件解码，编码仍使用软件 x265；输出规格与软件路径一致。"
+                )
         preflight = _build_preflight(store, fs, tools, job, scan.skipped, scan.issues,
-                                     reasons, warnings, probe_result)
+                                     reasons, warnings, probe_result, hw_capability)
         preflight_json = _j(preflight)
         store.update_job(job_id, preflight_json=preflight_json,
                          status="READY" if preflight["passed"] else "DRAFT",
@@ -952,7 +1048,9 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
 
 def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe,
                        effective: int, preset: str, *, x265_preset: str | None = None,
-                       progress: bool = False) -> list[str]:
+                       progress: bool = False, hardware_decode: str | None = None,
+                       hardware_backend: str | None = None,
+                       nvenc_tune: str | None = None) -> list[str]:
     v = probe.primary_video
     if not v:
         raise ValueError("视频没有视频流")
@@ -962,16 +1060,34 @@ def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe
     args = [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     if progress:
         args += ["-progress", "pipe:1"]
-    args += ["-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0",
-            "-c:v", "libx265", "-preset", x265_preset, "-crf", str(effective),
-            "-pix_fmt", pix_fmt, "-tag:v", "hvc1", "-movflags", "+faststart",
-            "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096",
-            "-fps_mode", "passthrough"]
+    if hardware_decode:
+        args += ["-hwaccel", hardware_decode]
+    args += ["-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0"]
+    if hardware_backend:
+        quality = hardware.hardware_quality_params(hardware_backend, effective)
+        if hardware_backend == "nvenc":
+            args += ["-c:v", "hevc_nvenc", "-profile:v", "main", "-preset", "p7",
+                     "-tune", nvenc_tune or "uhq", "-rc", "vbr",
+                     "-cq", str(quality["value"]), "-b:v", "0", "-pix_fmt", "yuv420p"]
+        elif hardware_backend == "videotoolbox":
+            args += ["-c:v", "hevc_videotoolbox", "-profile:v", "main",
+                     "-q:v", str(quality["value"]), "-b:v", "0",
+                     "-allow_sw", "0", "-realtime", "0", "-prio_speed", "0",
+                     "-pix_fmt", "yuv420p"]
+        else:
+            raise ValueError(f"不支持的硬件编码后端：{hardware_backend}")
+    else:
+        args += ["-c:v", "libx265", "-preset", x265_preset, "-crf", str(effective),
+                 "-pix_fmt", pix_fmt]
+    args += ["-tag:v", "hvc1", "-movflags", "+faststart",
+             "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096",
+             "-fps_mode", "passthrough"]
     for flag, value in (("-color_primaries", v.color_primaries), ("-color_trc", v.color_transfer),
                         ("-colorspace", v.color_space), ("-color_range", v.color_range)):
         if value and value != "unknown":
             args += [flag, value]
-    args += ["-x265-params", "hdr10=1:repeat-headers=1:log-level=error" if hdr else "log-level=error"]
+    if not hardware_backend:
+        args += ["-x265-params", "hdr10=1:repeat-headers=1:log-level=error" if hdr else "log-level=error"]
     args += ["-f", "mp4", temp]
     return args
 
@@ -979,6 +1095,29 @@ def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe
 def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, temp: str,
                    source_probe: VideoProbe | None = None,
                    source_digest: str | None = None) -> None:
+    hardware_decode: str | None = None
+    hardware_backend: str | None = None
+    nvenc_tune_value: str | None = None
+    encoder_name = "libx265"
+    if str(job.get("video_encoder") or "software") == "hardware":
+        capability = hardware.detect_hardware(tools)
+        if not capability.available:
+            _fail_item(store, item, ErrorCodes.ENCODE_FAILED,
+                       f"硬件加速不可用：{capability.reason}；拒绝回退软件编码")
+            return
+        if not capability.conversion_ready or not capability.hwaccel:
+            _fail_item(store, item, ErrorCodes.ENCODE_FAILED,
+                       "硬件编解码转换后端尚未启用，拒绝回退软件编码")
+            return
+        if not capability.encode_ready or not capability.encoder_name:
+            _fail_item(store, item, ErrorCodes.ENCODE_FAILED,
+                       "硬件编码后端尚未启用，拒绝回退软件编码")
+            return
+        hardware_decode = capability.hwaccel
+        hardware_backend = capability.backend
+        encoder_name = capability.encoder_name
+        if hardware_backend == "nvenc":
+            nvenc_tune_value = hardware.nvenc_tune(tools)
     original = item["original_path"]
     final = item["final_output_path"]
     backup = item.get("backup_path")
@@ -993,23 +1132,34 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
         _skip_item(store, item, reason, "视频特性不支持")
         return
     args = _video_encode_args(tools, original, temp, source_probe, effective, job["preset"],
-                              x265_preset=_job_x265_preset(job), progress=True)
+                              x265_preset=_job_x265_preset(job), progress=True,
+                              hardware_decode=hardware_decode,
+                              hardware_backend=hardware_backend,
+                              nvenc_tune=nvenc_tune_value)
     started_at = utcnow()
     cancel_check = _cancel_requested_checker(store, job["id"])
-    try:
-        r = run_tool_progress(
+
+    def run_encode():
+        return run_tool_progress(
             args, VIDEO_ENCODE_TIMEOUT_SECONDS,
             on_progress=_video_progress_callback(store, item["id"], source_probe.duration_seconds),
             cancel_check=cancel_check,
         )
+
+    try:
+        if hardware_backend:
+            with hardware.hardware_encode_lock():
+                r = run_encode()
+        else:
+            r = run_encode()
     except ToolCancelled as exc:
-        store.add_attempt(item["id"], "libx265", _j(args[1:]), None,
+        store.add_attempt(item["id"], encoder_name, _j(args[1:]), None,
                           _tool_output_text(exc.stderr)[-2000:], effective, None,
                           started_at=started_at)
         raise
     except subprocess.TimeoutExpired as exc:
         stderr_tail = _tool_output_text(exc.stderr)[-2000:]
-        store.add_attempt(item["id"], "libx265", _j(args[1:]), None, stderr_tail,
+        store.add_attempt(item["id"], encoder_name, _j(args[1:]), None, stderr_tail,
                           effective, None, started_at=started_at)
         detail = stderr_tail.strip()
         message = (f"ffmpeg 编码超时（超过 {int(VIDEO_ENCODE_TIMEOUT_SECONDS)} 秒）"
@@ -1017,7 +1167,7 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
                       else "；可尝试更快的视频编码速度 preset 或拆分任务"))
         _fail_item(store, item, ErrorCodes.ENCODE_FAILED, message)
         return
-    store.add_attempt(item["id"], "libx265", _j(args[1:]), r.returncode, (r.stderr or "")[-2000:],
+    store.add_attempt(item["id"], encoder_name, _j(args[1:]), r.returncode, (r.stderr or "")[-2000:],
                       effective, os.path.getsize(temp) if os.path.isfile(temp) else None,
                       started_at=started_at)
     if r.returncode != 0 or not fs.exists(temp):

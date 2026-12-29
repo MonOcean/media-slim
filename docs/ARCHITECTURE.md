@@ -6,8 +6,8 @@
 
 | 模块 | 职责 |
 |---|---|
-| `mediaslim/core/` | 纯领域规则：`quality-policy-v4`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
-| `mediaslim/ports.py` + `platforms/` | `Filesystem` 端口；Windows / macOS / POSIX 适配器分别处理属性、reparse/junction、大小写与 Unicode 差异。 |
+| `mediaslim/core/` | 纯领域规则：`quality-policy-v5`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
+| `mediaslim/ports.py` + `platforms/` | `Filesystem` 端口；Windows / macOS 适配器（共享 POSIX 基类）处理属性、reparse/junction、大小写与 Unicode 差异；其他平台明确拒绝。 |
 | `mediaslim/store.py` | SQLite `jobs-python.db`：jobs、items、attempts、metadata_checks、journal。 |
 | `mediaslim/engine.py` | 扫描预检、图片/视频转换、提交、清理、暂停/取消/继续、并发调度。 |
 | `mediaslim/recovery.py` | 启动时对账 F5 / F8 journal 与中断状态。 |
@@ -66,6 +66,6 @@
 
 ## 测试
 
-`tests/` 是唯一的 Python 测试集，当前 **196** 个测试通过。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
+`tests/` 是唯一的 Python 测试集。覆盖：核心策略/路径/状态/元数据、平台适配器、任务存储与恢复、转换/清理、并发与 job 锁、特征与重复分析、元数据预扫许可、试样模式、Web API、pywebview 客户端入口与工具自检。测试只使用系统临时目录与 ffmpeg 合成样本。
 
-CI：`.github/workflows/python.yml` 在 Ubuntu / macOS 安装真实 ffmpeg / webp / ExifTool 后跑完整测试；Windows 运行不依赖外部工具的测试，缺少工具的场景自动跳过。
+CI：`.github/workflows/python.yml` 在 Windows 上使用 pinned no-WIC 工具包跑完整测试；macOS 由 `.github/workflows/macos.yml` 手动触发。

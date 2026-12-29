@@ -27,6 +27,9 @@ def main() -> int:
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
+    if sys.platform not in ("win32", "darwin"):
+        print("MediaSlim 仅支持在 Windows 和 macOS 上构建。", file=sys.stderr)
+        return 2
     if importlib.util.find_spec("PyInstaller") is None:
         print("PyInstaller 未安装。请先运行：python3 -m pip install pyinstaller", file=sys.stderr)
         return 2
@@ -54,9 +57,7 @@ def main() -> int:
         "--noconfirm",
         "--name", args.name,
         "--onefile" if not args.onedir else "--onedir",
-        # PyInstaller's --windowed flag is only meaningful on Windows/macOS. Linux
-        # console builds are also easier to debug (they still auto-open the UI).
-        "--console" if (args.console or sys.platform.startswith("linux")) else "--windowed",
+        "--console" if args.console else "--windowed",
         "--paths", str(root),
         "--collect-submodules", "mediaslim",
         "--collect-all", "webview",

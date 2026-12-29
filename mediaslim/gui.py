@@ -92,6 +92,9 @@ def _bind_close_hook(window, callback) -> None:
 
 
 def main() -> int:
+    if sys.platform not in ("win32", "darwin"):
+        _show_error("MediaSlim 仅支持 Windows 和 macOS。")
+        return 2
     try:
         import webview
     except Exception:

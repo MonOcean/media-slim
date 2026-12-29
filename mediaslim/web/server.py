@@ -15,6 +15,7 @@ from typing import Any
 from flask import Flask, jsonify, render_template, request, send_file
 
 from .. import __version__, display_version
+from .. import hardware
 from ..app_paths import AppPaths
 from ..core.models import FileState, JobStatus
 from ..core.state_machine import file_state_label, job_status_label
@@ -82,6 +83,8 @@ class Runtime:
         d["tone"] = _tone(d["status"])
         d["mode_label"] = "图片 → WebP" if d.get("mode") == "image" else "视频 → HEVC"
         d["min_saving_percent"] = round(float(d.get("min_saving_ratio") or 0.10) * 100, 4)
+        d["video_encoder"] = d.get("video_encoder") or "software"
+        d["video_encoder_label"] = "硬件加速" if d["video_encoder"] == "hardware" else "软件 x265"
         d["cleanup_label"] = {
             "after": "转换结束后统一清理",
             "oncommit": "成功后立即清理",
@@ -336,12 +339,6 @@ def _pick_folder() -> str | None:
             except Exception:
                 pass
         return _pick_folder_windows_powershell()
-    if shutil.which("zenity"):
-        r = subprocess.run(["zenity", "--file-selection", "--directory", "--title=选择要处理的目录"],
-                           capture_output=True, text=True, timeout=900)
-        if r.returncode != 0:
-            return None
-        return (r.stdout or "").strip() or None
     return None
 
 def _open_folder_in_file_manager(path: str) -> None:
@@ -353,11 +350,7 @@ def _open_folder_in_file_manager(path: str) -> None:
         cmd = ["explorer", os.path.normpath(path)]
         kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
     else:
-        opener = shutil.which("xdg-open")
-        if not opener:
-            raise RuntimeError("系统未找到 xdg-open，无法打开文件管理器")
-        cmd = [opener, path]
-        kwargs = {}
+        raise RuntimeError("MediaSlim 仅支持 Windows 和 macOS。")
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
 
 
@@ -394,6 +387,7 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             "version": __version__,
             "display_version": display_version(),
             "tools": r.tools.to_dict(),
+            "hardware": hardware.detect_hardware(r.tools).to_dict(),
             "data_dir": r.paths.root,
             "fallback_notice": r.paths.notice,
             "jobs": jobs,
@@ -405,7 +399,11 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
     def api_tools():
         from ..tools import tool_versions
         r = rt()
-        return jsonify({"tools": r.tools.to_dict(), "versions": tool_versions(r.tools)})
+        return jsonify({
+            "tools": r.tools.to_dict(),
+            "versions": tool_versions(r.tools),
+            "hardware": hardware.detect_hardware(r.tools).to_dict(),
+        })
 
     @app.get("/api/jobs")
     def api_jobs():
@@ -434,6 +432,7 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             adaptive = bool(body.get("adaptive", True))
             raw_concurrency = body.get("concurrency")
             concurrency = None if raw_concurrency in (None, "") else int(raw_concurrency)
+            video_encoder = str(body.get("video_encoder") or "software")
             allow_metadata_loss = bool(body.get("allow_metadata_loss", True))
             raw_min_saving = body.get("min_saving_percent", 10)
             min_saving_percent = float(raw_min_saving)
@@ -444,7 +443,8 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
                                      baseline, adaptive, False, concurrency,
                                      allow_metadata_loss=allow_metadata_loss,
                                      min_saving_ratio=min_saving_percent / 100.0,
-                                     x265_preset=x265_preset)
+                                     x265_preset=x265_preset,
+                                     video_encoder=video_encoder)
             return jsonify(rt().detail(job["id"]))
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
@@ -577,9 +577,10 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
                 int(raw_baseline) if raw_baseline not in (None, "") else None,
             )
             adaptive = bool(body.get("adaptive", True))
+            video_encoder = str(body.get("video_encoder") or "software")
             from ..sample import create_sample
             result = create_sample(r.paths, r.fs, r.tools, root, mode, preset,
-                                   baseline, adaptive)
+                                   baseline, adaptive, video_encoder=video_encoder)
             return jsonify(dataclasses.asdict(result))
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400

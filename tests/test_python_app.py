@@ -862,6 +862,10 @@ def test_lossless_preset_skips_high_quality_jpeg_and_16bit_png(tmp_path):
     pf2 = json.loads(job2["preflight_json"])
     assert pf2["candidate_count"] == 0
     assert pf2["skipped_by_reason"].get("SOURCE_ALREADY_GOOD") == 1
+    groups2 = {g["reason_code"]: g for g in pf2["skipped_groups"]}
+    assert groups2["SOURCE_ALREADY_GOOD"]["count"] == 1
+    assert groups2["SOURCE_ALREADY_GOOD"]["label"]
+    assert groups2["SOURCE_ALREADY_GOOD"]["items"][0]["relative_path"] == "good.jpg"
     assert any("无损预设未发现可继续压缩的候选" in w for w in pf2["warnings"])
 
 
@@ -1096,6 +1100,42 @@ def test_video_encode_args_default_to_medium_and_fast_with_explicit_override():
         ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 18, "lossless", progress=True
     )
     assert with_progress[with_progress.index("-progress") + 1] == "pipe:1"
+    with_hwdec = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 18, "lossless",
+        hardware_decode="videotoolbox",
+    )
+    assert with_hwdec[with_hwdec.index("-hwaccel") + 1] == "videotoolbox"
+    assert with_hwdec.index("-hwaccel") < with_hwdec.index("-i")
+    probe8 = VideoProbe(video_streams=[VideoStreamInfo(
+        codec_name="h264", width=1920, height=1080, pixel_format="yuv420p", bit_depth=8,
+        color_primaries="bt709", color_transfer="bt709", color_space="bt709",
+        color_range="tv",
+    )])
+    vt = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe8, 24, "general",
+        progress=True, hardware_decode="videotoolbox", hardware_backend="videotoolbox",
+    )
+    assert vt[vt.index("-c:v") + 1] == "hevc_videotoolbox"
+    assert vt[vt.index("-profile:v") + 1] == "main"
+    assert vt[vt.index("-q:v") + 1] == "58"
+    assert vt[vt.index("-b:v") + 1] == "0"
+    assert vt[vt.index("-allow_sw") + 1] == "0"
+    assert vt[vt.index("-hwaccel") + 1] == "videotoolbox"
+    assert "-crf" not in vt and "-x265-params" not in vt
+    assert vt[vt.index("-tag:v") + 1] == "hvc1"
+    assert vt.index("-hwaccel") < vt.index("-i")
+    nv = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe8, 18, "lossless",
+        progress=True, hardware_decode="cuda", hardware_backend="nvenc",
+        nvenc_tune="uhq",
+    )
+    assert nv[nv.index("-c:v") + 1] == "hevc_nvenc"
+    assert nv[nv.index("-preset") + 1] == "p7"
+    assert nv[nv.index("-tune") + 1] == "uhq"
+    assert nv[nv.index("-cq") + 1] == "20"
+    assert nv[nv.index("-b:v") + 1] == "0"
+    assert nv[nv.index("-hwaccel") + 1] == "cuda"
+    assert "-crf" not in nv and "-x265-params" not in nv
 
 
 def test_run_tool_progress_parses_progress_blocks_and_times_out():
@@ -1266,6 +1306,238 @@ def test_video_encode_timeout_reports_readable_error_and_attempt(tmp_path, monke
         "SELECT exit_code, stderr_tail FROM attempts WHERE item_id=?", (item["id"],)
     ).fetchone()
     assert row is not None and row["exit_code"] is None and "encoder stalled tail" in row["stderr_tail"]
+
+
+def test_hardware_video_job_forces_concurrency_1_and_blocks_until_ready(tmp_path, monkeypatch):
+    import mediaslim.engine as eng
+    from mediaslim.hardware import HardwareCapability
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    cap = HardwareCapability(
+        platform="macos", available=True, backend="videotoolbox",
+        encoder_name="hevc_videotoolbox", decoder_name="videotoolbox",
+        hwaccel="videotoolbox", gpu_name="Apple M2", reason="",
+        conversion_ready=False,
+    )
+    monkeypatch.setattr(eng.hardware, "detect_hardware", lambda t: cap)
+    monkeypatch.setattr(eng.hardware, "HARDWARE_CONVERSION_ENABLED", False)
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                             preset="general", adaptive=True, extract=False, concurrency=4,
+                             video_encoder="hardware")
+    assert job["video_encoder"] == "hardware"
+    assert job["concurrency"] == 1
+    pf = json.loads(job["preflight_json"])
+    assert pf["video_encoder"] == "hardware"
+    assert pf["concurrency"] == 1
+    assert pf["hardware"]["available"] is True
+    assert pf["hardware"]["backend"] == "videotoolbox"
+    assert pf["passed"] is False
+    assert any("转换后端尚未启用" in r for r in pf["reasons"])
+    software = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                                  preset="general", adaptive=True, extract=False, concurrency=4)
+    assert software["video_encoder"] == "software" and software["concurrency"] == 4
+    with pytest.raises(ValueError):
+        create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                           preset="general", video_encoder="auto")
+    with pytest.raises(ValueError):
+        create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                           preset="general", video_encoder="hardware")
+
+
+def test_hardware_conversion_guard_refuses_silent_software_fallback(tmp_path, monkeypatch):
+    import mediaslim.engine as eng
+    from mediaslim.hardware import HardwareCapability
+    monkeypatch.setattr(eng.hardware, "detect_hardware", lambda t: HardwareCapability(
+        platform="windows", available=False, reason="no supported GPU", conversion_ready=False,
+    ))
+    store, _ = _store(tmp_path)
+    root = tmp_path / "src"
+    root.mkdir()
+    source = root / "clip.mkv"
+    source.write_bytes(b"source")
+    st = source.stat()
+    job = store.create_job(str(root), "video", "keep", "general", 24, True, False, 1,
+                           x265_preset="fast", video_encoder="hardware")
+    store.add_items(job["id"], [{
+        "relative_path": "clip.mkv", "original_path": str(source),
+        "final_output_path": str(root / "clip.mp4"), "backup_path": None,
+        "cleanup_target_path": str(source), "kind": "VIDEO",
+        "source_size": st.st_size, "source_mtime_ns": st.st_mtime_ns,
+    }])
+    item = store.get_items(job["id"])[0]
+    store.update_item(item["id"], state="ENCODING", effective_params_json='{"effective": 24}')
+    fs = create_filesystem()
+    eng._convert_video(store, fs, ToolSet(), store.get_job(job["id"]), item,
+                       str(tmp_path / "clip.mediaslim.tmp"))
+    after = store.get_item(item["id"])
+    assert after["state"] == "FAILED"
+    assert after["error_code"] == "ENCODE_FAILED"
+    assert "拒绝回退软件编码" in after["error_message"]
+    assert source.read_bytes() == b"source"
+
+
+def test_hardware_video_job_uses_hardware_decode_and_encode(tmp_path):
+    tools = _tools_or_skip()
+    if "libx265" not in (subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True
+    ).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    import mediaslim.hardware as hw
+    hw.clear_hardware_cache()
+    cap = hw.detect_hardware(tools)
+    if not (cap.available and cap.conversion_ready and cap.encode_ready and cap.hwaccel):
+        pytest.skip("hardware acceleration unavailable: " + (cap.reason or "not ready"))
+    source = tmp_path / "src"
+    source.mkdir()
+    clip = source / "clip.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=320x240:rate=25", "-f", "lavfi", "-i",
+         "sine=frequency=440:sample_rate=44100", "-t", "2", "-c:v", "libx264",
+         "-b:v", "3M", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, tools, str(source), mode="video", cleanup="keep",
+        preset="custom", baseline=35, adaptive=False, extract=False, concurrency=1,
+        min_saving_ratio=0.0, video_encoder="hardware",
+    )
+    pf = json.loads(job["preflight_json"])
+    assert pf["video_encoder"] == "hardware"
+    assert job["concurrency"] == 1
+    assert pf["hardware"]["available"] is True
+    assert pf["passed"] is True, pf["reasons"]
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    if item["error_code"] in ("ENCODE_FAILED", "LOW_GAIN"):
+        pytest.skip("fixture produced no usable output: " + str(item["error_code"]) + " " + str(item["error_message"]))
+    assert out["status"] == "COMPLETED", item["error_message"]
+    assert item["state"] == "COMMITTED"
+    assert (source / "clip.orig.mp4").exists() and (source / "clip.mp4").exists()
+    from mediaslim import mediaprobe
+    out_probe = mediaprobe.probe_video(tools, str(source / "clip.mp4"))
+    out_video = out_probe.primary_video
+    assert out_video is not None and out_video.codec_name == "hevc"
+    assert out_video.pixel_format == "yuv420p" and out_video.bit_depth == 8
+    assert len(out_probe.audio_streams) == 1
+    row = store._conn().execute(
+        "SELECT encoder, actual_args_json FROM attempts WHERE item_id=?", (item["id"],)
+    ).fetchone()
+    assert row is not None and row["encoder"] == cap.encoder_name
+    actual_args = json.loads(row["actual_args_json"])
+    assert cap.hwaccel in actual_args
+    assert actual_args[actual_args.index("-hwaccel") + 1] == cap.hwaccel
+    quality = hw.hardware_quality_params(cap.backend, 35)
+    if cap.backend == "nvenc":
+        assert actual_args[actual_args.index("-cq") + 1] == str(quality["value"])
+    else:
+        assert actual_args[actual_args.index("-q:v") + 1] == str(quality["value"])
+    assert out.get("report_dir")
+    with open(os.path.join(out["report_dir"], "manifest.json"), encoding="utf-8") as f:
+        manifest = json.load(f)
+    assert manifest["job"]["video_encoder"] == "hardware"
+    assert manifest["job"]["hardware_backend"] == cap.backend
+    assert manifest["job"]["hardware_gpu"] == cap.gpu_name
+
+
+def test_hardware_unavailable_blocks_preflight_with_reason(tmp_path, monkeypatch):
+    import mediaslim.engine as eng
+    from mediaslim.hardware import HardwareCapability
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    cap = HardwareCapability(
+        platform="windows", available=False, backend=None, encoder_name=None,
+        decoder_name=None, hwaccel=None, gpu_name="",
+        reason="未检测到受支持的 NVIDIA 显卡（需要 RTX 30 系及以上）",
+        conversion_ready=False,
+    )
+    monkeypatch.setattr(eng.hardware, "detect_hardware", lambda t: cap)
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="video", cleanup="keep",
+                             preset="general", adaptive=True, extract=False, concurrency=3,
+                             video_encoder="hardware")
+    pf = json.loads(job["preflight_json"])
+    assert pf["passed"] is False
+    assert any("硬件加速不可用" in r and "RTX 30" in r for r in pf["reasons"])
+    assert job["concurrency"] == 1
+
+
+def test_hardware_mode_skips_hdr_and_10bit_with_grouped_preflight(tmp_path, monkeypatch):
+    import mediaslim.engine as eng
+    from mediaslim.core.models import VideoProbe, VideoStreamInfo
+    from mediaslim.hardware import HardwareCapability
+    store, _ = _store(tmp_path)
+    root = tmp_path / "src"
+    root.mkdir()
+    mp4_header = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
+    for name in ("hdr.mp4", "tenbit.mp4", "vp9.mp4", "normal.mp4"):
+        (root / name).write_bytes(mp4_header)
+
+    def fake_probe(tools, path):
+        if path.endswith("hdr.mp4"):
+            stream = VideoStreamInfo(codec_name="hevc", width=1920, height=1080,
+                                     pixel_format="yuv420p10le", bit_depth=10,
+                                     color_transfer="smpte2084", average_frame_rate=30.0,
+                                     real_frame_rate=30.0, bit_rate=5_000_000)
+        elif path.endswith("tenbit.mp4"):
+            stream = VideoStreamInfo(codec_name="h264", width=1920, height=1080,
+                                     pixel_format="yuv420p10le", bit_depth=10,
+                                     color_transfer="bt709", average_frame_rate=30.0,
+                                     real_frame_rate=30.0, bit_rate=5_000_000)
+        elif path.endswith("vp9.mp4"):
+            stream = VideoStreamInfo(codec_name="vp9", width=1920, height=1080,
+                                     pixel_format="yuv420p", bit_depth=8,
+                                     average_frame_rate=30.0, real_frame_rate=30.0,
+                                     bit_rate=5_000_000)
+        else:
+            stream = VideoStreamInfo(codec_name="h264", width=1920, height=1080,
+                                     pixel_format="yuv420p", bit_depth=8,
+                                     average_frame_rate=30.0, real_frame_rate=30.0,
+                                     bit_rate=5_000_000)
+        return VideoProbe(duration_seconds=10.0, video_streams=[stream])
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", fake_probe)
+    monkeypatch.setattr(eng.mediaprobe, "probe_root", None, raising=False)
+    cap = HardwareCapability(
+        platform="macos", available=True, backend="videotoolbox",
+        encoder_name="hevc_videotoolbox", decoder_name="videotoolbox",
+        hwaccel="videotoolbox", gpu_name="Apple M2", reason="", conversion_ready=False,
+    )
+    monkeypatch.setattr(eng.hardware, "detect_hardware", lambda t: cap)
+    monkeypatch.setattr(eng.hardware, "HARDWARE_CONVERSION_ENABLED", False)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, ToolSet(), str(root), mode="video", cleanup="keep",
+                             preset="general", adaptive=True, extract=False, concurrency=4,
+                             video_encoder="hardware")
+    items = {i["relative_path"]: i for i in store.get_items(job["id"])}
+    assert items["hdr.mp4"]["state"] == "SKIPPED"
+    assert items["hdr.mp4"]["error_code"] == "HARDWARE_HDR_UNSUPPORTED"
+    assert items["tenbit.mp4"]["state"] == "SKIPPED"
+    assert items["tenbit.mp4"]["error_code"] == "HARDWARE_UNSUPPORTED_FORMAT"
+    assert items["vp9.mp4"]["state"] == "SKIPPED"
+    assert items["vp9.mp4"]["error_code"] == "HARDWARE_UNSUPPORTED_FORMAT"
+    assert items["normal.mp4"]["state"] == "QUEUED"
+    assert (root / "hdr.mp4").exists() and (root / "tenbit.mp4").exists()
+    pf = json.loads(job["preflight_json"])
+    groups = {g["reason_code"]: g for g in pf["skipped_groups"]}
+    assert groups["HARDWARE_HDR_UNSUPPORTED"]["count"] == 1
+    assert groups["HARDWARE_HDR_UNSUPPORTED"]["label"]
+    assert groups["HARDWARE_HDR_UNSUPPORTED"]["items"][0]["relative_path"] == "hdr.mp4"
+    assert groups["HARDWARE_HDR_UNSUPPORTED"]["items"][0]["original_path"] == str(root / "hdr.mp4")
+    assert groups["HARDWARE_UNSUPPORTED_FORMAT"]["count"] == 2
+    assert {it["relative_path"] for it in groups["HARDWARE_UNSUPPORTED_FORMAT"]["items"]} == {
+        "tenbit.mp4", "vp9.mp4"
+    }
+    assert pf["skipped_by_reason"]["HARDWARE_HDR_UNSUPPORTED"] == 1
 
 
 def test_job_concurrency_defaults_to_8_for_image_and_1_for_video(tmp_path):

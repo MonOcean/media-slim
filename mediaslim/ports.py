@@ -1,8 +1,8 @@
 """Platform-facing contracts used by MediaSlim's application layer.
 
 The domain and orchestration code never calls ``os``/``pathlib`` directly for file
-operations.  Those details live behind a ``Filesystem`` implementation so Windows,
-macOS and Linux semantics can be tested independently of the runner.
+operations.  Those details live behind a ``Filesystem`` implementation so Windows
+and macOS semantics can be tested independently of the runner.
 """
 from __future__ import annotations
 

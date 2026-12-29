@@ -80,8 +80,7 @@ def _default_candidates() -> list[str]:
     elif sys.platform == "darwin":
         candidates = [os.path.join(home, "Library", "Application Support", "MediaSlim")]
     else:
-        xdg = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-        candidates = [os.path.join(xdg, "MediaSlim")]
+        raise RuntimeError("MediaSlim 仅支持 Windows 和 macOS。")
 
     # A portable/app-local state directory is useful when local app data is blocked.
     candidates.append(os.path.join(os.path.dirname(os.path.abspath(sys.argv[0] or __file__)), "MediaSlimData"))

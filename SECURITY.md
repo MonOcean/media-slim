@@ -19,6 +19,6 @@ MediaSlim 会对真实媒体文件执行**不可恢复的删除**（默认清理
 ## 隐私提示
 
 - 代码没有遥测、云端上传、账号、密钥、自动更新或远程服务调用。
-- 任务库 / 日志 / 报告位于本地系统数据目录（Windows `%LOCALAPPDATA%\MediaSlim`、macOS `~/Library/Application Support/MediaSlim`、Linux `$XDG_DATA_HOME/MediaSlim` 或 `~/.local/share/MediaSlim`；可用 `MEDIASLIM_DATA_DIR` 覆盖）；报告包含媒体路径、摘要、元数据字段名，分享前请检查。
+- 任务库 / 日志 / 报告位于本地系统数据目录（Windows `%LOCALAPPDATA%\MediaSlim`、macOS `~/Library/Application Support/MediaSlim`；可用 `MEDIASLIM_DATA_DIR` 覆盖）；报告包含媒体路径、摘要、元数据字段名，分享前请检查。
 - 测试仅使用系统临时目录与 ffmpeg 合成样本；仓库不包含真实媒体、个人路径、邮箱或凭据。
 - 提交前不要放入 `.tools/`、`.work/`、`*.db`、日志或真实样本。`.gitignore` 已排除这些路径。

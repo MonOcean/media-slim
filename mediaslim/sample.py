@@ -17,7 +17,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from . import mediaprobe
+from . import hardware, mediaprobe
 from .app_paths import AppPaths
 from .core.models import BitrateSource, ImageQualitySignals, MediaMode, VideoProbe
 from .core.quality import (
@@ -64,6 +64,9 @@ class SampleResult:
     adaptive: bool
     items: list[SampleItem]
     warnings: list[str] = field(default_factory=list)
+    video_encoder: str = "software"
+    hardware_backend: str = ""
+    hardware_gpu: str = ""
 
 
 _SAMPLE_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]*$")
@@ -168,6 +171,9 @@ def load_sample(paths: AppPaths, sample_id: str) -> SampleResult:
         adaptive=bool(data.get("adaptive")),
         items=items,
         warnings=list(data.get("warnings") or []),
+        video_encoder=str(data.get("video_encoder") or "software"),
+        hardware_backend=str(data.get("hardware_backend") or ""),
+        hardware_gpu=str(data.get("hardware_gpu") or ""),
     )
 
 
@@ -310,8 +316,10 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
 
 
 def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
-                  adaptive: bool, preset: str, sample_dir: str
-                  ) -> tuple[list[SampleItem], list[str]]:
+                  adaptive: bool, preset: str, sample_dir: str,
+                  video_encoder: str = "software",
+                  hardware_capability: hardware.HardwareCapability | None = None
+                  ) -> tuple[list[SampleItem], list[str], dict]:
     warnings: list[str] = []
     scan = scan_tree(fs, root, MediaMode.VIDEO)
     candidates = sorted(
@@ -389,8 +397,44 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
     assessment = evaluate_video(signals)
     effective_obj = compute_effective_video(baseline, assessment.tier, bool(adaptive))
     effective = int(effective_obj.effective)
-    args = _video_encode_args(tools, original_clip, converted_clip, clip_probe,
-                              effective, preset, x265_preset="ultrafast")
+    use_hardware = (
+        video_encoder == hardware.VIDEO_ENCODER_HARDWARE
+        and hardware_capability is not None
+        and hardware_capability.conversion_ready
+        and hardware_capability.encode_ready
+        and bool(hardware_capability.hwaccel)
+    )
+    hardware_info = {"video_encoder": "software", "hardware_backend": "", "hardware_gpu": ""}
+    if video_encoder == hardware.VIDEO_ENCODER_HARDWARE:
+        skip = hardware.video_source_skip_reason(chosen_probe)
+        if skip is None:
+            skip = hardware.video_source_skip_reason(clip_probe)
+        if skip is not None:
+            warnings.append(
+                f"硬件加速模式下该视频会被跳过（{skip[1]}），试样改用软件 x265 预览"
+            )
+            use_hardware = False
+        elif not use_hardware:
+            raise ValueError("硬件编解码转换后端尚未启用")
+    if use_hardware:
+        assert hardware_capability is not None
+        nvenc_tune = (
+            hardware.nvenc_tune(tools)
+            if hardware_capability.backend == "nvenc" else None
+        )
+        args = _video_encode_args(
+            tools, original_clip, converted_clip, clip_probe, effective, preset,
+            progress=True, hardware_decode=hardware_capability.hwaccel,
+            hardware_backend=hardware_capability.backend, nvenc_tune=nvenc_tune,
+        )
+        hardware_info = {
+            "video_encoder": "hardware",
+            "hardware_backend": hardware_capability.backend or "",
+            "hardware_gpu": hardware_capability.gpu_name or "",
+        }
+    else:
+        args = _video_encode_args(tools, original_clip, converted_clip, clip_probe,
+                                  effective, preset, x265_preset="ultrafast")
     enc = run_tool(args, 3600)
     if enc.returncode != 0 or not os.path.isfile(converted_clip):
         raise ValueError("视频试样编码失败："
@@ -433,22 +477,26 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
         segment_end=start + length,
         frames=frames,
     )
-    return [item], warnings
+    return [item], warnings, hardware_info
 
 
 def create_sample(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
                   preset: str = DEFAULT_PRESET, baseline: int | None = None,
-                  adaptive: bool = True) -> SampleResult:
+                  adaptive: bool = True, video_encoder: str = "software") -> SampleResult:
     # Serialize cache cleanup + creation so concurrent requests cannot delete each
     # other's active sample directory.
     with _SAMPLE_LOCK:
-        return _create_sample_locked(paths, fs, tools, root, mode, preset, baseline, adaptive)
+        return _create_sample_locked(paths, fs, tools, root, mode, preset, baseline,
+                                     adaptive, video_encoder)
 
 
 def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
                           preset: str = DEFAULT_PRESET, baseline: int | None = None,
-                          adaptive: bool = True) -> SampleResult:
+                          adaptive: bool = True, video_encoder: str = "software") -> SampleResult:
     mode = normalize_mode(mode)
+    video_encoder = hardware.normalize_video_encoder(video_encoder)
+    if video_encoder == hardware.VIDEO_ENCODER_HARDWARE and mode != "video":
+        raise ValueError("硬件编码仅适用于视频任务")
     baseline_value = baseline_for(mode, preset, baseline)
     validate_options(mode, preset, baseline_value, 1)
     root = fs.normalize(root)
@@ -465,6 +513,15 @@ def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: 
             missing.append("ffprobe")
     if missing:
         raise ValueError("缺少必需工具：" + ", ".join(missing))
+    hardware_capability = None
+    if mode == "video" and video_encoder == hardware.VIDEO_ENCODER_HARDWARE:
+        hardware_capability = hardware.detect_hardware(tools)
+        if not hardware_capability.available:
+            raise ValueError(f"硬件加速不可用：{hardware_capability.reason}")
+        if (not hardware_capability.conversion_ready
+                or not hardware_capability.encode_ready
+                or not hardware_capability.hwaccel):
+            raise ValueError("硬件编解码转换后端尚未启用")
 
     cleanup_sample_cache(paths)
     sample_id = (time.strftime("%Y%m%d-%H%M%S", time.gmtime()) + "-"
@@ -481,8 +538,14 @@ def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: 
             items, warnings = _sample_images(paths, fs, tools, root, baseline_value,
                                              bool(adaptive), sample_id, preset)
         else:
-            items, warnings = _sample_video(paths, fs, tools, root, baseline_value,
-                                            bool(adaptive), preset, sample_dir)
+            items, warnings, hardware_info = _sample_video(
+                paths, fs, tools, root, baseline_value, bool(adaptive), preset,
+                sample_dir, video_encoder=video_encoder,
+                hardware_capability=hardware_capability,
+            )
+            result.video_encoder = hardware_info.get("video_encoder", "software")
+            result.hardware_backend = hardware_info.get("hardware_backend", "")
+            result.hardware_gpu = hardware_info.get("hardware_gpu", "")
         result.items = items
         result.warnings = warnings
         _write_manifest(paths, result)

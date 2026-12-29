@@ -41,12 +41,27 @@ def write_report(store: JobStore, job_id: str) -> str:
             "released_bytes": it["released_bytes"], "trash_path": it.get("trash_path"),
             "updated_at": it["updated_at"],
         })
+    video_encoder = job.get("video_encoder") or "software"
+    hardware_info: dict = {}
+    if video_encoder == "hardware":
+        try:
+            preflight = json.loads(job.get("preflight_json") or "{}")
+            if isinstance(preflight.get("hardware"), dict):
+                hardware_info = preflight["hardware"]
+        except (TypeError, ValueError):
+            hardware_info = {}
     manifest = {
         "schema": "mediaslim-manifest-python-1",
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "job": {
             "id": job["id"], "root_path": job["root_path"], "mode": job["mode"],
             "cleanup": job["cleanup"], "preset": job["preset"], "baseline": job["baseline"],
+            "video_encoder": video_encoder,
+            "hardware_backend": hardware_info.get("backend") if video_encoder == "hardware" else None,
+            "hardware_gpu": hardware_info.get("gpu_name") if video_encoder == "hardware" else None,
+            "hardware_quality_mapping": (
+                "community-hardware-v1" if video_encoder == "hardware" else None
+            ),
             "adaptive": bool(job["adaptive"]), "extract": bool(job["extract"]),
             "allow_metadata_loss": bool(job.get("allow_metadata_loss")),
             "min_saving_ratio": float(job.get("min_saving_ratio") or 0.10),

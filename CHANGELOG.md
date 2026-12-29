@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- 移除 Linux 支持，仅支持 Windows 和 macOS：不支持平台在 CLI/平台适配入口明确拒绝；CI 改为 Windows，Release 流程移除 Linux 构建与打包；文档与数据目录说明同步收敛。
+- 硬件编解码 Phase 1（能力检测与选项）：Windows NVIDIA RTX 30+ / macOS Apple M1+ 支持清单与能力自检；高级选项新增“视频编码方式”（默认软件 x265，硬件加速自动检测），硬件模式强制单任务并发 1；预检对硬件不可用或转换后端未启用给出明确阻断（引擎拒绝静默回退软件），并按原因分组展示所有跳过文件（Web UI/CLI/预检 JSON/报告）。Phase 2 已接入硬件解码路径（Windows `-hwaccel cuda` / macOS `-hwaccel videotoolbox`）；Phase 3/4 接入硬件编码路径（NVENC `hevc_nvenc` / Apple `hevc_videotoolbox`）与 `quality-policy-v5` 社区基线映射 `community-hardware-v1`（standard / lossless 略保守上调），编码参数 `p7 + tune uhq/hq + rc vbr + cq` 与 `-profile:v main -q:v -b:v 0 -allow_sw 0 -realtime 0 -prio_speed 0`；硬件模式仅支持 H.264/HEVC、8-bit 4:2:0 SDR 源，HDR/10-bit/其他编码直接跳过并保留源文件；输出校验继续软件解码、硬件模式强制单并发；试样模式同步支持 `video_encoder`（硬件可用时使用同一硬件后端，HDR/不支持格式回退软件预览并提示）；macOS Apple M2 本机硬件解码+编码已验证，Windows NVIDIA RTX 30+ 实机验收仍待补齐。
+
 ## 0.6.0 — 2026-12-30
 
 ### Changed

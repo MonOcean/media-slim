@@ -6,7 +6,7 @@ import json
 import os
 import sys
 
-from . import __version__, display_version
+from . import __version__, display_version, hardware
 from .app_paths import resolve_data_paths
 from .engine import create_and_prepare, retry_cleanup, run_job, run_jobs, set_metadata_policy
 from .platforms import create_filesystem
@@ -29,13 +29,19 @@ def _job_line(j: dict) -> str:
 
 def cmd_tools(args) -> int:
     tools = discover_tools()
+    capability = hardware.detect_hardware(tools)
     if args.json:
-        _json({"tools": tools.to_dict(), "versions": tool_versions(tools)})
+        _json({"tools": tools.to_dict(), "versions": tool_versions(tools),
+               "hardware": capability.to_dict()})
     else:
         print("ffmpeg:  ", tools.ffmpeg or "未找到")
         print("ffprobe: ", tools.ffprobe or "未找到")
         print("cwebp:   ", tools.cwebp or "未找到")
         print("exiftool:", tools.exiftool or "未找到")
+        if capability.available:
+            print(f"硬件加速: 可用（{capability.gpu_name} / {capability.backend_label}）")
+        else:
+            print(f"硬件加速: 不可用（{capability.reason}）")
         print("工具齐全。" if tools.is_complete else "有工具缺失；可用 MEDIASLIM_* 环境变量指定路径。")
     return 0 if tools.is_complete else 4
 
@@ -66,6 +72,7 @@ def cmd_prepare(args) -> int:
         allow_metadata_loss=getattr(args, "allow_metadata_loss", True),
         min_saving_ratio=getattr(args, "min_saving_percent", 10.0) / 100.0,
         x265_preset=getattr(args, "x265_preset", "auto"),
+        video_encoder=getattr(args, "video_encoder", "software"),
     )
     if args.json:
         _json(job)
@@ -80,6 +87,15 @@ def cmd_prepare(args) -> int:
                   + ("允许丢弃并压缩" if pf.get("allow_metadata_loss") else "不许可（这些文件将单独跳过）")
                   + f"。可用 metadata-policy {job['id']} --allow/--deny 调整。")
         print(f"开始按钮：{pf.get('start_button_text', '')}")
+        groups = pf.get("skipped_groups") or []
+        if groups:
+            print(f"跳过文件（{sum(int(g.get('count', 0)) for g in groups)} 个，按原因分类）：")
+            for g in groups:
+                print(f"  [{g.get('label') or g.get('reason_code')}] {g.get('count', 0)} 个")
+                for it in (g.get("items") or [])[:10]:
+                    print("    - " + str(it.get("relative_path") or ""))
+                if len(g.get("items") or []) > 10 or g.get("truncated"):
+                    print("    … 其余文件见报告/预检 JSON")
         if pf.get("reasons"):
             print("预检阻断：")
             for r in pf["reasons"]:
@@ -119,6 +135,7 @@ def cmd_convert(args) -> int:
         allow_metadata_loss=getattr(args, "allow_metadata_loss", True),
         min_saving_ratio=getattr(args, "min_saving_percent", 10.0) / 100.0,
         x265_preset=getattr(args, "x265_preset", "auto"),
+        video_encoder=getattr(args, "video_encoder", "software"),
     )
     pf = json.loads(job.get("preflight_json") or "{}")
     if not pf.get("passed"):
@@ -286,12 +303,12 @@ def cmd_version(args) -> int:
     payload = {
         "version": __version__,
         "display_version": display_version(),
-        "quality_policy": "quality-policy-v4",
+        "quality_policy": "quality-policy-v5",
     }
     if getattr(args, "json", False):
         _json(payload)
     else:
-        print(f"MediaSlim Python {display_version()} (quality-policy-v4)")
+        print(f"MediaSlim Python {display_version()} (quality-policy-v5)")
     return 0
 
 
@@ -336,6 +353,8 @@ def build_parser() -> argparse.ArgumentParser:
                                  "faster", "veryfast", "superfast", "ultrafast"],
                         default="auto",
                         help="视频 x265 编码速度（auto：无损=medium，其他=fast）")
+        sp.add_argument("--video-encoder", choices=["software", "hardware"], default="software",
+                        help="视频编码方式（software=x265；hardware=硬件加速，自动检测；硬件模式固定并发 1）")
         sp.add_argument("--allow-metadata-loss", action=argparse.BooleanOptionalAction, default=True,
                         help="允许丢弃 WebP 不兼容元数据并继续压缩（默认允许；用 --no-allow-metadata-loss 禁止）")
 
@@ -413,6 +432,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    if sys.platform not in ("win32", "darwin"):
+        print("MediaSlim 仅支持 Windows 和 macOS。", file=sys.stderr)
+        return 2
     p = build_parser()
     args = p.parse_args(argv)
     if not getattr(args, "command", None):

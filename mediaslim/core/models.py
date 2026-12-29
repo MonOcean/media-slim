@@ -14,7 +14,7 @@ from enum import Enum
 
 #: Value of ``QualityPolicy.Version``.  Kept here so model defaults do not need
 #: a circular import of ``quality.py``.
-QUALITY_POLICY_VERSION = "quality-policy-v4"
+QUALITY_POLICY_VERSION = "quality-policy-v5"
 
 
 class _StrEnum(str, Enum):
@@ -206,6 +206,8 @@ class ErrorCodes:
     ALREADY_EFFICIENT = "ALREADY_EFFICIENT"
     SOURCE_ALREADY_GOOD = "SOURCE_ALREADY_GOOD"
     LOSSLESS_UNSUPPORTED = "LOSSLESS_UNSUPPORTED"
+    HARDWARE_HDR_UNSUPPORTED = "HARDWARE_HDR_UNSUPPORTED"
+    HARDWARE_UNSUPPORTED_FORMAT = "HARDWARE_UNSUPPORTED_FORMAT"
     DOLBY_VISION = "DOLBY_VISION"
     HDR_IMAGE_UNSUPPORTED = "HDR_IMAGE_UNSUPPORTED"
     RAW_UNSUPPORTED = "RAW_UNSUPPORTED"
@@ -258,6 +260,8 @@ class ErrorCodes:
     AlreadyEfficient = ALREADY_EFFICIENT
     SourceAlreadyGood = SOURCE_ALREADY_GOOD
     LosslessUnsupported = LOSSLESS_UNSUPPORTED
+    HardwareHdrUnsupported = HARDWARE_HDR_UNSUPPORTED
+    HardwareUnsupportedFormat = HARDWARE_UNSUPPORTED_FORMAT
     DolbyVision = DOLBY_VISION
     HdrImageUnsupported = HDR_IMAGE_UNSUPPORTED
     RawUnsupported = RAW_UNSUPPORTED
