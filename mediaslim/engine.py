@@ -34,7 +34,7 @@ from .filelock import JobLockError, acquire_job_lock
 from .probe import probe_root, result_to_dict
 from .scanner import scan_tree
 from .store import JobStore, utcnow
-from .tools import ToolSet, run_tool
+from .tools import ToolSet, run_tool, run_tool_bytes
 
 
 ALLOWED_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
@@ -684,7 +684,7 @@ def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                   exif_pool: exiftool.ExifToolPool | None = None) -> None:
     original = item["original_path"]
     mode = normalize_mode(job["mode"])
-    temp = path_policy.create_temp_path(original, uuid.uuid4())
+    temp = fs.normalize(path_policy.create_temp_path(original, uuid.uuid4()))
     try:
         st = fs.entry(original)
         if st.is_symlink or st.is_reparse:
@@ -754,12 +754,28 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
             return
         ignored_fields = sorted(current)
     lossless_webp = is_lossless_preset(job["preset"]) and str(item["kind"] or "").upper() != "JPEG"
-    args = _image_encode_args(tools, original, temp, item["kind"], job["preset"], effective)
-    r = run_tool(args, 600)
-    store.add_attempt(item["id"], "cwebp", _j(args[1:]), r.returncode, (r.stderr or "")[-2000:],
-                      effective, os.path.getsize(temp) if os.path.isfile(temp) else None)
-    if r.returncode != 0 or not fs.exists(temp):
-        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, (r.stderr or r.stdout or "cwebp 失败")[:500])
+    # Write WebP via stdout + Python so cwebp never has to open an output path
+    # itself (Windows encoded paths / forward-slash temp paths were brittle).
+    args = _image_encode_args(tools, original, "-", item["kind"], job["preset"], effective)
+    r = run_tool_bytes(args, 600)
+    err_text = (r.stderr or b"").decode("utf-8", "replace")
+    store.add_attempt(
+        item["id"], "cwebp", _j(args[1:]), r.returncode, err_text[-2000:], effective,
+        len(r.stdout) if r.returncode == 0 and r.stdout else None,
+    )
+    if r.returncode != 0 or not r.stdout:
+        _fail_item(store, item, ErrorCodes.ENCODE_FAILED,
+                   (err_text.strip() or "cwebp 失败")[:500])
+        return
+    try:
+        with open(temp, "wb") as f:
+            f.write(r.stdout)
+    except OSError as exc:
+        _fail_item(store, item, ErrorCodes.ENCODE_FAILED,
+                   f"无法写入临时输出（{temp}）：{exc}"[:500])
+        return
+    if not fs.exists(temp):
+        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, "cwebp 输出临时文件不存在")
         return
     if lossless_webp:
         try:
