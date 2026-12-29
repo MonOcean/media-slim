@@ -114,8 +114,8 @@ Four cleanup policies:
 
 | Preset | Image quality / cwebp | Video CRF / x265 preset |
 |---|---:|---|
-| `lossless` (visually lossless) | 95 / `-m 6` | 18 / slow |
-| `general` (default) | 82 / `-m 4` | 24 / medium |
+| `lossless` (visually lossless, default) | 95 / `-m 6` | 18 / slow |
+| `general` | 82 / `-m 4` | 24 / medium |
 | `low_quality` | 75 / `-m 4` | 27 / medium |
 | `custom` | 0–100 / `-m 4` | 0–51 / medium |
 

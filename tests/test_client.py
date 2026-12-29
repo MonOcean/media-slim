@@ -43,3 +43,25 @@ def test_gui_reports_missing_pywebview(monkeypatch, capsys):
     assert gui.main() == 1
     captured = capsys.readouterr()
     assert "pywebview" in (captured.err + captured.out)
+
+
+def test_api_pick_folder_uses_window_dialog_with_pywebview6_enum():
+    import types
+    import mediaslim.gui as gui
+    calls = {}
+
+    class FileDialog:
+        FOLDER = 20
+
+    class Window:
+        def create_file_dialog(self, dialog_type):
+            calls["dialog_type"] = dialog_type
+            return ("C:\\Photos",)
+
+    fake = types.SimpleNamespace(FileDialog=FileDialog)
+    api = gui._Api(fake)
+    api.set_window(Window())
+    assert api.pick_folder() == "C:\\Photos"
+    assert calls["dialog_type"] == 20
+    # No window / missing dialog API must fail soft instead of raising.
+    assert gui._Api(fake).pick_folder() is None

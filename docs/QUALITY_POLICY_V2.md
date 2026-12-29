@@ -59,8 +59,8 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 | 预设 | 图片 quality / cwebp | 视频 CRF / x265 preset |
 |---|---|---|
-| lossless（视觉无损） | 95 / `-m 6` | 18 / slow |
-| general（一般，默认） | 82 / `-m 4` | 24 / medium |
+| lossless（视觉无损，默认） | 95 / `-m 6` | 18 / slow |
+| general（一般） | 82 / `-m 4` | 24 / medium |
 | low_quality（低质转化） | 75 / `-m 4` | 27 / medium |
 | custom | 用户输入（0–100）/ `-m 4` | 用户输入（0–51） / medium |
 

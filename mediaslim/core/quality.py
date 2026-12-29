@@ -31,7 +31,7 @@ VERSION = "quality-policy-v2"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
-DEFAULT_PRESET = "general"
+DEFAULT_PRESET = "lossless"
 
 #: User-facing presets. ``None`` means the caller must pass an explicit baseline.
 PRESET_BASELINES: dict[str, dict[str, int | None]] = {

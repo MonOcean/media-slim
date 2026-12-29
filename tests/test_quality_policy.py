@@ -25,6 +25,7 @@ from mediaslim.core.quality import (
     SIGNAL_SMALL_JPEG,
     SIGNAL_SMALL_PIXEL_COUNT,
     SIGNAL_TOTAL_UPPER_BOUND,
+    DEFAULT_PRESET,
     PRESET_BASELINES,
     QualityPolicy,
     compute_effective,
@@ -415,6 +416,7 @@ def test_enum_and_code_models():
 
 
 def test_v2_preset_table_and_helpers():
+    assert DEFAULT_PRESET == "lossless"
     assert PRESET_BASELINES["lossless"] == {"image": 95, "video": 18}
     assert PRESET_BASELINES["general"] == {"image": 82, "video": 24}
     assert PRESET_BASELINES["low_quality"] == {"image": 75, "video": 27}

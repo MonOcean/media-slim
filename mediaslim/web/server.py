@@ -243,8 +243,12 @@ def _pick_folder() -> str | None:
                 "$d.Description='选择要处理的目录'; "
                 "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){[Console]::Out.Write($d.SelectedPath)}"
             )
-            r = subprocess.run(["powershell.exe", "-NoProfile", "-STA", "-Command", script],
-                               capture_output=True, timeout=900)
+            r = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden",
+                 "-Command", script],
+                capture_output=True, timeout=900,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
             if r.returncode != 0:
                 return None
             p = r.stdout.decode("utf-8", "replace").strip()
@@ -315,7 +319,7 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
         try:
             mode = normalize_mode(body.get("mode") or "image")
             cleanup = normalize_cleanup(body.get("cleanup") or "after")
-            preset = str(body.get("preset") or "general")
+            preset = str(body.get("preset") or "lossless")
             baseline = body.get("baseline")
             baseline = baseline_for(mode, preset, int(baseline) if baseline is not None and baseline != "" else None)
             adaptive = bool(body.get("adaptive", True))
@@ -445,7 +449,7 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             return jsonify({"error": "请先选择目录"}), 400
         try:
             mode = normalize_mode(body.get("mode") or "image")
-            preset = str(body.get("preset") or "general")
+            preset = str(body.get("preset") or "lossless")
             raw_baseline = body.get("baseline")
             baseline = baseline_for(
                 mode, preset,

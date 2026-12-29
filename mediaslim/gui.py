@@ -50,12 +50,20 @@ def _wait_for_server(port: int, timeout: float = 10.0) -> None:
 class _Api:
     def __init__(self, webview_module) -> None:
         self._webview = webview_module
+        self._window = None
+
+    def set_window(self, window) -> None:
+        self._window = window
 
     def pick_folder(self) -> str | None:
-        try:
-            result = self._webview.create_file_dialog(self._webview.FOLDER_DIALOG)
-        except Exception:
+        window = self._window
+        if window is None or not hasattr(window, "create_file_dialog"):
             return None
+        dialog_enum = getattr(self._webview, "FileDialog", None)
+        dialog_type = getattr(dialog_enum, "FOLDER", None) if dialog_enum is not None else None
+        if dialog_type is None:
+            dialog_type = getattr(self._webview, "FOLDER_DIALOG", 20)
+        result = window.create_file_dialog(dialog_type)
         if not result:
             return None
         if isinstance(result, (list, tuple)):
@@ -75,14 +83,16 @@ def main() -> int:
         port = int(port_text) if port_text.isdigit() else find_free_port(8765)
         _start_server(paths, port)
         _wait_for_server(port)
-        webview.create_window(
+        api = _Api(webview)
+        window = webview.create_window(
             "MediaSlim",
             f"http://127.0.0.1:{port}/",
             width=1280,
             height=860,
             min_size=(1024, 720),
-            js_api=_Api(webview),
+            js_api=api,
         )
+        api.set_window(window)
         webview.start()
         return 0
     except Exception as exc:

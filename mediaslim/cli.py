@@ -305,7 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("root")
         sp.add_argument("--mode", choices=["image", "video"], default="image")
         sp.add_argument("--cleanup", choices=["after", "oncommit", "keep", "trash"], default="after")
-        sp.add_argument("--preset", choices=["lossless", "general", "low_quality", "custom"], default="general")
+        sp.add_argument("--preset", choices=["lossless", "general", "low_quality", "custom"], default="lossless")
         sp.add_argument("--baseline", type=int, default=None)
         sp.add_argument("--adaptive", action=argparse.BooleanOptionalAction, default=True)
         sp.add_argument("--extract", action=argparse.BooleanOptionalAction, default=True)

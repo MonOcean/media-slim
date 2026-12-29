@@ -114,8 +114,8 @@ python3 scripts/build_python_app.py --console    # 保留终端日志，便于�
 
 | 预设 | 图片 quality / cwebp | 视频 CRF / x265 preset |
 |---|---:|---|
-| `lossless`（视觉无损） | 95 / `-m 6` | 18 / slow |
-| `general`（一般，默认） | 82 / `-m 4` | 24 / medium |
+| `lossless`（视觉无损，默认） | 95 / `-m 6` | 18 / slow |
+| `general`（一般） | 82 / `-m 4` | 24 / medium |
 | `low_quality`（低质转化） | 75 / `-m 4` | 27 / medium |
 | `custom` | 0–100 / `-m 4` | 0–51 / medium |
 

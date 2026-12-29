@@ -16,7 +16,7 @@
   const S = {
     view: "new",
     mode: "image",
-    preset: "general",
+    preset: "lossless",
     busy: false,
     jobs: [],
     newDetail: null,
@@ -117,10 +117,18 @@
       invalidatePrepared();
     }));
     $("#dupPick").addEventListener("click", async () => {
+      const btn = $("#dupPick");
+      const old = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "选择中…";
       try {
-        const r = await fetchJSON("/api/pick-folder");
-        if (r.path) $("#dupRoot").value = r.path;
+        const path = await pickFolderPath();
+        if (path) $("#dupRoot").value = path;
       } catch (err) { toast(err.message); }
+      finally {
+        btn.disabled = false;
+        btn.textContent = old;
+      }
     });
     $("#dupExtract").addEventListener("click", () => extractDupFeatures());
     $("#dupAnalyze").addEventListener("click", () => analyzeDup());
@@ -201,23 +209,19 @@
     let text = "";
     if (cleanup === "trash") {
       text = lossless
-        ? "回收站模式：成功项原档会移入同级“分析目录-trash”（保持相对路径），清空回收站前仍占用磁盘空间。"
-        : "当前不是无损预设：重新编码可能造成画质下降；原档将移入同级“分析目录-trash”回收站，清空后不可恢复。";
+        ? "原档移入同级“分析目录-trash”，清空后不可恢复。"
+        : "非无损：画质可能下降；原档移入“分析目录-trash”，清空后不可恢复。";
     } else if (cleanup === "keep") {
-      text = lossless
-        ? "无损预设是视觉无损而非数据无损；当前保留原档，不会删除源文件。"
-        : "当前不是无损预设：重新编码可能造成画质下降；当前保留原档，不会删除源文件。";
+      text = lossless ? "保留源文件。" : "非无损：画质可能下降；保留源文件。";
     } else {
-      text = lossless
-        ? "清理会永久删除成功项原档，删除后无法由 MediaSlim 恢复。"
-        : "当前不是无损预设：重新编码可能造成不可逆画质下降；清理会永久删除原档，删除后无法恢复。";
+      text = lossless ? "清理会永久删除原档。" : "非无损：画质可能下降；清理会永久删除原档。";
     }
     el.textContent = text;
     el.classList.toggle("is-risk", !lossless && cleanup !== "keep");
   }
 
   function setPreset(preset) {
-    S.preset = PRESETS[preset] ? preset : "general";
+    S.preset = PRESETS[preset] ? preset : "lossless";
     $$("#presetGroup .preset-btn").forEach((b) => b.classList.toggle("is-active", b.dataset.preset === S.preset));
     if (S.preset !== "custom") {
       $("#baseline").value = PRESETS[S.preset][S.mode];
@@ -302,20 +306,24 @@
     }
   }
 
+  async function pickFolderPath() {
+    if (window.pywebview && window.pywebview.api
+        && typeof window.pywebview.api.pick_folder === "function") {
+      const path = await window.pywebview.api.pick_folder();
+      return path || "";
+    }
+    const r = await fetchJSON("/api/pick-folder");
+    return (r && r.path) || "";
+  }
+
   function pickFolder() {
     const btn = $("#pickFolder");
     const old = btn.textContent;
     btn.disabled = true;
     btn.textContent = "选择中…";
-    let pickPromise;
-    if (window.pywebview && window.pywebview.api && typeof window.pywebview.api.pick_folder === "function") {
-      pickPromise = Promise.resolve(window.pywebview.api.pick_folder()).then((path) => ({ path: path || "" }));
-    } else {
-      pickPromise = fetchJSON("/api/pick-folder");
-    }
-    pickPromise.then((r) => {
-      if (r.path) {
-        $("#rootPath").value = r.path;
+    pickFolderPath().then((path) => {
+      if (path) {
+        $("#rootPath").value = path;
         invalidatePrepared();
       }
     }).catch((err) => toast(err.message)).finally(() => {
@@ -334,16 +342,16 @@
     const skipped = Number(pf.skipped_count || 0);
     const candidates = Number(pf.candidate_count || 0);
     const save = Math.max(0, Number(pf.source_bytes || 0) - Number(pf.estimated_output_bytes || 0));
-    let html = "<div class=\"panel-kicker\">PREFLIGHT</div>";
-    html += "<div class=\"card-head\" style=\"margin-bottom:10px\"><h2>" + (passed ? "可以开始。" : "还不能开始。") + "</h2>";
-    html += "<span class=\"pill " + (passed ? "good" : "bad") + "\">" + (passed ? "预检通过" : "预检阻断") + "</span></div>";
+    let html = "<div class=\"card-head\" style=\"margin-bottom:10px\"><h2>预检结果</h2>";
+    html += "<span class=\"pill " + (passed ? "good" : "bad") + "\">" + (passed ? "通过" : "阻断") + "</span></div>";
     html += "<p class=\"run-root\">" + esc(j.root_path) + "</p>";
     html += "<div class=\"stat-strip\">";
     html += "<div class=\"mini-stat\"><b>" + candidates + "</b><span>可转换</span></div>";
     html += "<div class=\"mini-stat\"><b>" + skipped + "</b><span>已跳过</span></div>";
     html += "<div class=\"mini-stat\"><b>" + fmtBytes(save) + "</b><span>预计可省</span></div>";
     html += "</div>";
-    html += "<div class=\"panel-box\"><h3>" + esc(pf.cleanup_name || j.cleanup_label || "") + "</h3><p>" + esc(pf.cleanup_description || "") + "</p></div>";
+    html += "<p class=\"hint\">清理：" + esc(pf.cleanup_name || j.cleanup_label || "") + "</p>";
+    if (pf.trash_root) html += "<p class=\"hint\">回收站：" + esc(pf.trash_root) + "</p>";
     if (reasons.length) {
       html += "<ul class=\"reason-list\">" + reasons.map((r) => "<li>✗ " + esc(r) + "</li>").join("") + "</ul>";
     }
@@ -351,13 +359,12 @@
       html += "<ul class=\"reason-list warn\" style=\"margin-top:10px\">" + warnings.slice(0, 8).map((w) => "<li>· " + esc(w) + "</li>").join("") + "</ul>";
     }
     if (pf.preset_risk_warning) {
-      html += "<div class=\"panel-box\" style=\"background:var(--danger-soft);border-color:#f1c7be\"><h3>原档删除风险提醒</h3><p>" + esc(pf.preset_risk_warning) + "</p></div>";
+      html += "<div class=\"panel-box\" style=\"background:var(--danger-soft);border-color:#f1c7be\"><h3>风险提醒</h3><p>" + esc(pf.preset_risk_warning) + "</p></div>";
     }
     const metaCount = Number(pf.metadata_unsupported_count || 0);
     if (metaCount > 0) {
       const metaItems = pf.metadata_unsupported_items || [];
-      html += "<div class=\"panel-box metadata-warn\"><h3>需要确认的元数据损失</h3>";
-      html += "<p>以下文件包含 WebP 无法保留的字段：</p>";
+      html += "<div class=\"panel-box metadata-warn\"><h3>WebP 不兼容元数据</h3>";
       html += "<ul class=\"reason-list metadata-list\">";
       html += metaItems.map((m) => {
         const fields = m.fields || [];
@@ -369,21 +376,16 @@
       html += "</ul>";
       html += "<label class=\"check-row\"><input type=\"checkbox\" id=\"allowMetadataLoss\"" +
         (pf.allow_metadata_loss ? " checked" : "") +
-        "><span>允许丢弃这些不兼容字段并继续压缩</span></label>";
-      html += "<p class=\"hint\">不勾选时，这些文件会被单独跳过并保留源文件；其余文件照常处理。运行过程中不再询问。</p></div>";
+        "><span>允许丢弃这些字段并继续</span></label>";
+      html += "<p class=\"hint\">不勾选时仅跳过这些文件。</p></div>";
     }
     if (passed) {
-      const startHint = pf.cleanup === "keep"
-        ? "开始后仅生成压缩输出，不会删除源文件。"
-        : (pf.cleanup === "trash"
-          ? "开始后会把成功项原档移入回收站；清空回收站前仍占用磁盘空间，清空后不可恢复。"
-          : "开始后按所选清理策略执行；清理删除不可恢复。");
+      const startHint = pf.cleanup === "keep" ? "不删除源文件。"
+        : (pf.cleanup === "trash" ? "原档移入回收站。" : "清理后不可恢复。");
       html += "<div class=\"preflight-actions\"><button class=\"btn primary\" type=\"button\" data-action=\"start-prepared\" data-job-id=\"" + esc(j.id) + "\">" + esc(pf.start_button_text || "开始转换") + " →</button></div>";
-      html += "<p class=\"hint center\" style=\"margin-top:12px\">" + esc(startHint) + "</p>";
-    } else {
-      html += "<p class=\"hint\" style=\"margin-top:14px\">修正上面的阻断原因后，再点左侧“扫描并预检”。</p>";
+      html += "<p class=\"hint center\" style=\"margin-top:10px\">" + esc(startHint) + "</p>";
     }
-    html += "<p class=\"hint\" style=\"margin-top:12px\">预计可用空间 " + esc(fmtBytes(pf.available_free_bytes)) + "，需峰值 " + esc(fmtBytes(pf.estimated_peak_bytes)) + "（估算）</p>";
+    html += "<p class=\"hint\" style=\"margin-top:10px\">可用 " + esc(fmtBytes(pf.available_free_bytes)) + " · 预计峰值 " + esc(fmtBytes(pf.estimated_peak_bytes)) + "</p>";
     return html;
   }
 
@@ -541,7 +543,7 @@
     S.sampleParams = null;
     invalidatePrepared();
     renderSample();
-    toast("已应用试样参数，点击“扫描并预检”继续。");
+    toast("已应用到任务参数");
   }
 
   function renderSample() {
@@ -558,7 +560,7 @@
     const max = mode === "image" ? 100 : 51;
     const unit = mode === "image" ? "quality" : "CRF";
     const sample = S.sample;
-    let html = '<div class="card-head"><div><p class="panel-kicker">SAMPLE</p><h2>试样对比</h2></div>' +
+    let html = '<div class="card-head"><h2>试样对比</h2>' +
       '<div class="sample-head-actions"><button class="btn quiet sm" id="sampleCloseBtn" type="button">收起</button></div></div>';
     html += '<div class="sample-controls">';
     html += '<div class="preset-row" id="samplePresetGroup" role="group" aria-label="试样质量预设">';
@@ -583,7 +585,7 @@
         sample.warnings.slice(0, 8).map((w) => "<li>· " + esc(w) + "</li>").join("") + '</ul>';
     }
     if (S.sampleLoading && !sample) {
-      html += '<div class="empty-state"><b>正在生成试样对比</b>图片取 top5，视频取 1 分钟片段，写入应用数据目录缓存。</div>';
+      html += '<div class="empty-state"><b>正在生成试样…</b></div>';
     }
     if (sample) {
       const baseUrl = "/api/samples/" + encodeURIComponent(sample.id) + "/file/";
@@ -633,7 +635,7 @@
       html += '</div>';
       if (!(sample.items || []).length) {
         html += '<div class="empty-state"><b>没有可试样的素材</b>' +
-          esc((sample.warnings || []).join("；") || "请更换目录或模式后重试。") + '</div>';
+          esc((sample.warnings || []).join("；")) + '</div>';
       }
     }
     panel.innerHTML = html;
@@ -653,7 +655,7 @@
   function renderRecent() {
     const el = $("#recentList");
     if (!S.jobs.length) {
-      el.innerHTML = '<div class="empty-state"><b>还没有任务</b>选一个目录，先生成一次预检看看。</div>';
+      el.innerHTML = '<div class="empty-state">还没有任务</div>';
       return;
     }
     el.innerHTML = S.jobs.slice(0, 4).map(jobRow).join("");
@@ -662,7 +664,7 @@
   function renderHistory() {
     const el = $("#historyBody");
     if (!S.jobs.length) {
-      el.innerHTML = '<div class="empty-state"><b>还没有历史任务</b>完成任务后会出现在这里。</div>';
+      el.innerHTML = '<div class="empty-state">没有历史任务</div>';
       return;
     }
     el.innerHTML = '<div class="job-list">' + S.jobs.map(jobRow).join("") + '</div>';
@@ -695,7 +697,7 @@
     const canResume = status === "PAUSED" || status === "READY";
     const items = d.items || [];
     let html = '<article class="card run-card">';
-    html += '<div class="run-top"><div><div class="panel-kicker">CURRENT TASK</div><h2>' + esc(j.status_label) + '</h2>' +
+    html += '<div class="run-top"><div><h2>' + esc(j.status_label) + '</h2>' +
       '<p class="run-root">' + esc(j.root_path) + '</p></div>' +
       '<span class="status-badge ' + esc(j.tone || "muted") + '">' + esc(j.mode_label || "") + '</span></div>';
     html += '<div class="progress-track"><div class="progress-fill" style="width:' + Math.max(0, Math.min(100, p)) + '%"></div></div>';
@@ -718,7 +720,6 @@
     html += '<span class="spacer"></span><button class="btn quiet sm" type="button" data-action="new-task">＋ 新建任务</button>';
     html += '</div>';
     if (j.error_message) html += '<div class="panel-box" style="background:var(--danger-soft);border-color:#f1c7be"><h3>错误</h3><p style="word-break:break-word">' + esc(j.error_message) + '</p></div>';
-    html += '<div class="panel-box"><h3>' + esc(j.cleanup_label || "清理策略") + '</h3><p>' + esc(j.cleanup === "keep" ? "只转换，不删除任何源文件。" : (j.cleanup === "oncommit" ? "每个文件转换、校验、提交成功后立即进入清理。" : (j.cleanup === "trash" ? "转换结束后把成功项原档移入同级“分析目录-trash”，不立即释放空间；失败与跳过项保留。" : "转换结束后统一清理成功项；失败与跳过项保留。"))) + '</p></div>';
     if (items.length) {
       const shown = items.slice(0, 200);
       html += '<table class="file-table"><thead><tr><th>文件</th><th>状态</th></tr></thead><tbody>';
@@ -751,7 +752,7 @@
     const body = $("#activeBody");
     const dot = $("#activeDot");
     if (!S.detail) {
-      body.innerHTML = '<div class="empty-state"><b>还没有当前任务</b>从“新建任务”选一个目录，或在历史里打开任务。</div>';
+      body.innerHTML = '<div class="empty-state">没有当前任务</div>';
       dot.hidden = true;
       return;
     }
@@ -840,9 +841,9 @@
       html += '</div>';
     }
     if (!groups.length && !imgs.length && !vids.length) {
-      html += '<div class="empty-state"><b>没有发现重复或相似候选</b>这不代表文件一定唯一，只是当前特征库与阈值下没有命中。</div>';
+      html += '<div class="empty-state"><b>没有发现重复或相似候选</b></div>';
     }
-    html += '<div class="panel-box"><p>以上都只是候选。MediaSlim 的重复分析只读，不提供删除入口，也不会修改任何媒体文件。</p></div></div>';
+    html += '<div class="panel-box"><p>仅为候选，不提供删除入口。</p></div></div>';
     $("#duplicatesBody").innerHTML = html;
   }
 
@@ -927,7 +928,7 @@
     initialPreflightHTML = $("#preflightPanel").innerHTML;
     bindGlobalEvents();
     setMode("image");
-    setPreset("general");
+    setPreset("lossless");
     updateModeCopy();
     try {
       const r = await fetchJSON("/api/bootstrap");
