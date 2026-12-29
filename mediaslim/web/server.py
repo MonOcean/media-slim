@@ -341,6 +341,23 @@ def _pick_folder() -> str | None:
         return (r.stdout or "").strip() or None
     return None
 
+def _open_folder_in_file_manager(path: str) -> None:
+    path = os.path.abspath(path)
+    if sys.platform == "darwin":
+        cmd = ["open", path]
+        kwargs = {}
+    elif sys.platform == "win32":
+        cmd = ["explorer", os.path.normpath(path)]
+        kwargs = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    else:
+        opener = shutil.which("xdg-open")
+        if not opener:
+            raise RuntimeError("系统未找到 xdg-open，无法打开文件管理器")
+        cmd = [opener, path]
+        kwargs = {}
+    subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
+
+
 def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
     app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
@@ -579,6 +596,21 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             return send_file(path, conditional=True, max_age=0)
         except (ValueError, OSError):
             return jsonify({"error": "试样文件不存在"}), 404
+
+    @app.post("/api/open-folder")
+    def api_open_folder():
+        body = request.get_json(silent=True) or {}
+        raw_path = str(body.get("path") or "").strip()
+        if not raw_path:
+            return jsonify({"error": "缺少目录路径"}), 400
+        path = rt().fs.normalize(raw_path)
+        if not rt().fs.is_dir(path):
+            return jsonify({"error": "目录不存在或不是有效目录"}), 400
+        try:
+            _open_folder_in_file_manager(path)
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"opened": True, "path": path})
 
     @app.get("/api/duplicates")
     def api_duplicates():

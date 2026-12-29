@@ -266,3 +266,24 @@ def test_web_duplicate_extract_and_analyze_endpoints(tmp_path):
     assert report["activeRows"] == 2 and len(report["exactGroups"]) == 1
     r3 = client.post("/api/features/extract", json={"root_path": "", "mode": "both"})
     assert r3.status_code == 400
+
+
+def test_open_folder_endpoint_launches_file_manager(tmp_path, monkeypatch):
+    import types
+    import mediaslim.web.server as server
+    calls = []
+
+    def fake_popen(args, **kwargs):
+        calls.append((args, kwargs))
+        return types.SimpleNamespace(pid=1)
+
+    monkeypatch.setattr(server.subprocess, "Popen", fake_popen)
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    folder = tmp_path / "media"; folder.mkdir()
+    client = create_app(paths).test_client()
+    r = client.post("/api/open-folder", json={"path": str(folder)})
+    assert r.status_code == 200 and r.get_json()["opened"] is True
+    assert calls and str(folder) in calls[0][0]
+    bad = client.post("/api/open-folder", json={"path": str(tmp_path / "missing")})
+    assert bad.status_code == 400
+    assert client.post("/api/open-folder", json={"path": ""}).status_code == 400

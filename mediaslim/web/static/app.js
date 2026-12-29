@@ -272,6 +272,13 @@
 
     // Delegated job row clicks + action buttons.
     document.addEventListener("click", async (event) => {
+      const folderLink = event.target.closest("[data-open-folder]");
+      if (folderLink) {
+        event.preventDefault();
+        event.stopPropagation();
+        await openFolderInManager(folderLink.dataset.openFolder);
+        return;
+      }
       const actionEl = event.target.closest("[data-action]");
       if (actionEl) {
         event.preventDefault();
@@ -453,6 +460,12 @@
       S.busy = false;
       updatePrepareButton();
     }
+  }
+
+  async function openFolderInManager(path) {
+    try {
+      await postJSON("/api/open-folder", { path });
+    } catch (err) { toast(err.message); }
   }
 
   async function pickFolderPath() {
@@ -1182,24 +1195,79 @@
     return common;
   }
 
-  function _newDupNode(name) {
-    return { name, children: new Map(), exact: [], image: [], video: [],
-             totalExact: 0, totalImage: 0, totalVideo: 0 };
+  function _newDupNode(name, path) {
+    return { name, path: path || "", children: new Map(), exact: [], image: [], video: [],
+             dirPairs: new Map(), totalExact: 0, totalImage: 0, totalVideo: 0 };
+  }
+
+  function _joinChildPath(parentPath, part) {
+    const base = _normPath(parentPath);
+    return base ? base + "/" + part : part;
   }
 
   function _dupNodeFor(root, parts) {
     let node = root;
     for (const part of parts) {
-      if (!node.children.has(part)) node.children.set(part, _newDupNode(part));
+      if (!node.children.has(part)) {
+        node.children.set(part, _newDupNode(part, _joinChildPath(node.path, part)));
+      }
       node = node.children.get(part);
     }
     return node;
+  }
+
+  function _dupDirParts(rootPath, fullPath) {
+    return _relativeParts(rootPath, fullPath).slice(0, -1);
+  }
+
+  function _commonPartsOfDirs(dirs) {
+    if (!dirs.length) return [];
+    let common = dirs[0].slice();
+    for (const dir of dirs.slice(1)) {
+      let n = 0;
+      while (n < common.length && n < dir.length &&
+             common[n].toLowerCase() === dir[n].toLowerCase()) n++;
+      common = common.slice(0, n);
+    }
+    return common;
+  }
+
+  function _uniqueDirs(dirs) {
+    const seen = new Set();
+    const out = [];
+    for (const dir of dirs) {
+      const key = dir.join("/").toLowerCase();
+      if (!seen.has(key)) { seen.add(key); out.push(dir); }
+    }
+    return out;
+  }
+
+  function _addDupCandidate(root, rootPath, fullPaths, type, payload) {
+    const dirs = _uniqueDirs(fullPaths.map((p) => _dupDirParts(rootPath, p)));
+    if (!dirs.length) dirs.push([]);
+    if (dirs.length === 1) {
+      _dupNodeFor(root, dirs[0])[type].push(payload);
+      return;
+    }
+    const sorted = dirs.slice().sort((a, b) =>
+      (a.join("/") || ".").localeCompare(b.join("/") || ".", "zh"));
+    const key = sorted.map((d) => d.join("/").toLowerCase()).join(" | ");
+    const node = _dupNodeFor(root, _commonPartsOfDirs(sorted));
+    if (!node.dirPairs.has(key)) {
+      node.dirPairs.set(key, { dirs: sorted, exact: [], image: [], video: [] });
+    }
+    node.dirPairs.get(key)[type].push(payload);
   }
 
   function _finalizeDupNode(node) {
     node.totalExact = node.exact.length;
     node.totalImage = node.image.length;
     node.totalVideo = node.video.length;
+    for (const pair of node.dirPairs.values()) {
+      node.totalExact += pair.exact.length;
+      node.totalImage += pair.image.length;
+      node.totalVideo += pair.video.length;
+    }
     node.children = new Map([...node.children.entries()].sort((a, b) => a[0].localeCompare(b[0], "zh")));
     for (const child of node.children.values()) {
       const c = _finalizeDupNode(child);
@@ -1218,20 +1286,20 @@
     return parts.join(" · ");
   }
 
-  function _dupEntriesHTML(node) {
+  function _dupEntryBlocksHTML(exact, image, video) {
     let html = "";
-    node.exact.forEach((g) => {
+    exact.forEach((g) => {
       html += '<div class="dup-entry exact"><div class="dup-entry-head"><b>完全重复</b><span>' +
         g.count + ' 个文件 · 可回收 ' + esc(fmtBytes(g.reclaimableBytes)) + ' · ' + esc(g.contentMd5) +
         '</span></div><ul class="dup-file-list">' +
         g.files.map((f) => '<li>' + esc(f.fullPath) + '</li>').join("") + '</ul></div>';
     });
-    node.image.forEach((pair) => {
+    image.forEach((pair) => {
       html += '<div class="dup-pair"><div class="dup-pair-paths"><b>' + esc(pair.a.fullPath) + '</b><br>' +
         esc(pair.b.fullPath) + '</div><div class="dup-pair-metric"><strong>Hamming ' +
         esc(pair.hammingDistance) + '</strong>宽高比差 ' + esc(pair.aspectRatioDifference) + '</div></div>';
     });
-    node.video.forEach((pair) => {
+    video.forEach((pair) => {
       html += '<div class="dup-pair"><div class="dup-pair-paths"><b>' + esc(pair.a.fullPath) + '</b><br>' +
         esc(pair.b.fullPath) + '</div><div class="dup-pair-metric"><strong>' +
         esc(pair.matchedKeyframes) + ' / ' + esc(pair.comparedFrames) + ' 帧</strong>时长差 ' +
@@ -1240,16 +1308,52 @@
     return html;
   }
 
+  function _dupEntriesHTML(node) {
+    return _dupEntryBlocksHTML(node.exact, node.image, node.video);
+  }
+
+  function _dupDirPath(rootPath, parts) {
+    const base = _normPath(rootPath);
+    const suffix = parts.join("/");
+    if (suffix) return base ? base + "/" + suffix : suffix;
+    return base;
+  }
+
+  function _dupDirLink(label, path) {
+    return '<button type="button" class="dup-dir-link" data-open-folder="' +
+      esc(path) + '" title="打开所在文件夹">' + esc(label) + '</button>';
+  }
+
   function _renderDupNode(node, depth, rootPath) {
     const childHtml = [...node.children.values()].map((child) =>
       _renderDupNode(child, depth + 1, rootPath)).join("");
+    const pairHtml = [...node.dirPairs.values()].map((pair) => {
+      const labels = pair.dirs.map((d) => d.length ? d.join("/") : ".");
+      const links = pair.dirs.map((d, i) =>
+        (i ? '<span class="dup-dir-sep">↔</span>' : "") +
+        _dupDirLink(labels[i], _dupDirPath(rootPath, d))).join("");
+      const parts = [];
+      if (pair.exact.length) parts.push("完全重复 " + pair.exact.length);
+      if (pair.image.length) parts.push("图片相似 " + pair.image.length);
+      if (pair.video.length) parts.push("视频相似 " + pair.video.length);
+      return '<details class="dup-tree-node dup-dir-pair"><summary>' +
+        '<span class="dup-dir-pair-name">' + links + '</span>' +
+        '<span class="dup-node-counts">相似内容 · ' + esc(parts.join(" · ")) + '</span></summary>' +
+        '<div class="dup-tree-body">' +
+        _dupEntryBlocksHTML(pair.exact, pair.image, pair.video) + '</div></details>';
+    }).join("");
     const entries = _dupEntriesHTML(node);
     const open = depth <= 1 ? " open" : "";
-    const label = depth === 0 ? (String(rootPath).split(/[\\/]/).filter(Boolean).pop() || rootPath) : node.name;
-    return '<details class="dup-tree-node"' + open + '><summary><span class="dup-dir-name"' +
-      (depth === 0 ? ' title="' + esc(rootPath) + '"' : '') + '>' + esc(label) + '</span>' +
+    const label = depth === 0
+      ? (String(rootPath).split(/[\\/]/).filter(Boolean).pop() || rootPath)
+      : node.name;
+    const nodePath = depth === 0 ? _normPath(rootPath) : node.path;
+    const title = _dupDirLink(label, nodePath);
+    return '<details class="dup-tree-node"' + open + '><summary>' +
+      '<span class="dup-dir-name"' + (depth === 0 ? ' title="' + esc(rootPath) + '"' : '') + '>' +
+      title + '</span>' +
       '<span class="dup-node-counts">' + esc(_dupCountBadges(node)) + '</span></summary>' +
-      '<div class="dup-tree-body">' + childHtml + entries + '</div></details>';
+      '<div class="dup-tree-body">' + pairHtml + childHtml + entries + '</div></details>';
   }
 
   function renderDuplicateReport(r) {
@@ -1262,19 +1366,15 @@
       '<span class="pill soft">视频相似 ' + vids.length + ' 对</span></div>';
     if (r.needsReconciliation) html += '<div class="panel-box"><p>另有 ' + r.needsReconciliation + ' 条待对账特征，已从候选中排除。</p></div>';
     if (shownGroups.length || shownImgs.length || shownVids.length) {
-      const rootParts = _relativeParts(r.rootPath || "", r.rootPath || "");
-      const root = _newDupNode("");
+      const root = _newDupNode("", r.rootPath || "");
       shownGroups.forEach((g) => {
-        const node = _dupNodeFor(root, _commonDirParts(r.rootPath || "", g.files.map((f) => f.fullPath)));
-        node.exact.push(g);
+        _addDupCandidate(root, r.rootPath || "", g.files.map((f) => f.fullPath), "exact", g);
       });
       shownImgs.forEach((p) => {
-        const node = _dupNodeFor(root, _commonDirParts(r.rootPath || "", [p.a.fullPath, p.b.fullPath]));
-        node.image.push(p);
+        _addDupCandidate(root, r.rootPath || "", [p.a.fullPath, p.b.fullPath], "image", p);
       });
       shownVids.forEach((p) => {
-        const node = _dupNodeFor(root, _commonDirParts(r.rootPath || "", [p.a.fullPath, p.b.fullPath]));
-        node.video.push(p);
+        _addDupCandidate(root, r.rootPath || "", [p.a.fullPath, p.b.fullPath], "video", p);
       });
       _finalizeDupNode(root);
       html += '<div class="dup-tree">' + _renderDupNode(root, 0, r.rootPath || "") + '</div>';

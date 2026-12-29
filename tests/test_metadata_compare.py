@@ -732,3 +732,18 @@ def test_audio_profile_and_bitrate_are_compared():
     missing.audio_streams[0].bit_rate = None
     missing.audio_streams[0].profile = ""
     assert not compare_videos(probe(), missing).passed
+
+
+def test_ifd1_thumbnail_offset_is_layout_derived_but_thumbnail_data_is_still_required():
+    from mediaslim.core.metadata_compare import is_ignored_layout_field
+    src = json.dumps([{"IFD1:Compression": 6, "IFD1:ThumbnailOffset": 234,
+                       "IFD1:ThumbnailLength": 949, "IFD1:ThumbnailImage": "(Binary data 949 bytes)"}])
+    out = json.dumps([{"IFD1:Compression": 6, "IFD1:ThumbnailOffset": 3734,
+                       "IFD1:ThumbnailLength": 949, "IFD1:ThumbnailImage": "(Binary data 949 bytes)"}])
+    assert is_ignored_layout_field("IFD1:ThumbnailOffset") is True
+    assert "IFD1:ThumbnailOffset" not in required_field_keys(src)
+    assert compare_images(src, out).passed is True
+    missing_thumb = json.dumps([{"IFD1:Compression": 6, "IFD1:ThumbnailOffset": 3734,
+                                 "IFD1:ThumbnailLength": 949}])
+    res = compare_images(src, missing_thumb)
+    assert not res.passed and "IFD1:ThumbnailImage" in res.missing_fields

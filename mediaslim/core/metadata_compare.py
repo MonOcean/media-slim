@@ -39,6 +39,10 @@ REQUIRED_GROUPS = frozenset(
     )
 )
 
+#: Container-layout-derived fields that legitimately change when Exif is rewritten
+#: into a WebP container. The referenced thumbnail data itself is still compared.
+IGNORED_LAYOUT_FIELDS = frozenset({"ifd1:thumbnailoffset"})
+
 OPTIONAL_TECHNICAL_FILE_TAGS = frozenset(
     tag.casefold()
     for tag in (
@@ -110,12 +114,17 @@ def is_non_empty(value: Any) -> bool:
     return True
 
 
+def is_ignored_layout_field(key: str) -> bool:
+    return str(key).casefold() in IGNORED_LAYOUT_FIELDS
+
+
 def required_field_keys(source_json: str) -> list[str]:
     source = parse_image_metadata(source_json)
     keys = [
         key
         for key, value in source.items()
         if is_required_field(key) and is_non_empty(value)
+        and not is_ignored_layout_field(key)
     ]
     keys.sort()
     return keys
@@ -129,7 +138,8 @@ def compare_images(source_json: str, output_json: str,
     missing: list[str] = []
     changed: list[str] = []
     for key, value in source.items():
-        if key in ignored or not is_required_field(key) or not is_non_empty(value):
+        if (key in ignored or is_ignored_layout_field(key)
+                or not is_required_field(key) or not is_non_empty(value)):
             continue
         if key not in destination or not is_non_empty(destination[key]):
             missing.append(key)
@@ -533,6 +543,7 @@ class ImageMetadataComparer:
     IsRequiredField = staticmethod(is_required_field)
     IsNonEmpty = staticmethod(is_non_empty)
     RequiredFieldKeys = staticmethod(required_field_keys)
+    IsIgnoredLayoutField = staticmethod(is_ignored_layout_field)
     Compare = staticmethod(compare_images)
     FindFieldsUnsupportedByWebp = staticmethod(find_fields_unsupported_by_webp)
     ValuesEqual = staticmethod(values_equal)
@@ -542,6 +553,7 @@ class ImageMetadataComparer:
     is_required_field = staticmethod(is_required_field)
     is_non_empty = staticmethod(is_non_empty)
     required_field_keys = staticmethod(required_field_keys)
+    is_ignored_layout_field = staticmethod(is_ignored_layout_field)
     compare = staticmethod(compare_images)
     find_fields_unsupported_by_webp = staticmethod(find_fields_unsupported_by_webp)
     values_equal = staticmethod(values_equal)
@@ -568,6 +580,7 @@ class VideoMetadataComparer:
 
 __all__ = [
     "REQUIRED_GROUPS",
+    "IGNORED_LAYOUT_FIELDS",
     "OPTIONAL_TECHNICAL_FILE_TAGS",
     "TECHNICAL_FORMAT_TAGS",
     "TECHNICAL_STREAM_TAGS",
@@ -577,6 +590,7 @@ __all__ = [
     "is_required_field",
     "is_non_empty",
     "required_field_keys",
+    "is_ignored_layout_field",
     "compare_images",
     "compare",
     "find_fields_unsupported_by_webp",
