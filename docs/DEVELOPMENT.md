@@ -8,7 +8,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| `mediaslim/core/` | 质量策略 v1、路径/清理目标规则、状态机、元数据比对、数据模型 |
+| `mediaslim/core/` | 质量策略 v2、路径/清理目标规则、状态机、元数据比对、数据模型 |
 | `mediaslim/ports.py` | `Filesystem` 端口协议 |
 | `mediaslim/platforms/` | Windows / macOS / POSIX 文件系统适配 |
 | `mediaslim/store.py` | SQLite 任务库（WAL、FULL 同步、每线程连接） |

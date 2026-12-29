@@ -1168,3 +1168,48 @@ def test_cwebp_selftest_handles_non_ascii_space_temp_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(ts, "_temp_dir", lambda: str(d))
     assert ts._check_cwebp_metadata(tools) == []
     assert not d.exists()  # temp input file/dir cleaned up
+
+
+def test_lossless_opaque_and_transparent_rgba_png_verification(tmp_path):
+    from PIL import Image
+    from mediaslim.engine import _image_encode_args, _verify_lossless_webp_pixels
+    tools = discover_tools()
+    if not tools.cwebp:
+        pytest.skip("cwebp not available")
+    # Opaque RGBA: cwebp may drop the alpha channel; comparison must still pass.
+    opaque = tmp_path / "opaque.png"
+    Image.new("RGBA", (16, 16), (10, 20, 30, 255)).save(opaque)
+    out1 = tmp_path / "opaque.webp"
+    args = _image_encode_args(ToolSet(cwebp=tools.cwebp), str(opaque), str(out1), "PNG", "lossless", 95)
+    assert "-exact" in args
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("cwebp lossless failed: " + r.stderr[:200])
+    _verify_lossless_webp_pixels(str(opaque), str(out1))
+    # Fully transparent pixels with nonzero RGB must be preserved exactly (-exact).
+    clear = Image.new("RGBA", (8, 8), (200, 100, 50, 0))
+    clear_path = tmp_path / "clear.png"
+    clear.save(clear_path)
+    out2 = tmp_path / "clear.webp"
+    args = _image_encode_args(ToolSet(cwebp=tools.cwebp), str(clear_path), str(out2), "PNG", "lossless", 95)
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip("cwebp lossless failed: " + r.stderr[:200])
+    _verify_lossless_webp_pixels(str(clear_path), str(out2))
+    with Image.open(out2) as decoded:
+        assert decoded.convert("RGBA").getpixel((0, 0)) == (200, 100, 50, 0)
+
+
+def test_cleanup_phase_stops_when_cancel_requested_mid_cleanup(tmp_path):
+    import mediaslim.engine as eng
+    from mediaslim.tools import ToolSet
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    root = tmp_path / "A"
+    root.mkdir()
+    job, item, _ = _seed_committed_item(store, fs, root)
+    store.set_cancel(job["id"], True)
+    eng._cleanup_phase(store, fs, ToolSet(), store.get_job(job["id"]))
+    after = store.get_item(item["id"])
+    assert after["state"] == "COMMITTED"
+    assert (root / "photo.jpg").exists()

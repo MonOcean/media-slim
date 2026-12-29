@@ -118,7 +118,7 @@ def test_comparison_key_normalization():
         "\\\\SERVER\\Share"
     ).casefold()
     # The UNC prefix is restored only for backslash UNC input (C# rule).
-    assert comparison_key("//SERVER/Share") == "/SERVER/Share"
+    assert comparison_key("//SERVER/Share") == "//SERVER/Share"
     assert comparison_key("") == ""
     assert comparison_key("   ") == ""
     assert comparison_key(None) == ""
@@ -461,3 +461,15 @@ def test_trash_cleanup_mode_copy_and_button():
     assert "不会立即释放" in cleanup_mode_description(CleanupMode.TRASH)
     assert start_button_text(CleanupMode.TRASH) == "开始转换并移入回收站"
     assert may_schedule_cleanup(FileState.COMMITTED, CleanupMode.TRASH) is True
+
+
+def test_unc_same_name_video_and_trash_root_rules():
+    from mediaslim.core.path_policy import get_output_paths, get_trash_root
+    src = r"\\NAS\photos\clip.mp4"
+    out = get_output_paths(src, MediaMode.VIDEO)
+    assert out.final_output_path == "//NAS/photos/clip.mp4"
+    assert paths_equal(out.final_output_path, src) is True
+    assert out.backup_path is not None and out.is_same_name_video is True
+    assert get_trash_root(r"\\NAS\photos") is None
+    assert get_trash_root(r"\\NAS\photos\A") == "//NAS/photos/A-trash"
+    assert get_trash_root(r"/media/A") == "/media/A-trash"

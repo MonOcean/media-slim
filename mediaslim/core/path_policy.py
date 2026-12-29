@@ -90,11 +90,13 @@ def comparison_key(path: str | None) -> str:
     if path is None or path.strip() == "":
         return ""
     p = path.replace("\\", "/")
+    # Keep "//" prefix semantics for UNC paths regardless of input separator style.
+    unc_prefix = "//" if p.startswith("//") and not p.startswith("///") else ""
+    if unc_prefix:
+        p = p[2:]
     while "//" in p:
         p = p.replace("//", "/")
-    # Keep "//" prefix semantics for UNC paths.
-    if path.startswith("\\\\") and not p.startswith("//"):
-        p = "/" + p
+    p = unc_prefix + p
     if len(p) > 1:
         is_drive_root = (
             len(p) == 3 and p[0].isalpha() and p[1] == ":" and p[2] == "/"
@@ -206,10 +208,14 @@ def get_output_paths(original_path: str, mode: MediaMode) -> OutputPaths:
 
 
 def get_trash_root(root_path: str) -> str | None:
-    """Return the sibling ``<root>-trash`` directory, or None for a filesystem root."""
+    """Return the sibling ``<root>-trash`` directory, or None for an unsafe root."""
     key = comparison_key(root_path)
     if not key:
         return None
+    if key.startswith("//"):
+        parts = [part for part in key[2:].split("/") if part]
+        if len(parts) <= 2:
+            return None  # UNC share root: a sibling would be outside the share
     parent, name = split_parent(key)
     if not name:
         return None

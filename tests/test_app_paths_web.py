@@ -164,33 +164,79 @@ def test_web_ui_contains_new_presets_and_trash_option_and_trash_labels(tmp_path)
     assert d["items"][0]["state_label"] == "已移入回收站"
 
 
-def test_windows_folder_picker_runs_powershell_without_console(monkeypatch):
+def test_windows_folder_picker_prefers_tkinter_and_hides_console(monkeypatch):
+    import base64
     import types
     import mediaslim.web.server as server
-    calls = {}
+    calls = []
 
     def fake_run(args, **kwargs):
-        calls["args"] = args
-        calls["kwargs"] = kwargs
-        import base64
+        calls.append((args, kwargs))
+        encoded = base64.b64encode("C:\\Pics 中文".encode("utf-8"))
+        return types.SimpleNamespace(returncode=0, stdout=encoded + b"\r\n", stderr=b"")
+
+    monkeypatch.setattr(server.sys, "platform", "win32")
+    monkeypatch.setattr(server.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    assert server._pick_folder() == "C:\\Pics 中文"
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args[0] == server.sys.executable and "-c" in args
+    assert "askdirectory" in args[2] and "topmost" in args[2]
+    assert "creationflags" in kwargs
+    assert "-WindowStyle" not in args and "-NonInteractive" not in args
+
+
+def test_windows_folder_picker_falls_back_to_powershell(monkeypatch):
+    import base64
+    import types
+    import mediaslim.web.server as server
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append((args, kwargs))
+        if args[0] == server.sys.executable:
+            return types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"no tkinter")
         encoded = base64.b64encode("C:\\Pics".encode("utf-8"))
         return types.SimpleNamespace(returncode=0, stdout=encoded + b"\r\n", stderr=b"")
 
     monkeypatch.setattr(server.sys, "platform", "win32")
+    monkeypatch.setattr(server.sys, "frozen", False, raising=False)
     monkeypatch.setattr(server.subprocess, "run", fake_run)
     assert server._pick_folder() == "C:\\Pics"
-    assert "creationflags" in calls["kwargs"]
-    assert "-NonInteractive" not in calls["args"]
-    assert "-WindowStyle" not in calls["args"]
-    script = calls["args"][-1]
-    assert "ShowDialog" in script and "TopMost" in script
-    assert "ToBase64String" in script
-    assert "Console]::OutputEncoding" not in script
-    assert "$ErrorActionPreference='Stop'" in script
+    assert len(calls) == 2
+    ps_args, ps_kwargs = calls[1]
+    assert "powershell.exe" in ps_args[0]
+    assert "ToBase64String" in ps_args[-1] and "ShowDialog" in ps_args[-1]
+    assert "-NonInteractive" not in ps_args and "-WindowStyle" not in ps_args
+    assert "creationflags" in ps_kwargs
+
+
+def test_windows_folder_picker_cancel_returns_none(monkeypatch):
+    import types
+    import mediaslim.web.server as server
+    calls = []
+
+    def fake_run(args, **kwargs):
+        calls.append(args)
+        return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+    monkeypatch.setattr(server.sys, "platform", "win32")
+    monkeypatch.setattr(server.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    assert server._pick_folder() is None
+    assert len(calls) == 1
+
+
+def test_windows_folder_picker_surfaces_failure(monkeypatch):
+    import types
+    import mediaslim.web.server as server
 
     def failing_run(args, **kwargs):
         return types.SimpleNamespace(returncode=1, stdout=b"", stderr=b"dialog failed")
 
+    monkeypatch.setattr(server.sys, "platform", "win32")
+    monkeypatch.setattr(server.sys, "frozen", True, raising=False)
     monkeypatch.setattr(server.subprocess, "run", failing_run)
     try:
         server._pick_folder()

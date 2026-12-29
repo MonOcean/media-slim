@@ -441,9 +441,6 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both") -> Extr
                     if cur and cur.get("feature_state") == "ok":
                         summary.unchanged += 1
                         continue
-                    if cur:
-                        summary.unchanged += 1
-                        continue
                     if store.active_at_path(full) is not None:
                         summary.changed += 1
                     store.supersede_path(full)

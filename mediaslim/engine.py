@@ -30,7 +30,7 @@ from .core.quality import (
     preset_baseline, video_lossless_skip_reason,
 )
 from .core.state_machine import determine_terminal
-from .filelock import acquire_job_lock
+from .filelock import JobLockError, acquire_job_lock
 from .probe import probe_root, result_to_dict
 from .scanner import scan_tree
 from .store import JobStore, utcnow
@@ -126,17 +126,17 @@ def _parallel(functions: Sequence[Callable[[], Any]]) -> list[Any]:
 def _image_encode_args(tools: ToolSet, source: str, temp: str, kind: str,
                        preset: str, effective: int) -> list[str]:
     if is_lossless_preset(preset) and str(kind or "").upper() != "JPEG":
-        return [tools.cwebp, "-quiet", "-lossless", "-z", "9", "-metadata", "all", "-mt",
-                source, "-o", temp]
+        return [tools.cwebp, "-quiet", "-lossless", "-z", "9", "-exact", "-metadata", "all",
+                "-mt", source, "-o", temp]
     method = "6" if is_lossless_preset(preset) else "4"
     return [tools.cwebp, "-quiet", "-q", str(effective), "-m", method, "-metadata", "all",
             "-mt", source, "-o", temp]
 
 
 def _normalized_pixels_for_compare(im) -> Any:
-    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
-        return im.convert("RGBA")
-    return im.convert("RGB")
+    # Compare in RGBA so opaque-alpha sources that WebP stores without an alpha
+    # channel (or RGB sources promoted to RGBA) remain comparable.
+    return im.convert("RGBA")
 
 
 def _verify_lossless_webp_pixels(source: str, output: str) -> None:
@@ -894,9 +894,17 @@ def _cleanup_phase(store: JobStore, fs, tools: ToolSet, job: dict) -> None:
     if not todo:
         return
     store.update_job(job["id"], status="CLEANING")
+    job_id = job["id"]
+
+    def cleanup_one(it: dict) -> None:
+        current = store.get_job(job_id) or {}
+        if current.get("cancel_requested") or current.get("pause_requested"):
+            return
+        _cleanup_file(store, fs, job, it)
+
     # Cleanup is dominated by filesystem checks; a small pool is plenty.
     with ThreadPoolExecutor(max_workers=min(4, max(1, int(job["concurrency"])))) as pool:
-        list(pool.map(lambda it: _cleanup_file(store, fs, job, it), todo))
+        list(pool.map(cleanup_one, todo))
 
 
 def run_job(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
@@ -1027,7 +1035,8 @@ def run_jobs(store: JobStore, fs, tools: ToolSet, job_ids: list[str], parallel: 
             out = run_job(store, fs, tools, jid)
             return jid, {"jobId": jid, "status": out["status"], "counts": store.counts(jid)}
         except Exception as exc:
-            return jid, {"jobId": jid, "error": str(exc)}
+            return jid, {"jobId": jid, "error": str(exc),
+                         "lock_error": isinstance(exc, JobLockError)}
 
     if valid:
         with ThreadPoolExecutor(max_workers=max(1, min(16, int(parallel)))) as pool:

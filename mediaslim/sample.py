@@ -11,6 +11,7 @@ import os
 import random
 import re
 import shutil
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -29,7 +30,7 @@ from .engine import (
     _video_encode_args, baseline_for, normalize_mode, validate_options,
 )
 from .scanner import scan_tree
-from .tools import ToolSet, run_tool
+from .tools import ToolSet, run_tool, run_tool_bytes
 
 
 @dataclass
@@ -66,6 +67,7 @@ class SampleResult:
 
 
 _SAMPLE_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]*$")
+_SAMPLE_LOCK = threading.Lock()
 _BROWSER_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 
@@ -243,16 +245,27 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
         except Exception as exc:
             warnings.append(f"{candidate['relative_path']}：无法生成原图预览（{exc}）")
             continue
-        args = _image_encode_args(tools, original, converted_path, candidate["kind"], preset, effective)
-        r = run_tool(args, 600)
-        if r.returncode != 0 or not os.path.isfile(converted_path):
-            warnings.append(f"{candidate['relative_path']}：cwebp 试样失败 "
-                            + (r.stderr or r.stdout or "").strip()[:160])
+        args = _image_encode_args(tools, original, "-", candidate["kind"], preset, effective)
+        r = run_tool_bytes(args, 600)
+        if r.returncode != 0 or not r.stdout:
+            err = (r.stderr or b"").decode("utf-8", "replace").strip()[:160]
+            warnings.append(f"{candidate['relative_path']}：cwebp 试样失败 {err}")
             try:
                 if os.path.exists(original_path):
                     os.unlink(original_path)
                 if os.path.exists(converted_path):
                     os.unlink(converted_path)
+            except OSError:
+                pass
+            continue
+        try:
+            with open(converted_path, "wb") as f:
+                f.write(r.stdout)
+        except OSError as exc:
+            warnings.append(f"{candidate['relative_path']}：无法写入试样文件（{exc}）")
+            try:
+                if os.path.exists(original_path):
+                    os.unlink(original_path)
             except OSError:
                 pass
             continue
@@ -395,7 +408,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
         original_path=original,
         original_preview="video-original.mp4",
         converted_preview="video-converted.mp4",
-        source_size=int(chosen["source_size"]) or os.path.getsize(original),
+        source_size=os.path.getsize(original_clip),
         output_size=os.path.getsize(converted_clip),
         effective=effective,
         source_tier=assessment.tier.value,
@@ -412,6 +425,15 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
 def create_sample(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
                   preset: str = DEFAULT_PRESET, baseline: int | None = None,
                   adaptive: bool = True) -> SampleResult:
+    # Serialize cache cleanup + creation so concurrent requests cannot delete each
+    # other's active sample directory.
+    with _SAMPLE_LOCK:
+        return _create_sample_locked(paths, fs, tools, root, mode, preset, baseline, adaptive)
+
+
+def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
+                          preset: str = DEFAULT_PRESET, baseline: int | None = None,
+                          adaptive: bool = True) -> SampleResult:
     mode = normalize_mode(mode)
     baseline_value = baseline_for(mode, preset, baseline)
     validate_options(mode, preset, baseline_value, 1)

@@ -18,6 +18,8 @@ dev = ["pytest>=7"]
 
 [project.scripts]
 mediaslim = "mediaslim.cli:main"
+
+[project.gui-scripts]
 mediaslim-gui = "mediaslim.gui:main"
 
 [tool.setuptools.packages.find]

@@ -57,8 +57,9 @@ def test_api_pick_folder_uses_window_dialog_with_pywebview6_enum():
         FOLDER = 20
 
     class Window:
-        def create_file_dialog(self, dialog_type):
+        def create_file_dialog(self, dialog_type, directory=""):
             calls["dialog_type"] = dialog_type
+            calls["directory"] = directory
             return ("C:\\Photos",)
 
     fake = types.SimpleNamespace(FileDialog=FileDialog)
@@ -66,6 +67,7 @@ def test_api_pick_folder_uses_window_dialog_with_pywebview6_enum():
     api.set_window(Window())
     assert api.pick_folder() == "C:\\Photos"
     assert calls["dialog_type"] == 20
+    assert calls["directory"]
     # No window / missing dialog API must fail soft instead of raising.
     assert gui._Api(fake).pick_folder() is None
 

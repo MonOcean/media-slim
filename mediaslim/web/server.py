@@ -208,24 +208,106 @@ class Runtime:
 
             def batch() -> None:
                 try:
-                    run_jobs(self.store, self.fs, self.tools, valid, parallel)
+                    results = run_jobs(self.store, self.fs, self.tools, valid, parallel)
+                    for res in results or []:
+                        if not res.get("error"):
+                            continue
+                        jid = str(res.get("jobId") or "")
+                        job = self.store.get_job(jid) if jid else None
+                        if not job or job["status"] not in ("RUNNING", "CLEANING"):
+                            continue
+                        if res.get("lock_error"):
+                            self.store.update_job(jid, status="READY",
+                                                  error_message=str(res["error"]))
+                        else:
+                            self.store.update_job(
+                                jid, status="FAILED", finished_at=utcnow(),
+                                error_message=f"批量运行失败：{res['error']}",
+                            )
                 except Exception as exc:
                     for jid in valid:
                         j = self.store.get_job(jid)
-                        if j and j["status"] == "RUNNING":
+                        if j and j["status"] in ("RUNNING", "CLEANING"):
                             self.store.update_job(jid, status="FAILED", finished_at=utcnow(),
                                                   error_message=f"批量运行失败：{exc}")
                 finally:
+                    current = threading.current_thread()
                     with self.lock:
+                        for jid in valid:
+                            if self.active.get(jid) is current:
+                                self.active.pop(jid, None)
                         try:
-                            self.batch_threads.remove(threading.current_thread())
+                            self.batch_threads.remove(current)
                         except ValueError:
                             pass
 
             t = threading.Thread(target=batch, daemon=True, name="mediaslim-batch")
             self.batch_threads.append(t)
+            for jid in valid:
+                self.active[jid] = t
             t.start()
         return valid
+
+
+_TK_FOLDER_SCRIPT = (
+    "import base64, sys\n"
+    "import tkinter as tk\n"
+    "from tkinter import filedialog\n"
+    "root = tk.Tk()\n"
+    "root.withdraw()\n"
+    "try:\n"
+    "    root.attributes('-topmost', True)\n"
+    "except Exception:\n"
+    "    pass\n"
+    "root.update()\n"
+    "path = filedialog.askdirectory(parent=root, title='选择目录', mustexist=True)\n"
+    "root.destroy()\n"
+    "if path:\n"
+    "    sys.stdout.write(base64.b64encode(path.encode('utf-8')).decode('ascii'))\n"
+)
+
+
+def _decode_picker_output(data: bytes | None) -> str | None:
+    encoded = (data or b"").decode("ascii", "ignore").strip()
+    if not encoded:
+        return None
+    try:
+        return base64.b64decode(encoded).decode("utf-8", "replace").strip() or None
+    except Exception as exc:
+        raise RuntimeError(f"无法解析文件夹选择结果：{exc}") from exc
+
+
+def _pick_folder_windows_tkinter() -> str | None:
+    r = subprocess.run(
+        [sys.executable, "-c", _TK_FOLDER_SCRIPT],
+        capture_output=True, timeout=900,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
+        raise RuntimeError(msg[:400] or "Tkinter 文件夹选择器不可用")
+    return _decode_picker_output(r.stdout)
+
+
+def _pick_folder_windows_powershell() -> str | None:
+    script = (
+        "$ErrorActionPreference='Stop'; "
+        "Add-Type -AssemblyName System.Windows.Forms; "
+        "$d=New-Object System.Windows.Forms.FolderBrowserDialog; "
+        "$d.Description='选择目录'; "
+        "$d.ShowNewFolderButton=$true; "
+        "if($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK){ "
+        "[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($d.SelectedPath)) }"
+    )
+    r = subprocess.run(
+        ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
+        capture_output=True, timeout=900,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
+        raise RuntimeError(msg[:400] or "无法打开文件夹选择器")
+    return _decode_picker_output(r.stdout)
 
 
 def _pick_folder() -> str | None:
@@ -233,40 +315,21 @@ def _pick_folder() -> str | None:
         script = 'POSIX path of (choose folder with prompt "选择要处理的目录")'
         r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=900)
         if r.returncode != 0:
-            raise RuntimeError((r.stderr or r.stdout or "无法打开文件夹选择器").strip()[:400])
-        p = (r.stdout or "").strip()
-        return p.rstrip("/") or None
-    if sys.platform == "win32":
-        script = (
-            "$ErrorActionPreference='Stop'; "
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$owner=New-Object System.Windows.Forms.Form; "
-            "$owner.TopMost=$true; $owner.ShowInTaskbar=$false; $owner.StartPosition='Manual'; "
-            "$owner.Location=New-Object System.Drawing.Point(-32000,-32000); "
-            "$owner.Size=New-Object System.Drawing.Size(1,1); $owner.Show(); "
-            "$d=New-Object System.Windows.Forms.FolderBrowserDialog; "
-            "$d.Description='选择目录'; "
-            "try { if($d.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK){ "
-            "[Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($d.SelectedPath)) } } "
-            "finally { $owner.Close(); $owner.Dispose() }"
-        )
-        # CREATE_NO_WINDOW hides the console without disabling WinForms dialogs.
-        r = subprocess.run(
-            ["powershell.exe", "-NoProfile", "-STA", "-Command", script],
-            capture_output=True, timeout=900,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if r.returncode != 0:
-            msg = (r.stderr or r.stdout or b"").decode("utf-8", "replace").strip()
+            msg = (r.stderr or r.stdout or "").strip()
+            if "-128" in msg or "User canceled" in msg:
+                return None
             raise RuntimeError(msg[:400] or "无法打开文件夹选择器")
-        encoded = (r.stdout or b"").decode("ascii", "ignore").strip()
-        if not encoded:
+        p = (r.stdout or "").strip()
+        if not p:
             return None
-        try:
-            p = base64.b64decode(encoded).decode("utf-8", "replace").strip()
-        except Exception as exc:
-            raise RuntimeError(f"无法解析文件夹选择结果：{exc}") from exc
-        return p or None
+        return p.rstrip("/") or "/"
+    if sys.platform == "win32":
+        if not getattr(sys, "frozen", False):
+            try:
+                return _pick_folder_windows_tkinter()
+            except Exception:
+                pass
+        return _pick_folder_windows_powershell()
     if shutil.which("zenity"):
         r = subprocess.run(["zenity", "--file-selection", "--directory", "--title=选择要处理的目录"],
                            capture_output=True, text=True, timeout=900)
@@ -412,11 +475,12 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
         job = r.store.get_job(job_id)
         if job is None:
             return jsonify({"error": "任务不存在"}), 404
-        if job["status"] in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
-            return jsonify(r.detail(job_id))
         with r.lock:
+            current = r.store.get_job(job_id) or job
+            if current["status"] in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
+                return jsonify(r.detail(job_id))
             t = r.active.get(job_id)
-            if t is not None and t.is_alive():
+            if (t is not None and t.is_alive()) or current["status"] in ("RUNNING", "CLEANING"):
                 r.store.set_cancel(job_id, True)
             else:
                 r.store.update_job(job_id, status="CANCELLED", finished_at=utcnow())

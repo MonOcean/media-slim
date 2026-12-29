@@ -260,3 +260,40 @@ def test_trash_cleanup_journal_missing_both_target_and_trash_fails_verification(
     assert it["state"] == "FAILED"
     assert it["error_code"] == ErrorCodes.CLEANUP_VERIFICATION_FAILED
     assert store.get_journals() == []
+
+
+def test_recovery_skips_job_whose_lock_is_held(tmp_path):
+    from mediaslim.filelock import acquire_job_lock
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "a.jpg"
+    final = tmp_path / "a.webp"
+    final.write_bytes(b"output")
+    item = _add_item(store, job, original, final, state="CLEANING")
+    store.save_journal(item["id"], "cleanup", "F8_INTENT", 100, 1, 6, "d",
+                       {"cleanup_target_path": str(original), "final_output_path": str(final)})
+    store.update_job(job["id"], status="RUNNING")
+    with acquire_job_lock(store.db_path, job["id"]):
+        messages = recover_incomplete(store, fs)
+    assert any("跳过" in m for m in messages)
+    assert store.get_item(item["id"])["state"] == "CLEANING"
+    assert store.get_item(item["id"])["released_bytes"] == 0
+    assert len(store.get_journals()) == 1
+    assert store.get_job(job["id"])["status"] == "RUNNING"
+
+
+def test_recovery_resets_cleanup_pending_to_committed(tmp_path):
+    store, job = _setup(tmp_path)
+    fs = create_filesystem()
+    original = tmp_path / "a.jpg"
+    original.write_bytes(b"source")
+    final = tmp_path / "a.webp"
+    final.write_bytes(b"output")
+    _add_item(store, job, original, final, state="CLEANUP_PENDING")
+    store.update_job(job["id"], status="CLEANING")
+    messages = recover_incomplete(store, fs)
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "COMMITTED"
+    assert original.exists()
+    assert store.get_job(job["id"])["status"] == "PAUSED"
+    assert any("暂停" in m for m in messages)

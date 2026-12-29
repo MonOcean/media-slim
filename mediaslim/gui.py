@@ -65,7 +65,7 @@ class _Api:
         dialog_type = getattr(dialog_enum, "FOLDER", None) if dialog_enum is not None else None
         if dialog_type is None:
             dialog_type = getattr(self._webview, "FOLDER_DIALOG", 20)
-        result = window.create_file_dialog(dialog_type)
+        result = window.create_file_dialog(dialog_type, directory=os.path.expanduser("~"))
         if not result:
             return None
         if isinstance(result, (list, tuple)):

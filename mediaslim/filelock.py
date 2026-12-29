@@ -25,15 +25,15 @@ class ExclusiveFileLock:
             if sys.platform == "win32":
                 import msvcrt
                 os.lseek(fd, 0, os.SEEK_SET)
-                try:
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                except OSError:
-                    os.close(fd)
-                    raise
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
                 import fcntl
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
             raise JobLockError(f"另一个 worker 正在使用该锁：{self.path}") from exc
         self._fd = fd
         try:

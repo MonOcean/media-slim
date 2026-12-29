@@ -27,6 +27,8 @@
     sample: null,
     sampleParams: null,
     sampleLoading: false,
+    prepareSeq: 0,
+    sampleSeq: 0,
   };
 
   let initialPreflightHTML = "";
@@ -258,11 +260,13 @@
   }
 
   function invalidatePrepared() {
+    S.prepareSeq += 1;
     if (S.newDetail) {
       S.newDetail = null;
       renderPreflight();
     }
     if (S.sample || S.sampleLoading) {
+      S.sampleSeq += 1;
       S.sample = null;
       S.sampleParams = null;
       S.sampleLoading = false;
@@ -287,19 +291,23 @@
     const cfg = collectConfig();
     if (!cfg.root_path) { toast("请先选择或输入一个目录"); $("#rootPath").focus(); return; }
     S.busy = true;
+    const seq = S.prepareSeq;
     const btn = $("#prepareBtn");
     btn.disabled = true;
     btn.innerHTML = "<span class=\"spin\"></span>正在扫描与预检…";
     try {
       const d = await postJSON("/api/prepare", cfg);
+      if (seq !== S.prepareSeq) return;  // form changed while scanning; discard stale result
       S.newDetail = d;
       renderPreflight();
       await refreshJobs();
       if (window.innerWidth < 930) $("#preflightPanel").scrollIntoView({ behavior: "smooth", block: "nearest" });
     } catch (err) {
-      S.newDetail = null;
-      renderPreflight();
-      toast(err.message);
+      if (seq === S.prepareSeq) {
+        S.newDetail = null;
+        renderPreflight();
+        toast(err.message);
+      }
     } finally {
       S.busy = false;
       updatePrepareButton();
@@ -348,6 +356,7 @@
     html += "<div class=\"stat-strip\">";
     html += "<div class=\"mini-stat\"><b>" + candidates + "</b><span>可转换</span></div>";
     html += "<div class=\"mini-stat\"><b>" + skipped + "</b><span>已跳过</span></div>";
+    html += "<div class=\"mini-stat\"><b>" + fmtBytes(pf.source_bytes || 0) + "</b><span>原档大小</span></div>";
     html += "<div class=\"mini-stat\"><b>" + fmtBytes(save) + "</b><span>预计可省</span></div>";
     html += "</div>";
     html += "<p class=\"hint\">清理：" + esc(pf.cleanup_name || j.cleanup_label || "") + "</p>";
@@ -428,6 +437,7 @@
     if (!root) { toast("请先选择或输入一个目录"); $("#rootPath").focus(); return; }
     const p = S.sampleParams || readSampleParamsFromForm();
     S.sampleParams = p;
+    const seq = ++S.sampleSeq;
     S.sampleLoading = true;
     renderSample();
     try {
@@ -438,12 +448,15 @@
         baseline: Number(p.baseline),
         adaptive: !!p.adaptive,
       });
+      if (seq !== S.sampleSeq) return;
       S.sample = r;
     } catch (err) {
-      toast(err.message);
+      if (seq === S.sampleSeq) toast(err.message);
     } finally {
-      S.sampleLoading = false;
-      renderSample();
+      if (seq === S.sampleSeq) {
+        S.sampleLoading = false;
+        renderSample();
+      }
     }
   }
 
@@ -673,8 +686,13 @@
   }
 
   async function runReadyJobs() {
-    const ids = S.jobs.filter((j) => j.status === "READY" || j.status === "PAUSED").map((j) => j.id);
+    const candidates = S.jobs.filter((j) => j.status === "READY" || j.status === "PAUSED");
+    const ids = candidates.map((j) => j.id);
     if (!ids.length) { toast("没有待开始或已暂停的任务"); return; }
+    if (candidates.some((j) => j.cleanup !== "keep")
+        && !window.confirm("所选任务包含清理原档或移入回收站的策略，继续运行？")) {
+      return;
+    }
     const btn = $("#runReadyJobs");
     if (btn.disabled) return;
     btn.disabled = true;
@@ -688,6 +706,12 @@
       if (r.jobIds.length) await selectJob(r.jobIds[0]);
     } catch (err) { toast(err.message); }
     finally { btn.disabled = false; btn.textContent = old; }
+  }
+
+  function startButtonLabel(cleanup, verb) {
+    if (cleanup === "keep") return verb + "转换（保留源文件）";
+    if (cleanup === "trash") return verb + "转换并移入回收站";
+    return verb + "转换并清理";
   }
 
   function runCardHTML(d) {
@@ -715,7 +739,8 @@
       html += '<button class="btn danger sm" type="button" data-action="cancel" data-job-id="' + esc(j.id) + '">取消</button>';
     }
     if (canResume) {
-      html += '<button class="btn primary sm" type="button" data-action="' + (status === "READY" ? "start" : "resume") + '" data-job-id="' + esc(j.id) + '">' + (status === "READY" ? "开始" : "继续") + '</button>';
+      const verb = status === "READY" ? "开始" : "继续";
+      html += '<button class="btn primary sm" type="button" data-action="' + (status === "READY" ? "start" : "resume") + '" data-job-id="' + esc(j.id) + '">' + esc(startButtonLabel(j.cleanup, verb)) + '</button>';
     }
     html += '<span class="spacer"></span><button class="btn quiet sm" type="button" data-action="new-task">＋ 新建任务</button>';
     html += '</div>';

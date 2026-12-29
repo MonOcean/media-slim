@@ -10,6 +10,7 @@ import os
 
 from .core import path_policy
 from .core.models import ErrorCodes, FileState
+from .filelock import JobLockError, acquire_job_lock
 from .store import JobStore, utcnow
 
 
@@ -143,68 +144,95 @@ def recover_incomplete(store: JobStore, fs) -> list[str]:
             store.clear_journal(journal["item_id"])
             continue
         try:
-            payload = json.loads(journal.get("payload_json") or "{}")
-        except json.JSONDecodeError:
-            payload = {}
+            lock = acquire_job_lock(store.db_path, item["job_id"]).acquire()
+        except JobLockError:
+            messages.append(f"任务 {item['job_id']} 正被其他进程运行，跳过 journal 恢复对账")
+            continue
         try:
-            if journal["op"] == "commit":
-                messages.append(_recover_commit(store, fs, item, journal, payload))
-            elif journal["op"] == "cleanup":
-                messages.append(_recover_cleanup(store, fs, item, journal, payload))
-        except Exception as exc:
-            # Keep the intent when reconciliation itself raised; clearing it here would
-            # erase the only durable evidence for the next recovery attempt.
-            messages.append(f"任务 {item['job_id']} 恢复异常：{exc}")
-        else:
-            store.clear_journal(journal["item_id"])
+            try:
+                payload = json.loads(journal.get("payload_json") or "{}")
+            except json.JSONDecodeError:
+                payload = {}
+            try:
+                if journal["op"] == "commit":
+                    messages.append(_recover_commit(store, fs, item, journal, payload))
+                elif journal["op"] == "cleanup":
+                    messages.append(_recover_cleanup(store, fs, item, journal, payload))
+            except Exception as exc:
+                # Keep the intent when reconciliation itself raised; clearing it here would
+                # erase the only durable evidence for the next recovery attempt.
+                messages.append(f"任务 {item['job_id']} 恢复异常：{exc}")
+            else:
+                store.clear_journal(journal["item_id"])
+        finally:
+            lock.release()
 
     # Jobs without an active worker but stuck in a non-terminal "running" state.
     for job in store.list_jobs(1000):
         if job["status"] not in ("RUNNING", "CLEANING"):
             continue
-        for it in store.get_items(job["id"]):
-            try:
-                state = FileState(it["state"])
-            except ValueError:
-                continue
-            if state in (FileState.ENCODING, FileState.VERIFYING):
-                _remove_app_temps(fs, os.path.dirname(it["original_path"]))
-                store.update_item(it["id"], state=FileState.QUEUED.value, error_code=None, error_message=None)
-            elif state == FileState.COMMITTING:
-                store.update_item(it["id"], state=FileState.FAILED.value, error_code=ErrorCodes.COMMIT_UNKNOWN,
-                                  error_message="崩溃恢复：提交状态不明确，未自动清理")
-            elif state == FileState.CLEANING:
-                target = it["cleanup_target_path"]
-                try:
-                    if fs.exists(target):
-                        store.update_item(it["id"], state=FileState.COMMITTED.value,
-                                          error_code=None, error_message=None)
-                    elif str(job.get("cleanup") or "").strip().lower() == "trash":
-                        trash_dest = None
-                        try:
-                            rel = path_policy.trash_relative_path(job["root_path"], target)
-                            trash_dest = fs.normalize(
-                                path_policy.get_trash_destination(job["root_path"], rel)
-                            )
-                        except ValueError:
-                            trash_dest = None
-                        if trash_dest and fs.exists(trash_dest) and fs.exists(it["final_output_path"]):
-                            store.update_item(it["id"], state=FileState.CLEANED.value,
-                                              released_bytes=0, trash_path=trash_dest,
-                                              error_code=None, error_message=None)
-                        else:
-                            store.update_item(
-                                it["id"], state=FileState.CLEANUP_FAILED.value,
-                                error_code=ErrorCodes.CLEANUP_VERIFICATION_FAILED,
-                                error_message="崩溃恢复：回收站目标缺失，未自动移动源文件",
-                            )
-                    elif fs.exists(it["final_output_path"]):
-                        store.update_item(it["id"], state=FileState.CLEANED.value,
-                                          released_bytes=int(it["source_size"]),
-                                          error_code=None, error_message=None)
-                except OSError:
-                    pass
-        store.update_job(job["id"], status="PAUSED", finished_at=None,
-                         error_message="上次运行中断，已恢复安全状态；可在历史任务中继续")
-        messages.append(f"任务 {job['id']} 上次运行中断，已转为暂停；未自动开始新的清理")
+        try:
+            lock = acquire_job_lock(store.db_path, job["id"]).acquire()
+        except JobLockError:
+            continue
+        try:
+            _recover_stuck_job(store, fs, job, messages)
+        finally:
+            lock.release()
     return messages
+
+
+def _recover_stuck_job(store: JobStore, fs, job: dict, messages: list[str]) -> None:
+    for it in store.get_items(job["id"]):
+        try:
+            state = FileState(it["state"])
+        except ValueError:
+            continue
+        if state in (FileState.ENCODING, FileState.VERIFYING):
+            _remove_app_temps(fs, os.path.dirname(it["original_path"]))
+            store.update_item(it["id"], state=FileState.QUEUED.value, error_code=None, error_message=None)
+        elif state == FileState.COMMITTING:
+            store.update_item(it["id"], state=FileState.FAILED.value, error_code=ErrorCodes.COMMIT_UNKNOWN,
+                              error_message="崩溃恢复：提交状态不明确，未自动清理")
+        elif state == FileState.CLEANUP_PENDING:
+            store.update_item(it["id"], state=FileState.COMMITTED.value,
+                              error_code=None, error_message=None)
+        elif state == FileState.CLEANING:
+            target = it["cleanup_target_path"]
+            try:
+                if fs.exists(target):
+                    store.update_item(it["id"], state=FileState.COMMITTED.value,
+                                      error_code=None, error_message=None)
+                elif str(job.get("cleanup") or "").strip().lower() == "trash":
+                    trash_dest = None
+                    try:
+                        rel = path_policy.trash_relative_path(job["root_path"], target)
+                        trash_dest = fs.normalize(
+                            path_policy.get_trash_destination(job["root_path"], rel)
+                        )
+                    except ValueError:
+                        trash_dest = None
+                    dest_ok = False
+                    if trash_dest and fs.exists(trash_dest):
+                        dest_entry = fs.entry(trash_dest)
+                        dest_ok = (not dest_entry.is_dir
+                                   and dest_entry.size == int(it["source_size"]))
+                    if dest_ok and fs.exists(it["final_output_path"]):
+                        store.update_item(it["id"], state=FileState.CLEANED.value,
+                                          released_bytes=0, trash_path=trash_dest,
+                                          error_code=None, error_message=None)
+                    else:
+                        store.update_item(
+                            it["id"], state=FileState.CLEANUP_FAILED.value,
+                            error_code=ErrorCodes.CLEANUP_VERIFICATION_FAILED,
+                            error_message="崩溃恢复：回收站目标缺失或校验失败，未自动移动源文件",
+                        )
+                elif fs.exists(it["final_output_path"]):
+                    store.update_item(it["id"], state=FileState.CLEANED.value,
+                                      released_bytes=int(it["source_size"]),
+                                      error_code=None, error_message=None)
+            except OSError:
+                pass
+    store.update_job(job["id"], status="PAUSED", finished_at=None,
+                     error_message="上次运行中断，已恢复安全状态；可在历史任务中继续")
+    messages.append(f"任务 {job['id']} 上次运行中断，已转为暂停；未自动开始新的清理")

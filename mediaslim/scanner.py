@@ -34,7 +34,7 @@ def sniff_media(fs: Filesystem, path: str, name: str) -> tuple[MediaKind, MediaM
     """Identify media by magic bytes. Extension mismatches are rejected safely."""
     ext = os.path.splitext(name)[1].lower()
     try:
-        head = fs.read_head(path, 64)
+        head = fs.read_head(path, 200)
     except OSError:
         return None
     kind: MediaKind | None = None

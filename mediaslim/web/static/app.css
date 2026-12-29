@@ -248,7 +248,7 @@ h2 { margin: 0; letter-spacing: -0.035em; font-size: 25px; font-weight: 730; }
 .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #48a989; }
 
 .preflight-result { margin-top: 11px; }
-.stat-strip { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 16px 0; }
+.stat-strip { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin: 16px 0; }
 .mini-stat { padding: 10px 11px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-soft); }
 .mini-stat b { display: block; font-size: 20px; font-weight: 750; letter-spacing: -0.03em; }
 .mini-stat span { color: var(--faint); font-size: 10.5px; }

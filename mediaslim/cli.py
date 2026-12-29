@@ -277,6 +277,19 @@ def cmd_duplicates(args) -> int:
     return 0
 
 
+def cmd_version(args) -> int:
+    payload = {
+        "version": __version__,
+        "display_version": display_version(),
+        "quality_policy": "quality-policy-v2",
+    }
+    if getattr(args, "json", False):
+        _json(payload)
+    else:
+        print(f"MediaSlim Python {display_version()} (quality-policy-v2)")
+    return 0
+
+
 def cmd_ui(args) -> int:
     from .web.server import serve
     serve(resolve_data_paths(args.data_dir), open_browser=not args.no_browser, port=args.port or None)
@@ -294,7 +307,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     v = sub.add_parser("version", help="显示版本")
     v.add_argument("--json", action="store_true")
-    v.set_defaults(func=lambda a: (print(f"MediaSlim Python {display_version()} (quality-policy-v2)"), 0)[1])
+    v.set_defaults(func=cmd_version)
 
     sc = sub.add_parser("scan", help="只读扫描")
     sc.add_argument("root")
