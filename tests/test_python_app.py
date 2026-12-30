@@ -1259,6 +1259,43 @@ def test_video_metadata_unsupported_stream_tags_are_skipped_at_preflight(tmp_pat
     assert groups["VIDEO_METADATA_UNSUPPORTED"]["count"] == 3
 
 
+def test_video_preflight_estimate_context_and_bounds_from_probe(tmp_path, monkeypatch):
+    import mediaslim.engine as eng
+    from mediaslim.core.models import AudioStreamInfo, VideoProbe, VideoStreamInfo
+    store, _ = _store(tmp_path)
+    root = tmp_path / "src"
+    root.mkdir()
+    mp4_header = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
+    (root / "clip.mp4").write_bytes(mp4_header)
+
+    def fake_probe(tools, path):
+        return VideoProbe(
+            duration_seconds=100.0, total_bit_rate=1_500_000,
+            video_streams=[VideoStreamInfo(
+                codec_name="h264", width=1920, height=1080,
+                pixel_format="yuv420p", bit_depth=8,
+                average_frame_rate=30.0, real_frame_rate=30.0, bit_rate=1_000_000,
+            )],
+            audio_streams=[AudioStreamInfo(codec_name="aac", bit_rate=128_000)],
+        )
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", fake_probe)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, ToolSet(), str(root), mode="video", cleanup="after",
+                             preset="lossless", adaptive=True, extract=False, concurrency=1)
+    items = store.get_items(job["id"])
+    assert items[0]["state"] == "QUEUED"
+    extra = json.loads(items[0]["extra_json"])
+    estimate = extra["estimate"]
+    assert estimate["source_codec"] == "h264"
+    assert abs(estimate["bppf"] - 1_000_000 / (1920 * 1080 * 30)) < 1e-6
+    assert estimate["passthrough_bytes"] > 0
+    pf = json.loads(job["preflight_json"])
+    assert pf["estimated_output_bytes_low"] < pf["estimated_output_bytes"]
+    assert pf["estimated_output_bytes"] < pf["estimated_output_bytes_high"]
+    assert pf["estimated_peak_bytes"] == pf["source_bytes"] + pf["estimated_output_bytes_high"]
+
+
 def test_run_tool_progress_parses_progress_blocks_and_times_out():
     import sys
     import time

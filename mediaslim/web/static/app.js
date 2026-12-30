@@ -584,7 +584,16 @@
     const warnings = pf.warnings || [];
     const skipped = Number(pf.skipped_count || 0);
     const candidates = Number(pf.candidate_count || 0);
-    const save = Math.max(0, Number(pf.source_bytes || 0) - Number(pf.estimated_output_bytes || 0));
+    const sourceBytes = Number(pf.source_bytes || 0);
+    const outLow = Number(pf.estimated_output_bytes_low ?? pf.estimated_output_bytes ?? 0);
+    const outHigh = Number(pf.estimated_output_bytes_high ?? pf.estimated_output_bytes ?? 0);
+    const saveLow = sourceBytes - outHigh;
+    const saveHigh = sourceBytes - outLow;
+    let savingLabel;
+    if (sourceBytes <= 0) savingLabel = "—";
+    else if (saveHigh <= 0) savingLabel = "可能无节省";
+    else if (saveLow <= 0) savingLabel = "约 0–" + fmtBytes(saveHigh);
+    else savingLabel = fmtBytes(saveLow) + "–" + fmtBytes(saveHigh);
     let html = "<div class=\"card-head\" style=\"margin-bottom:10px\"><h2>预检结果</h2>";
     html += "<span class=\"pill " + (passed ? "good" : "bad") + "\">" + (passed ? "通过" : "阻断") + "</span></div>";
     html += "<p class=\"run-root\">" + esc(j.root_path) + "</p>";
@@ -592,7 +601,7 @@
     html += "<div class=\"mini-stat\"><b>" + candidates + "</b><span>可转换</span></div>";
     html += "<div class=\"mini-stat\"><b>" + skipped + "</b><span>已跳过</span></div>";
     html += "<div class=\"mini-stat\"><b>" + fmtBytes(pf.source_bytes || 0) + "</b><span>原档大小</span></div>";
-    html += "<div class=\"mini-stat\"><b>" + fmtBytes(save) + "</b><span>预计可省</span></div>";
+    html += "<div class=\"mini-stat\"><b>" + esc(savingLabel) + "</b><span>预计可省（估算）</span></div>";
     html += "</div>";
     const encoderLabel = pf.video_encoder === "hardware" ? "硬件加速" : "软件 x265";
     html += "<p class=\"hint\">清理：" + esc(pf.cleanup_name || j.cleanup_label || "") +
@@ -674,7 +683,8 @@
         (S.policyBusy ? " disabled" : "") + ">" + esc(pf.start_button_text || "开始转换") + " →</button></div>";
       html += "<p class=\"hint center\" style=\"margin-top:10px\">" + esc(startHint) + "</p>";
     }
-    html += "<p class=\"hint\" style=\"margin-top:10px\">可用 " + esc(fmtBytes(pf.available_free_bytes)) + " · 预计峰值 " + esc(fmtBytes(pf.estimated_peak_bytes)) + "</p>";
+    html += "<p class=\"hint\" style=\"margin-top:10px\">可用 " + esc(fmtBytes(pf.available_free_bytes)) + " · 预计峰值（保守上界） " + esc(fmtBytes(pf.estimated_peak_bytes)) + "</p>";
+    html += "<p class=\"hint\">预计可省与空间峰值为经验估算，实际以转换结果为准。</p>";
     return html;
   }
 

@@ -110,8 +110,24 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 图片方法：`lossless` 用 `libwebp -m 6`（无损图源用 `-lossless -z 9`），其他预设用 `-m 4`；不缩放、不锐化。视频源位深 > 8（HDR 或 10-bit SDR）输出 `yuv420p10le`，否则 8-bit；不缩放；`faststart`、`hvc1`。
 
-## 低收益
+## 预检空间估算（分段经验模型，未标定）
 
+`SpaceEstimator` 为预检提供粗略的输出体积区间（低/中/高），用于展示“预计可省”与磁盘峰值检查；不是转换承诺，常量位于 `mediaslim/core/quality.py`，后续需用真实样本标定。
+
+- 图片按格式与质量分段：
+  - JPEG 始终转有损 WebP：以源 JPEG 估算 quality（未知按 80）为基准，`ratio = 0.72 * 2^((目标quality - 源quality)/18)`，clamp 0.02–2.0；低质量源转到高 quality 时可能预测输出大于源。
+  - PNG/BMP/TIFF 且在 `lossless` 预设：无损 WebP 系数 PNG=0.72、TIFF=0.45、BMP=0.12。
+  - PNG/BMP/TIFF 其他预设：有损 WebP 以 q82 基准 PNG=0.25，按 `2^((quality-82)/18)` 缩放，TIFF 乘 0.9、BMP 乘 0.18。
+  - 区间：中值为点估计，低 = 0.70×、高 = 1.35×（clamp 后）。
+- 视频分段：
+  - 音频/字幕/封装等流复制部分不缩小：`passthrough_bytes` 优先按 `(total_bitrate - video_bitrate) / total_bitrate × source_size`（含音频与容器开销），否则按音频流码率×时长估算；输出 = passthrough + 视频输出。
+  - 目标视频 bppf 基准（CRF 18）= `0.075`，按 CRF 每 +6 码率约减半（`2^((18-CRF)/6)`）；源视频 bppf 按 `sqrt(source_bppf / reference_bppf)` 阻尼缩放，reference 为 H.264 0.08、HEVC 0.05、AV1 0.045、VP9 0.055、其他 0.09。存在分辨率/帧率/时长时用 `predicted_bppf × pixels × fps × duration / 8` 计算视频输出，否则用比例回退。
+  - 编码器修正：x265 preset 相对 medium：veryslow 0.92、slower 0.94、slow 0.97、medium 1.0、fast 1.08、faster 1.16、veryfast 1.24、superfast 1.32、ultrafast 1.42；硬件后端 NVENC 1.35、VideoToolbox 1.30；10-bit/HDR 源 1.10。视频比例 clamp 0.05–1.5。
+  - 区间：低 = 0.65×、高 = 1.50× 视频输出，passthrough 不变（点估计=passthrough+中值视频输出）。
+- 缺失估算上下文的旧数据回退到原固定比例公式（与旧任务报告兼容）。
+- 预检 JSON 提供 `estimated_output_bytes`（中值）、`estimated_output_bytes_low/high`；UI 显示节省区间，空间峰值与可用空间检查使用**保守高界**（`peak_bytes` 按 high 输出计算）。`SpaceEstimate.estimated_output_bytes` 仍为点估计以兼容旧字段。
+
+## 低收益
 - `saving = (sourceSize - outputSize) / sourceSize`
 - 每个任务可配置 `jobs.min_saving_ratio`，默认 `0.10`（10%，图片与视频相同）；CLI `--min-saving-percent`、API `min_saving_percent`、UI“最小节省 %”。
 - 要求 `sourceSize > outputSize` 且 `saving >= min_saving_ratio`；不达标 → `SKIPPED LOW_GAIN`（删临时输出、不提交、保留源）。

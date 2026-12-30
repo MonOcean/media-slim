@@ -597,8 +597,123 @@ def create_snapshot() -> QualityPolicySnapshot:
     )
 
 
+#: Segmented preflight space-estimate heuristics (uncalibrated community values).
+#: Source bitrate/quality is used only to choose a segment; the result is shown as a
+#: range and the disk-space peak uses the conservative high bound.
+SPACE_VIDEO_REFERENCE_BPPF = {
+    "h264": 0.08,
+    "hevc": 0.05,
+    "av1": 0.045,
+    "vp9": 0.055,
+}
+SPACE_VIDEO_DEFAULT_REFERENCE_BPPF = 0.09
+SPACE_VIDEO_BASE_BPPF_AT_CRF18 = 0.075
+SPACE_VIDEO_BPPF_EXPONENT = 0.5
+SPACE_VIDEO_PRESET_FACTORS = {
+    "veryslow": 0.92,
+    "slower": 0.94,
+    "slow": 0.97,
+    "medium": 1.0,
+    "fast": 1.08,
+    "faster": 1.16,
+    "veryfast": 1.24,
+    "superfast": 1.32,
+    "ultrafast": 1.42,
+}
+SPACE_VIDEO_HARDWARE_FACTORS = {"nvenc": 1.35, "videotoolbox": 1.30}
+SPACE_VIDEO_HIGH_BIT_DEPTH_FACTOR = 1.10
+SPACE_VIDEO_RATIO_MIN = 0.05
+SPACE_VIDEO_RATIO_MAX = 1.50
+SPACE_VIDEO_LOW_FACTOR = 0.65
+SPACE_VIDEO_HIGH_FACTOR = 1.50
+SPACE_IMAGE_JPEG_EQUAL_QUALITY_RATIO = 0.72
+SPACE_IMAGE_QUALITY_HALVING_STEP = 18.0
+SPACE_IMAGE_LOSSLESS_RATIOS = {"PNG": 0.72, "TIFF": 0.45, "BMP": 0.12}
+SPACE_IMAGE_LOSSY_BASE_PNG_RATIO = 0.25
+SPACE_IMAGE_LOSSY_KIND_FACTORS = {"PNG": 1.0, "TIFF": 0.9, "BMP": 0.18}
+SPACE_IMAGE_RATIO_MIN = 0.02
+SPACE_IMAGE_RATIO_MAX = 2.0
+SPACE_IMAGE_LOW_FACTOR = 0.70
+SPACE_IMAGE_HIGH_FACTOR = 1.35
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def _image_space_bounds(item: SpaceEstimateItem) -> tuple[int, int, int] | None:
+    source = max(0, int(item.source_bytes))
+    kind = str(item.source_kind or "").strip().upper()
+    if kind not in ("JPEG", "PNG", "TIFF", "BMP"):
+        return None
+    quality = int(item.effective_quality_or_crf)
+    if kind == "JPEG":
+        source_quality = int(item.jpeg_quality) if item.jpeg_quality is not None else 80
+        ratio = SPACE_IMAGE_JPEG_EQUAL_QUALITY_RATIO * (
+            2.0 ** ((quality - source_quality) / SPACE_IMAGE_QUALITY_HALVING_STEP)
+        )
+    elif is_lossless_preset(item.preset):
+        ratio = SPACE_IMAGE_LOSSLESS_RATIOS.get(kind, 0.72)
+    else:
+        base = SPACE_IMAGE_LOSSY_BASE_PNG_RATIO * (
+            2.0 ** ((quality - 82) / SPACE_IMAGE_QUALITY_HALVING_STEP)
+        )
+        ratio = base * SPACE_IMAGE_LOSSY_KIND_FACTORS.get(kind, 1.0)
+    ratio = _clamp(ratio, SPACE_IMAGE_RATIO_MIN, SPACE_IMAGE_RATIO_MAX)
+    point = int(math.ceil(source * ratio))
+    low = int(math.ceil(source * ratio * SPACE_IMAGE_LOW_FACTOR))
+    high = int(math.ceil(source * ratio * SPACE_IMAGE_HIGH_FACTOR))
+    return low, point, high
+
+
+def _video_space_bounds(item: SpaceEstimateItem) -> tuple[int, int, int] | None:
+    source = max(0, int(item.source_bytes))
+    if not (item.source_codec or item.bppf is not None or item.pixel_count > 0):
+        return None
+    crf = int(item.effective_quality_or_crf)
+    passthrough = max(0, min(source, int(item.passthrough_bytes or 0)))
+    video_bytes = source - passthrough
+    base_bppf = SPACE_VIDEO_BASE_BPPF_AT_CRF18 * (
+        2.0 ** ((18 - crf) / 6.0)
+    )
+    codec = str(item.source_codec or "").strip().lower()
+    reference = SPACE_VIDEO_REFERENCE_BPPF.get(
+        codec, SPACE_VIDEO_DEFAULT_REFERENCE_BPPF
+    )
+    bppf = item.bppf
+    if bppf is not None and float(bppf) > 0:
+        predicted_bppf = base_bppf * (
+            (float(bppf) / reference) ** SPACE_VIDEO_BPPF_EXPONENT
+        )
+        pixels = float(item.pixel_count or 0)
+        fps = float(item.fps or 0)
+        duration = float(item.duration_seconds or 0)
+        if pixels > 0 and fps > 0 and duration > 0 and video_bytes > 0:
+            predicted_video = predicted_bppf * pixels * fps * duration / 8.0
+            ratio = predicted_video / video_bytes
+        else:
+            ratio = predicted_bppf / float(bppf)
+    else:
+        ratio = base_bppf / reference
+    if not item.hardware_backend:
+        ratio *= SPACE_VIDEO_PRESET_FACTORS.get(
+            str(item.x265_preset or "").strip().lower(), 1.0
+        )
+    ratio *= SPACE_VIDEO_HARDWARE_FACTORS.get(
+        str(item.hardware_backend or "").strip().lower(), 1.0
+    )
+    if item.high_bit_depth:
+        ratio *= SPACE_VIDEO_HIGH_BIT_DEPTH_FACTOR
+    ratio = _clamp(ratio, SPACE_VIDEO_RATIO_MIN, SPACE_VIDEO_RATIO_MAX)
+    estimated_video = int(math.ceil(video_bytes * ratio))
+    point = passthrough + estimated_video
+    low = passthrough + int(math.ceil(estimated_video * SPACE_VIDEO_LOW_FACTOR))
+    high = passthrough + int(math.ceil(estimated_video * SPACE_VIDEO_HIGH_FACTOR))
+    return low, point, high
+
+
 class SpaceEstimator:
-    """Rough, explicitly-estimated output ratios for preflight space checks."""
+    """Segmented, explicitly-estimated output ranges for preflight space checks."""
 
     @staticmethod
     def estimated_output_ratio(mode: MediaMode, effective: int) -> float:
@@ -618,49 +733,69 @@ class SpaceEstimator:
         )
 
     @staticmethod
+    def item_output_bounds(item: SpaceEstimateItem) -> tuple[int, int, int]:
+        """Return (low, point, high) output bytes for one item."""
+        source = max(0, int(item.source_bytes))
+        if source <= 0:
+            return 0, 0, 0
+        mode = _coerce_mode(item.mode)
+        bounds = (
+            _image_space_bounds(item)
+            if mode is MediaMode.IMAGE
+            else _video_space_bounds(item)
+        )
+        if bounds is None:
+            point = SpaceEstimator.estimate_output_bytes(
+                mode, source, int(item.effective_quality_or_crf)
+            )
+            return point, point, point
+        return bounds
+
+    @staticmethod
     def estimate(
         items: Iterable[SpaceEstimateItem], cleanup_mode: CleanupMode
     ) -> SpaceEstimate:
         positive = [item for item in items if item.source_bytes > 0]
         source = sum(item.source_bytes for item in positive)
-        outputs = sum(
-            SpaceEstimator.estimate_output_bytes(
-                item.mode, item.source_bytes, item.effective_quality_or_crf
-            )
-            for item in positive
-        )
-        after_conversion_peak = source + outputs
+        bounds = [SpaceEstimator.item_output_bounds(item) for item in positive]
+        output_low = sum(bound[0] for bound in bounds)
+        output_point = sum(bound[1] for bound in bounds)
+        output_high = sum(bound[2] for bound in bounds)
+        after_conversion_peak = source + output_high
         mode = (
             cleanup_mode
             if isinstance(cleanup_mode, CleanupMode)
             else CleanupMode(cleanup_mode)
         )
         if mode is CleanupMode.KEEP_SOURCE:
-            peak = outputs
-            explanation = "keeps source files: estimated sum of all outputs"
+            peak = output_high
+            explanation = "keeps source files: conservative upper-bound sum of all outputs"
         elif mode is CleanupMode.ON_COMMIT:
             max_source = max((item.source_bytes for item in positive), default=0)
-            peak = min(after_conversion_peak, outputs + max_source)
+            peak = min(after_conversion_peak, output_high + max_source)
             explanation = (
-                "immediate cleanup: estimated outputs plus one worst-case in-flight "
-                "source (capped by the after-conversion peak)"
+                "immediate cleanup: conservative upper-bound outputs plus one worst-case "
+                "in-flight source (capped by the after-conversion peak)"
             )
         else:
             peak = after_conversion_peak
             explanation = (
                 "after conversion: every source and its output coexist until the "
-                "conversion queue drains"
+                "conversion queue drains (conservative upper-bound outputs)"
             )
         return SpaceEstimate(
             peak_bytes=peak,
-            estimated_output_bytes=outputs,
+            estimated_output_bytes=output_point,
             source_bytes=source,
             explanation=explanation,
+            estimated_output_bytes_low=output_low,
+            estimated_output_bytes_high=output_high,
         )
 
     # C# spelling aliases (the names above are already staticmethod objects).
     EstimatedOutputRatio = estimated_output_ratio
     EstimateOutputBytes = estimate_output_bytes
+    ItemOutputBounds = item_output_bounds
     Estimate = estimate
 
 

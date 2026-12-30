@@ -240,6 +240,82 @@ def test_space_estimator_ratio_clamps_and_outputs():
     assert SpaceEstimator.estimate is SpaceEstimator.Estimate
 
 
+def test_space_estimator_segmented_image_model():
+    def bounds(item):
+        return SpaceEstimator.ItemOutputBounds(item)
+
+    png_lossless = SpaceEstimateItem(
+        1_000_000, 95, MediaMode.IMAGE, source_kind="PNG", preset="lossless"
+    )
+    low, point, high = bounds(png_lossless)
+    assert low < point < high
+    assert 650_000 <= point <= 800_000  # ~72% of source, not the old 51%
+    bmp_lossless = SpaceEstimateItem(
+        1_000_000, 95, MediaMode.IMAGE, source_kind="BMP", preset="lossless"
+    )
+    assert bounds(bmp_lossless)[1] < bounds(png_lossless)[1] * 0.3
+    png_lossy = SpaceEstimateItem(
+        1_000_000, 82, MediaMode.IMAGE, source_kind="PNG", preset="general"
+    )
+    assert bounds(png_lossy)[1] < bounds(png_lossless)[1]
+    # Re-encoding a lower-quality JPEG at q95 can exceed the source size.
+    jpeg_low = SpaceEstimateItem(
+        1_000_000, 95, MediaMode.IMAGE, source_kind="JPEG", jpeg_quality=75,
+        preset="lossless",
+    )
+    assert bounds(jpeg_low)[1] > 1_200_000
+    jpeg_high = SpaceEstimateItem(
+        1_000_000, 95, MediaMode.IMAGE, source_kind="JPEG", jpeg_quality=89,
+        preset="lossless",
+    )
+    assert bounds(jpeg_high)[1] < 1_000_000
+
+
+def test_space_estimator_segmented_video_model():
+    pixels, fps, bppf = 1920 * 1080, 30.0, 0.08
+    duration = 900_000 * 8 / (bppf * pixels * fps)
+    base_kwargs = dict(
+        source_kind="MP4", source_codec="h264", bppf=bppf,
+        pixel_count=pixels, fps=fps, duration_seconds=duration,
+        passthrough_bytes=100_000, preset="lossless",
+    )
+    lossless = SpaceEstimateItem(
+        1_000_000, 18, MediaMode.VIDEO, x265_preset="medium", **base_kwargs
+    )
+    low, point, high = SpaceEstimator.ItemOutputBounds(lossless)
+    assert low < point < high
+    # CRF18 with a typical H.264 bppf should predict little saving, not 59%.
+    assert 850_000 <= point <= 1_000_000
+    assert point >= 100_000  # copied audio never shrinks
+    general = SpaceEstimateItem(
+        1_000_000, 24, MediaMode.VIDEO, x265_preset="fast", **base_kwargs
+    )
+    assert SpaceEstimator.ItemOutputBounds(general)[1] < point
+    fast = SpaceEstimateItem(
+        1_000_000, 18, MediaMode.VIDEO, x265_preset="ultrafast", **base_kwargs
+    )
+    assert SpaceEstimator.ItemOutputBounds(fast)[1] > point
+    hardware = SpaceEstimateItem(
+        1_000_000, 18, MediaMode.VIDEO, hardware_backend="nvenc", **base_kwargs
+    )
+    assert SpaceEstimator.ItemOutputBounds(hardware)[1] > point
+    low_bppf = SpaceEstimateItem(
+        1_000_000, 18, MediaMode.VIDEO, x265_preset="medium",
+        **{
+            **base_kwargs,
+            "bppf": 0.03,
+            "duration_seconds": 900_000 * 8 / (0.03 * pixels * fps),
+        },
+    )
+    assert SpaceEstimator.ItemOutputBounds(low_bppf)[1] > point
+
+    estimate = SpaceEstimator.Estimate([lossless], CleanupMode.AFTER_CONVERSION)
+    assert estimate.estimated_output_bytes == point
+    assert estimate.estimated_output_bytes_low == low
+    assert estimate.estimated_output_bytes_high == high
+    assert estimate.peak_bytes == 1_000_000 + high
+
+
 def test_split_parent_directory_and_stem_edges():
     assert split_parent("/a") == ("/", "a")
     assert split_parent("a") == ("", "a")

@@ -444,6 +444,7 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
     elif fs.exists(item["final_output_path"]):
         _skip_item(store, item, ErrorCodes.TARGET_EXISTS, "目标输出文件已存在；不覆盖、不自动加序号，保留源文件")
         return False
+    estimate_context: dict[str, Any] | None = None
     try:
         if mode == "image":
             info = mediaprobe.probe_image_info(item["original_path"])
@@ -472,6 +473,10 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
             )
             assessment = evaluate_image(signals)
             effective = compute_effective_image(int(job["baseline"]), assessment.tier, bool(job["adaptive"]))
+            estimate_context = {
+                "kind": item["kind"],
+                "jpeg_quality": info.jpeg_quality,
+            }
         else:
             probe = mediaprobe.probe_video(tools, item["original_path"])
             reason = _unsupported_video_reason(probe)
@@ -512,11 +517,40 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                 if hardware_skip:
                     _skip_item(store, item, hardware_skip[0], hardware_skip[1])
                     return False
+            v = probe.primary_video
+            source_size = int(item["source_size"])
+            duration = probe.duration_seconds if probe.duration_seconds > 0 else None
+            video_bps = signals.video_bitrate_bps
+            passthrough_bytes = 0
+            if (probe.total_bit_rate and video_bps
+                    and probe.total_bit_rate > video_bps):
+                passthrough_bytes = int(round(
+                    source_size * (probe.total_bit_rate - video_bps) / probe.total_bit_rate
+                ))
+            else:
+                audio_bps = sum(int(a.bit_rate) for a in probe.audio_streams if a.bit_rate)
+                if duration and audio_bps:
+                    passthrough_bytes = int(round(audio_bps * duration / 8.0))
+            bppf_value = None
+            if signals.bitrate_source in (BitrateSource.STREAM, BitrateSource.PACKET_ESTIMATE):
+                bppf_value = assessment.bppf
+            estimate_context = {
+                "kind": item["kind"],
+                "source_codec": (v.codec_name if v else "") or "",
+                "bppf": bppf_value,
+                "duration_seconds": duration or 0.0,
+                "passthrough_bytes": max(0, min(source_size, passthrough_bytes)),
+                "high_bit_depth": bool(v and (v.is_hdr or (v.bit_depth or 0) > 8)),
+            }
     except (mediaprobe.ProbeError, OSError, ValueError) as exc:
         _skip_item(store, item, ErrorCodes.SOURCE_UNREADABLE, f"无法读取源文件信息：{exc}")
         return False
 
-    extra = None
+    extra: dict[str, Any] = {}
+    if estimate_context is not None:
+        extra["estimate"] = estimate_context
+    if mode == "image":
+        extra["metadata_unsupported"] = []
     if mode == "image" and tools.exiftool:
         try:
             meta = _read_metadata(tools, item["original_path"], exif_pool)
@@ -525,14 +559,14 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
             _skip_item(store, item, ErrorCodes.METADATA_READ_FAILED,
                        f"无法读取图片元数据：{exc}")
             return False
-        extra = {"metadata_unsupported": unsupported}
+        extra["metadata_unsupported"] = unsupported
 
     updates = {
         "source_tier": assessment.tier.value,
         "source_quality_json": _j(dataclasses.asdict(assessment)),
         "effective_params_json": _j(dataclasses.asdict(effective)),
     }
-    if extra is not None:
+    if extra:
         updates["extra_json"] = _j(extra)
     store.update_item(item["id"], **updates)
     return True
@@ -553,6 +587,53 @@ def _preset_risk_warning(job: dict) -> str | None:
     return "当前预设不是无损预设：重新编码可能造成不可逆画质下降；清理会永久删除原档，删除后无法恢复。"
 
 
+def _space_estimate_item(item: dict, mode: MediaMode, job: dict,
+                         hardware_capability: hardware.HardwareCapability | None = None
+                         ) -> SpaceEstimateItem:
+    quality = _load_quality(item)
+    metrics = quality.get("metrics") if isinstance(quality.get("metrics"), dict) else {}
+    extra = _load_extra(item)
+    estimate = extra.get("estimate") if isinstance(extra.get("estimate"), dict) else {}
+
+    def _optional_float(value: Any) -> float | None:
+        try:
+            return float(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _optional_int(value: Any) -> int | None:
+        try:
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    x265_preset = ""
+    hardware_backend = ""
+    if mode is MediaMode.VIDEO:
+        if str(job.get("video_encoder") or "software") == "hardware":
+            if hardware_capability is not None and hardware_capability.available:
+                hardware_backend = str(hardware_capability.backend or "")
+        else:
+            x265_preset = _job_x265_preset(job)
+    return SpaceEstimateItem(
+        int(item["source_size"]),
+        max(1, _load_effective(item)),
+        mode,
+        source_kind=str(estimate.get("kind") or item.get("kind") or ""),
+        jpeg_quality=_optional_int(estimate.get("jpeg_quality")),
+        source_codec=str(estimate.get("source_codec") or ""),
+        bppf=_optional_float(estimate.get("bppf")),
+        pixel_count=_optional_float(metrics.get("pixelCount")) or 0.0,
+        fps=_optional_float(metrics.get("fps")),
+        duration_seconds=_optional_float(estimate.get("duration_seconds")),
+        passthrough_bytes=max(0, _optional_int(estimate.get("passthrough_bytes")) or 0),
+        preset=str(job.get("preset") or ""),
+        x265_preset=x265_preset,
+        hardware_backend=hardware_backend,
+        high_bit_depth=bool(estimate.get("high_bit_depth")),
+    )
+
+
 def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skipped: dict,
                      scan_issues: list[str], reasons: list[str], warnings: list[str],
                      probe_result, hardware_capability: hardware.HardwareCapability | None = None) -> dict:
@@ -560,7 +641,7 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
     queued = [i for i in items if i["state"] == FileState.QUEUED.value]
     mode = mode_enum(job["mode"])
     estimate_items = [
-        SpaceEstimateItem(int(i["source_size"]), max(1, _load_effective(i)), mode) for i in queued
+        _space_estimate_item(i, mode, job, hardware_capability) for i in queued
     ]
     cleanup_mode = normalize_cleanup(job["cleanup"])
     estimate = SpaceEstimator.estimate(estimate_items, cleanup_enum(job["cleanup"]))
@@ -682,6 +763,8 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         "scan_issues": scan_issues[:50],
         "source_bytes": estimate.source_bytes,
         "estimated_output_bytes": estimate.estimated_output_bytes,
+        "estimated_output_bytes_low": estimate.estimated_output_bytes_low,
+        "estimated_output_bytes_high": estimate.estimated_output_bytes_high,
         "estimated_peak_bytes": estimate.peak_bytes,
         "available_free_bytes": free,
         "cleanup": job["cleanup"],

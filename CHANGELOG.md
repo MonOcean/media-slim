@@ -4,6 +4,9 @@
 
 ### Changed
 
+- 预检空间估算改为分段经验模型并输出区间：图片按格式/估算 JPEG quality 与预设估算；视频分离流复制的音频/容器字节，按源编码 bppf、分辨率/帧率/时长、有效 CRF、x265 preset、硬件后端与 10-bit 调整目标码率；UI 显示“预计可省”区间，空间峰值与可用空间检查改用保守高界，并明确标注为估算。
+- Windows 打包加固以降低杀毒软件误报：PyInstaller 固定 `--noupx`，补充 PE 版本资源与 manifest（`asInvoker`、`longPathAware`）；Release 工作流支持通过 `WINDOWS_SIGNING_CERT_PFX_BASE64` / `WINDOWS_SIGNING_CERT_PASSWORD` 配置可选的 Authenticode 签名。
+
 - Windows 打包加固以降低杀毒软件误报：PyInstaller 固定 `--noupx`，补充 PE 版本资源与 manifest（`asInvoker`、`longPathAware`）；Release 工作流支持通过 `WINDOWS_SIGNING_CERT_PFX_BASE64` / `WINDOWS_SIGNING_CERT_PASSWORD` 配置可选的 Authenticode 签名。
 
 ## 0.7.2 — 2026-12-30

@@ -543,6 +543,19 @@ class SpaceEstimateItem:
     source_bytes: int
     effective_quality_or_crf: int
     mode: MediaMode
+    #: Optional context for the segmented preflight space model.
+    source_kind: str = ""
+    jpeg_quality: int | None = None
+    source_codec: str = ""
+    bppf: float | None = None
+    pixel_count: float = 0.0
+    fps: float | None = None
+    duration_seconds: float | None = None
+    passthrough_bytes: int = 0
+    preset: str = ""
+    x265_preset: str = ""
+    hardware_backend: str = ""
+    high_bit_depth: bool = False
 
 
 @dataclass
@@ -551,6 +564,8 @@ class SpaceEstimate:
     estimated_output_bytes: int
     source_bytes: int
     explanation: str
+    estimated_output_bytes_low: int = 0
+    estimated_output_bytes_high: int = 0
 
 
 __all__ = [
