@@ -51,16 +51,16 @@
 
 ## 当前状态
 
-- **版本 0.7.5**：核心规则、SQLite 任务库、扫描/预检、图片 WebP / 视频 HEVC 转换、元数据复核、清理、journal 恢复、重复分析、报告、CLI 与本地 Web UI。
+- **版本 0.7.6**：核心规则、SQLite 任务库、扫描/预检、图片 WebP / 视频 HEVC 转换、元数据复核、清理、journal 恢复、重复分析、报告、CLI 与本地 Web UI。
 - 支持 Python **3.11+**；需要 ffmpeg / ffprobe / cwebp / ExifTool。
 - 本机 macOS arm64 已用 PyInstaller 构建并实跑 `.app`；Windows 需在对应系统构建，尚未签名/公证。
 
 ## 下载
 
-[v0.7.5 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.7.5)：
+[v0.7.6 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.7.6)：
 
-- `MediaSlim-0.7.5-windows-x64.zip`：Windows x64 便携包，内含校验过的 ffmpeg / ffprobe / no-WIC cwebp / ExifTool
-- `MediaSlim-0.7.5-macos-arm64.zip`：macOS arm64 `.app`
+- `MediaSlim-0.7.6-windows-x64.zip`：Windows x64 便携包，内含校验过的 ffmpeg / ffprobe / no-WIC cwebp / ExifTool
+- `MediaSlim-0.7.6-macos-arm64.zip`：macOS arm64 `.app`
 - `SHA256SUMS`：以上资产的 SHA-256
 
 macOS 还需在系统中提供 ffmpeg / ffprobe / cwebp / ExifTool（Windows 包已内置）。
