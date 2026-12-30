@@ -11,7 +11,7 @@ from mediaslim.features import (
     db_path_for_root, extract_features, phash_hex, write_duplicate_report,
 )
 from mediaslim.platforms import create_filesystem
-from mediaslim.tools import discover_tools
+from mediaslim.tools import ToolSet, discover_tools
 
 
 def _store(root):
@@ -214,6 +214,30 @@ def test_feature_extraction_indexes_webp_images_for_duplicates(tmp_path):
     # Conversion scan must still skip already-efficient WebP outputs.
     from mediaslim.scanner import scan_tree
     assert scan_tree(fs, str(source), "image").items == []
+
+
+def test_extract_features_emits_monotonic_progress(tmp_path):
+    from PIL import Image
+    source = tmp_path / "imgs"
+    source.mkdir()
+    for i in range(3):
+        Image.new("RGB", (64, 64), (i * 30, 50, 90)).save(source / f"p{i}.jpg", "JPEG")
+    events = []
+    summary = extract_features(
+        create_filesystem(), ToolSet(), str(source), "image",
+        progress_callback=events.append,
+    )
+    assert summary.files_seen == 3 and summary.computed == 3 and summary.failed == 0
+    percents = [e["percent"] for e in events]
+    assert percents == sorted(percents)
+    assert events[0]["phase"] == "scan"
+    assert events[-1]["phase"] == "done" and events[-1]["percent"] == 100.0
+    hash_events = [e for e in events if e["phase"] == "hash"]
+    compute_events = [e for e in events if e["phase"] == "compute"]
+    assert hash_events and hash_events[-1]["completed"] == 3 and hash_events[-1]["total"] == 3
+    assert compute_events and compute_events[-1]["completed"] == 3 and compute_events[-1]["total"] == 3
+    assert all(e["percent"] <= 30.0 for e in hash_events)
+    assert compute_events[-1]["percent"] == 100.0
 
 
 def test_extract_features_concurrency_validation_and_parallel(tmp_path):

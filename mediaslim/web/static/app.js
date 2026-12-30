@@ -1263,15 +1263,50 @@
     const btn = $("#dupExtract");
     if (btn.disabled) return;
     btn.disabled = true; const old = btn.textContent; btn.textContent = "提取中…";
-    $("#dupStatus").textContent = "正在计算 MD5 / pHash / 代表帧并写入 file-fp.db…";
+    const box = $("#dupProgress"), fill = $("#dupProgressFill");
+    const percentEl = $("#dupProgressPercent"), textEl = $("#dupProgressText");
+    const phaseLabels = {
+      scan: "扫描目录", hash: "校验文件并检查变化",
+      compute: "计算 pHash / 代表帧", done: "写入完成",
+    };
+    const setProgress = (pct, text) => {
+      const value = Math.max(0, Math.min(100, Number(pct || 0)));
+      if (box) box.hidden = false;
+      if (fill) fill.style.width = value + "%";
+      if (percentEl) percentEl.textContent = Math.round(value) + "%";
+      if (textEl) textEl.textContent = text || "";
+    };
+    setProgress(0, "准备提取…");
+    $("#dupStatus").textContent = "正在扫描并提取特征…";
     try {
       const concurrency = Math.max(1, Math.min(16, Number($("#dupConcurrency").value || 8)));
-      const r = await postJSON("/api/features/extract", { root_path: root, mode: "both", concurrency });
+      const started = await postJSON("/api/features/extract", {
+        root_path: root, mode: "both", concurrency, async: true,
+      });
+      const taskId = started.taskId;
+      let state = started;
+      while (true) {
+        state = await fetchJSON("/api/features/extract/status/" + encodeURIComponent(taskId));
+        const pct = Number(state.percent || 0);
+        const phase = phaseLabels[state.phase] || state.phase || "处理中";
+        const total = Number(state.total || 0), done = Number(state.completed || 0);
+        const count = total > 0 ? (" " + done + "/" + total) : "";
+        const current = state.currentPath ? String(state.currentPath).split(/[\\/]/).pop() : "";
+        setProgress(pct, phase + count + (current ? " · " + current : ""));
+        $("#dupStatus").textContent = "特征提取中 " + Math.round(pct) + "% · " + phase + count;
+        if (state.status === "completed" || state.status === "failed") break;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      if (state.status === "failed") throw new Error(state.error || "特征提取失败");
+      const r = state.result || {};
+      setProgress(100, phaseLabels.done);
       $("#dupStatus").textContent = "特征库已更新：扫描 " + r.filesSeen + "，计算 " + r.computed + "，复用父库 " + (r.reused || 0) + "，未变 " + r.unchanged + "，失败 " + r.failed;
       if (r.errors && r.errors.length) toast("有 " + r.failed + " 个文件特征提取失败：" + r.errors[0]);
       await analyzeDup();
+      if (box) box.hidden = true;
     } catch (err) {
       $("#dupStatus").textContent = err.message;
+      if (box) box.hidden = true;
       toast(err.message);
     } finally { btn.disabled = false; btn.textContent = old; }
   }

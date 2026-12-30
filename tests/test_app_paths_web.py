@@ -496,6 +496,41 @@ def test_web_duplicate_extract_and_analyze_endpoints(tmp_path):
     assert r3.status_code == 400
 
 
+def test_web_duplicate_extract_async_reports_progress(tmp_path):
+    import time
+    from PIL import Image
+    src = tmp_path / "src"
+    src.mkdir()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(src / "a.jpg", "JPEG")
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(src / "b.jpg", "JPEG")
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    client = create_app(paths).test_client()
+    r = client.post("/api/features/extract", json={
+        "root_path": str(src), "mode": "both", "concurrency": 2, "async": True,
+    })
+    assert r.status_code == 202, r.get_data(as_text=True)[:300]
+    body = r.get_json()
+    assert body["taskId"] and body["status"] == "running"
+    deadline = time.monotonic() + 10
+    state = body
+    while time.monotonic() < deadline:
+        state = client.get(f"/api/features/extract/status/{body['taskId']}").get_json()
+        assert state["status"] in ("running", "completed")
+        if state["status"] == "completed":
+            break
+        time.sleep(0.05)
+    assert state["status"] == "completed"
+    assert state["percent"] == 100.0
+    assert state["result"]["filesSeen"] == 2 and state["result"]["computed"] == 2
+    assert (src / "file-fp.db").is_file()
+    assert client.get("/api/features/extract/status/unknown").status_code == 404
+    bad = client.post("/api/features/extract", json={
+        "root_path": str(src), "mode": "both", "concurrency": 0, "async": True,
+    })
+    assert bad.status_code == 400
+
+
 def test_open_folder_endpoint_launches_file_manager(tmp_path, monkeypatch):
     import types
     import mediaslim.web.server as server

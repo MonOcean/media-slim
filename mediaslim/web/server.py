@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from typing import Any
 
 from flask import Flask, jsonify, render_template, request, send_file
@@ -52,6 +53,17 @@ def _tone(status: str) -> str:
     return "muted"
 
 
+def _extract_summary_payload(summary: Any) -> dict:
+    return {
+        "rootPath": summary.root, "databasePath": summary.database_path,
+        "scope": summary.scope, "filesSeen": summary.files_seen,
+        "computed": summary.computed, "unchanged": summary.unchanged,
+        "failed": summary.failed, "missing": summary.missing, "reused": summary.reused,
+        "donorDatabases": summary.donor_databases,
+        "errors": summary.errors[:20],
+    }
+
+
 class Runtime:
     def __init__(self, paths: AppPaths):
         self.paths = paths
@@ -61,6 +73,7 @@ class Runtime:
         self.active: dict[str, threading.Thread] = {}
         self.lock = threading.Lock()
         self.batch_threads: list[threading.Thread] = []
+        self.extract_tasks: dict[str, dict] = {}
         self.recovery_messages: list[str] = []
         try:
             from ..sample import cleanup_sample_cache
@@ -151,6 +164,64 @@ class Runtime:
             "tools": self.tools.to_dict(), "data_dir": self.paths.root,
             "fallback_notice": self.paths.notice,
         }
+
+    def start_extract_features(self, root: str, scope: str, concurrency: int) -> str:
+        from ..features import extract_features
+
+        task_id = uuid.uuid4().hex
+        task: dict[str, Any] = {
+            "taskId": task_id,
+            "status": "running",
+            "phase": "scan",
+            "completed": 0,
+            "total": 0,
+            "percent": 0.0,
+            "currentPath": "",
+            "error": None,
+            "result": None,
+            "startedAt": utcnow(),
+            "finishedAt": None,
+        }
+        with self.lock:
+            self.extract_tasks[task_id] = task
+            finished = [
+                tid for tid, item in self.extract_tasks.items()
+                if item.get("status") != "running"
+            ]
+            for tid in finished[:-10]:
+                self.extract_tasks.pop(tid, None)
+
+        def on_progress(info: dict) -> None:
+            with self.lock:
+                task["phase"] = str(info.get("phase") or task.get("phase") or "")
+                task["completed"] = int(info.get("completed") or 0)
+                task["total"] = int(info.get("total") or 0)
+                task["percent"] = float(info.get("percent") or 0.0)
+                task["currentPath"] = str(info.get("currentPath") or "")
+
+        def worker() -> None:
+            try:
+                summary = extract_features(
+                    self.fs, self.tools, root, scope,
+                    concurrency=concurrency, progress_callback=on_progress,
+                )
+                payload = _extract_summary_payload(summary)
+                with self.lock:
+                    task.update(status="completed", phase="done", percent=100.0,
+                                result=payload, finishedAt=utcnow())
+            except Exception as exc:
+                with self.lock:
+                    task.update(status="failed", error=str(exc), finishedAt=utcnow())
+
+        threading.Thread(
+            target=worker, daemon=True, name=f"mediaslim-extract-{task_id[:8]}"
+        ).start()
+        return task_id
+
+    def extract_status(self, task_id: str) -> dict | None:
+        with self.lock:
+            task = self.extract_tasks.get(task_id)
+            return dict(task) if task is not None else None
 
     def _worker(self, job_id: str) -> None:
         try:
@@ -546,20 +617,29 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
         scope = str(body.get("mode") or "both")
         if not root:
             return jsonify({"error": "请先选择目录"}), 400
+        if scope not in ("image", "video", "both"):
+            return jsonify({"error": "mode 必须是 image / video / both"}), 400
         try:
-            from ..features import extract_features
             concurrency = int(body.get("concurrency", 8))
+            if not 1 <= concurrency <= 16:
+                raise ValueError("concurrency 必须是 1–16 的整数")
+            if bool(body.get("async")):
+                if not rt().fs.is_dir(rt().fs.normalize(root)):
+                    raise ValueError(f"源目录不存在：{root}")
+                task_id = rt().start_extract_features(root, scope, concurrency)
+                return jsonify({"taskId": task_id, "status": "running", "percent": 0.0}), 202
+            from ..features import extract_features
             summary = extract_features(rt().fs, rt().tools, root, scope, concurrency=concurrency)
-            return jsonify({
-                "rootPath": summary.root, "databasePath": summary.database_path,
-                "scope": summary.scope, "filesSeen": summary.files_seen,
-                "computed": summary.computed, "unchanged": summary.unchanged,
-                "failed": summary.failed, "missing": summary.missing, "reused": summary.reused,
-                "donorDatabases": summary.donor_databases,
-                "errors": summary.errors[:20],
-            })
+            return jsonify(_extract_summary_payload(summary))
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
+
+    @app.get("/api/features/extract/status/<task_id>")
+    def api_features_extract_status(task_id: str):
+        task = rt().extract_status(task_id)
+        if task is None:
+            return jsonify({"error": "特征提取任务不存在"}), 404
+        return jsonify(task)
 
     @app.post("/api/samples")
     def api_samples_create():

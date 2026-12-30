@@ -204,6 +204,10 @@
         <button id="dupAnalyze" class="btn primary" type="button">分析重复</button>
         <span id="dupStatus" class="hint"></span>
       </div>
+      <div id="dupProgress" class="dup-progress" hidden>
+        <div class="progress-track"><div id="dupProgressFill" class="progress-fill" style="width:0%"></div></div>
+        <div class="progress-line"><b id="dupProgressPercent">0%</b><span id="dupProgressText"></span></div>
+      </div>
     </div>
     <div id="duplicatesBody"></div>
   </section>
