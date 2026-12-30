@@ -222,6 +222,57 @@ def test_scanner_uses_magic_bytes_and_skips_extension_mismatch(tmp_path):
     assert not (source / "misleading.webp").exists()
 
 
+def test_scanner_parallel_progress_and_bounded_sample_scan(tmp_path):
+    from PIL import Image
+    fs = create_filesystem()
+    root = tmp_path / "many"
+    root.mkdir()
+    for i in range(6):
+        Image.new("RGB", (32, 32), (i, 20, 30)).save(root / f"p{i}.jpg", "JPEG")
+    events = []
+    res = scan_tree(fs, str(root), "image", progress_callback=lambda c, p: events.append((c, p)))
+    assert len(res.items) == 6 and not res.truncated
+    assert events and events[-1][0] == res.scanned_entries
+    bounded = scan_tree(fs, str(root), "image", max_entries=2)
+    assert bounded.truncated
+    assert bounded.scanned_entries == 2
+    # Budgets must also stop on skipped (non-media) entries, not only on media files.
+    skipped_root = tmp_path / "noise"
+    skipped_root.mkdir()
+    for i in range(20):
+        (skipped_root / f"n{i}.txt").write_text("x")
+    Image.new("RGB", (32, 32), (1, 2, 3)).save(skipped_root / "p.jpg", "JPEG")
+    noise = scan_tree(fs, str(skipped_root), "image", max_entries=5)
+    assert noise.truncated and noise.scanned_entries == 5
+    # A tiny walk budget still leaves a short allowance to sniff collected candidates.
+    tiny = scan_tree(fs, str(root), "image", time_budget=0.001)
+    assert tiny.items
+
+
+def test_prepare_emits_scan_analyze_and_done_progress(tmp_path):
+    from PIL import Image
+    store, _ = _store(tmp_path)
+    root = tmp_path / "src"
+    root.mkdir()
+    for i in range(3):
+        Image.new("RGB", (64, 48), (i * 30, 40, 60)).save(root / f"p{i}.jpg", "JPEG", quality=80)
+    events = []
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, ToolSet(), str(root), mode="image", cleanup="keep",
+        preset="general", adaptive=True, extract=False, concurrency=2,
+        progress_callback=events.append,
+    )
+    assert job["id"]
+    percents = [e["percent"] for e in events]
+    assert percents == sorted(percents)
+    phases = {e["phase"] for e in events}
+    assert {"scan", "analyze", "finalize", "done"} <= phases
+    analyze = [e for e in events if e["phase"] == "analyze" and e["total"] == 3]
+    assert analyze and analyze[-1]["completed"] == 3
+    assert events[-1]["phase"] == "done" and events[-1]["percent"] == 100.0
+
+
 def test_store_records_state_and_counts(tmp_path):
     store, _ = _store(tmp_path)
     job = store.create_job(str(tmp_path), "image", "keep", "general", 82, True, False, 2)

@@ -474,6 +474,38 @@ def test_windows_folder_picker_surfaces_failure(monkeypatch):
         raise AssertionError("picker failure must surface an error")
 
 
+def test_web_prepare_async_reports_progress(tmp_path):
+    import time
+    from PIL import Image
+    src = tmp_path / "src"
+    src.mkdir()
+    Image.new("RGB", (80, 60), (20, 40, 60)).save(src / "a.jpg", "JPEG", quality=80)
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    client = create_app(paths).test_client()
+    r = client.post("/api/prepare", json={
+        "root_path": str(src), "mode": "image", "cleanup": "keep",
+        "preset": "general", "adaptive": True, "concurrency": 2, "async": True,
+    })
+    assert r.status_code == 202, r.get_data(as_text=True)[:300]
+    task_id = r.get_json()["taskId"]
+    deadline = time.monotonic() + 15
+    state = r.get_json()
+    while time.monotonic() < deadline:
+        state = client.get(f"/api/prepare/status/{task_id}").get_json()
+        assert state["status"] in ("running", "completed")
+        if state["status"] == "completed":
+            break
+        time.sleep(0.05)
+    assert state["status"] == "completed"
+    assert state["percent"] == 100.0
+    result = state["result"]
+    assert result["job"]["root_path"] == str(src)
+    assert result["preflight"]["candidate_count"] == 1
+    assert client.get("/api/prepare/status/unknown").status_code == 404
+    bad = client.post("/api/prepare", json={"root_path": "", "async": True})
+    assert bad.status_code == 400
+
+
 def test_web_duplicate_extract_and_analyze_endpoints(tmp_path):
     from PIL import Image
     src = tmp_path / "src"

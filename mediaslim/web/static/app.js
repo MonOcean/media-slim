@@ -515,9 +515,43 @@
     const btn = $("#prepareBtn");
     btn.disabled = true;
     btn.innerHTML = "<span class=\"spin\"></span>正在扫描与预检…";
+    const box = $("#prepareProgress"), fill = $("#prepareProgressFill");
+    const percentEl = $("#prepareProgressPercent"), textEl = $("#prepareProgressText");
+    const phaseLabels = {
+      scan: "扫描目录", analyze: "预检分析", finalize: "生成预检结果", done: "预检完成",
+    };
+    const setProgress = (pct, text, indeterminate) => {
+      const value = Math.max(0, Math.min(100, Number(pct || 0)));
+      if (box) box.hidden = false;
+      if (fill) {
+        fill.classList.toggle("is-indeterminate", !!indeterminate);
+        fill.style.width = indeterminate ? "35%" : value + "%";
+      }
+      if (percentEl) percentEl.textContent = indeterminate ? "扫描中" : Math.round(value) + "%";
+      if (textEl) textEl.textContent = text || "";
+    };
+    setProgress(0, "准备扫描目录…", true);
     try {
-      const d = await postJSON("/api/prepare", cfg);
-      if (seq !== S.prepareSeq) return;  // form changed while scanning; discard stale result
+      const started = await postJSON("/api/prepare", Object.assign({}, cfg, { async: true }));
+      const taskId = started.taskId;
+      let state = started;
+      while (true) {
+        state = await fetchJSON("/api/prepare/status/" + encodeURIComponent(taskId));
+        if (seq !== S.prepareSeq) return;  // form changed while scanning; discard stale result
+        const phase = state.phase || "scan";
+        const pct = Number(state.percent || 0);
+        const total = Number(state.total || 0), completed = Number(state.completed || 0);
+        const indeterminate = phase === "scan" && total <= 0;
+        const current = state.currentPath ? String(state.currentPath).split(/[\\/]/).pop() : "";
+        const label = state.message || (phaseLabels[phase] || phase);
+        const count = total > 0 ? (" " + completed + "/" + total) : "";
+        setProgress(pct, label + count + (current ? " · " + current : ""), indeterminate);
+        if (state.status === "completed" || state.status === "failed") break;
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      if (seq !== S.prepareSeq) return;
+      if (state.status === "failed") throw new Error(state.error || "预检失败");
+      const d = state.result;
       S.newDetail = d;
       renderPreflight();
       await refreshJobs();
@@ -532,6 +566,8 @@
     } finally {
       S.busy = false;
       updatePrepareButton();
+      if (box) box.hidden = true;
+      if (fill) fill.classList.remove("is-indeterminate");
     }
   }
 

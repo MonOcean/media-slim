@@ -74,6 +74,7 @@ class Runtime:
         self.lock = threading.Lock()
         self.batch_threads: list[threading.Thread] = []
         self.extract_tasks: dict[str, dict] = {}
+        self.prepare_tasks: dict[str, dict] = {}
         self.recovery_messages: list[str] = []
         try:
             from ..sample import cleanup_sample_cache
@@ -164,6 +165,65 @@ class Runtime:
             "tools": self.tools.to_dict(), "data_dir": self.paths.root,
             "fallback_notice": self.paths.notice,
         }
+
+    def start_prepare(self, params: dict) -> str:
+        from ..engine import create_and_prepare
+
+        task_id = uuid.uuid4().hex
+        task: dict[str, Any] = {
+            "taskId": task_id,
+            "status": "running",
+            "phase": "scan",
+            "completed": 0,
+            "total": 0,
+            "percent": 0.0,
+            "currentPath": "",
+            "message": "",
+            "error": None,
+            "result": None,
+            "startedAt": utcnow(),
+            "finishedAt": None,
+        }
+        with self.lock:
+            self.prepare_tasks[task_id] = task
+            finished = [
+                tid for tid, item in self.prepare_tasks.items()
+                if item.get("status") != "running"
+            ]
+            for tid in finished[:-10]:
+                self.prepare_tasks.pop(tid, None)
+
+        def on_progress(info: dict) -> None:
+            with self.lock:
+                task["phase"] = str(info.get("phase") or task.get("phase") or "")
+                task["completed"] = int(info.get("completed") or 0)
+                task["total"] = int(info.get("total") or 0)
+                task["percent"] = float(info.get("percent") or 0.0)
+                task["currentPath"] = str(info.get("currentPath") or "")
+                task["message"] = str(info.get("message") or "")
+
+        def worker() -> None:
+            try:
+                job = create_and_prepare(
+                    self.store, self.fs, self.tools, progress_callback=on_progress, **params,
+                )
+                result = self.detail(job["id"])
+                with self.lock:
+                    task.update(status="completed", phase="done", percent=100.0,
+                                result=result, finishedAt=utcnow())
+            except Exception as exc:
+                with self.lock:
+                    task.update(status="failed", error=str(exc), finishedAt=utcnow())
+
+        threading.Thread(
+            target=worker, daemon=True, name=f"mediaslim-prepare-{task_id[:8]}"
+        ).start()
+        return task_id
+
+    def prepare_status(self, task_id: str) -> dict | None:
+        with self.lock:
+            task = self.prepare_tasks.get(task_id)
+            return dict(task) if task is not None else None
 
     def start_extract_features(self, root: str, scope: str, concurrency: int) -> str:
         from ..features import extract_features
@@ -425,6 +485,42 @@ def _open_folder_in_file_manager(path: str) -> None:
     subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kwargs)
 
 
+def _parse_prepare_params(body: dict) -> dict:
+    root = str(body.get("root_path") or "").strip()
+    if not root:
+        raise ValueError("请先选择目录")
+    mode = normalize_mode(body.get("mode") or "image")
+    cleanup = normalize_cleanup(body.get("cleanup") or "after")
+    preset = str(body.get("preset") or "lossless")
+    baseline = body.get("baseline")
+    baseline = baseline_for(
+        mode, preset, int(baseline) if baseline is not None and baseline != "" else None
+    )
+    adaptive = bool(body.get("adaptive", True))
+    raw_concurrency = body.get("concurrency")
+    concurrency = None if raw_concurrency in (None, "") else int(raw_concurrency)
+    video_encoder = str(body.get("video_encoder") or "software")
+    allow_metadata_loss = bool(body.get("allow_metadata_loss", True))
+    raw_min_saving = body.get("min_saving_percent", 10)
+    min_saving_percent = float(raw_min_saving)
+    if not 0.0 <= min_saving_percent <= 100.0:
+        raise ValueError("最小节省比例必须在 0–100 之间")
+    x265_preset = body.get("x265_preset")
+    return {
+        "root": root,
+        "mode": mode,
+        "cleanup": cleanup,
+        "preset": preset,
+        "baseline": baseline,
+        "adaptive": adaptive,
+        "concurrency": concurrency,
+        "allow_metadata_loss": allow_metadata_loss,
+        "min_saving_ratio": min_saving_percent / 100.0,
+        "x265_preset": x265_preset,
+        "video_encoder": video_encoder,
+    }
+
+
 def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates", static_folder="static")
     app.config["SEND_FILE_MAX_AGE_DEFAULT"] = 0
@@ -495,30 +591,21 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
         if not root:
             return jsonify({"error": "请先选择目录"}), 400
         try:
-            mode = normalize_mode(body.get("mode") or "image")
-            cleanup = normalize_cleanup(body.get("cleanup") or "after")
-            preset = str(body.get("preset") or "lossless")
-            baseline = body.get("baseline")
-            baseline = baseline_for(mode, preset, int(baseline) if baseline is not None and baseline != "" else None)
-            adaptive = bool(body.get("adaptive", True))
-            raw_concurrency = body.get("concurrency")
-            concurrency = None if raw_concurrency in (None, "") else int(raw_concurrency)
-            video_encoder = str(body.get("video_encoder") or "software")
-            allow_metadata_loss = bool(body.get("allow_metadata_loss", True))
-            raw_min_saving = body.get("min_saving_percent", 10)
-            min_saving_percent = float(raw_min_saving)
-            if not 0.0 <= min_saving_percent <= 100.0:
-                raise ValueError("最小节省比例必须在 0–100 之间")
-            x265_preset = body.get("x265_preset")
-            job = create_and_prepare(rt().store, rt().fs, rt().tools, root, mode, cleanup, preset,
-                                     baseline, adaptive, False, concurrency,
-                                     allow_metadata_loss=allow_metadata_loss,
-                                     min_saving_ratio=min_saving_percent / 100.0,
-                                     x265_preset=x265_preset,
-                                     video_encoder=video_encoder)
+            params = _parse_prepare_params(body)
+            if bool(body.get("async")):
+                task_id = rt().start_prepare(params)
+                return jsonify({"taskId": task_id, "status": "running", "percent": 0.0}), 202
+            job = create_and_prepare(rt().store, rt().fs, rt().tools, **params)
             return jsonify(rt().detail(job["id"]))
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
+
+    @app.get("/api/prepare/status/<task_id>")
+    def api_prepare_status(task_id: str):
+        task = rt().prepare_status(task_id)
+        if task is None:
+            return jsonify({"error": "预检任务不存在"}), 404
+        return jsonify(task)
 
     @app.post("/api/jobs/<job_id>/metadata-policy")
     def api_metadata_policy(job_id: str):

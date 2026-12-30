@@ -75,6 +75,11 @@ _SAMPLE_LOCK = threading.Lock()
 
 #: Sample previews intentionally cap size/duration so preflight feedback stays fast.
 SAMPLE_VIDEO_MAX_SECONDS = 10.0
+#: Bounded directory scan so samples stay fast regardless of collection size.
+SAMPLE_SCAN_MAX_ENTRIES = 4000
+SAMPLE_SCAN_TIME_BUDGET_SECONDS = 2.0
+SAMPLE_IMAGE_ATTEMPT_LIMIT = 200
+SAMPLE_VIDEO_PROBE_LIMIT = 20
 SAMPLE_VIDEO_PIXEL_FRAME_BUDGET = 1280 * 720 * 30 * 10
 _BROWSER_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
@@ -207,19 +212,27 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
     warnings: list[str] = []
     items: list[SampleItem] = []
     sample_dir = os.path.join(samples_root(paths), sample_id)
-    scan = scan_tree(fs, root, MediaMode.IMAGE)
+    scan = scan_tree(
+        fs, root, MediaMode.IMAGE,
+        max_entries=SAMPLE_SCAN_MAX_ENTRIES,
+        time_budget=SAMPLE_SCAN_TIME_BUDGET_SECONDS,
+    )
+    if scan.truncated:
+        warnings.append("目录较大，试样仅从部分已扫描的图片中选取")
     candidates = sorted(
         scan.items,
         key=lambda it: (-int(it["source_size"]), str(it["relative_path"])),
     )
+    attempts = 0
     for candidate in candidates:
-        if len(items) >= 5:
+        if len(items) >= 5 or attempts >= SAMPLE_IMAGE_ATTEMPT_LIMIT:
             break
         if candidate.get("backup_path"):
             if fs.exists(candidate["backup_path"]):
                 continue
         elif fs.exists(candidate["final_output_path"]):
             continue
+        attempts += 1
         original = candidate["original_path"]
         try:
             info = mediaprobe.probe_image_info(original)
@@ -321,6 +334,8 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
         ))
     if not items:
         warnings.append("没有可试样的图片")
+    if attempts >= SAMPLE_IMAGE_ATTEMPT_LIMIT and len(items) < 5:
+        warnings.append("图片试样达到探测数量上限，仅从部分候选中选取")
     return items, warnings
 
 
@@ -330,19 +345,29 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                   hardware_capability: hardware.HardwareCapability | None = None
                   ) -> tuple[list[SampleItem], list[str], dict]:
     warnings: list[str] = []
-    scan = scan_tree(fs, root, MediaMode.VIDEO)
+    scan = scan_tree(
+        fs, root, MediaMode.VIDEO,
+        max_entries=SAMPLE_SCAN_MAX_ENTRIES,
+        time_budget=SAMPLE_SCAN_TIME_BUDGET_SECONDS,
+    )
+    if scan.truncated:
+        warnings.append("目录较大，试样仅从部分已扫描的视频中选取")
     candidates = sorted(
         scan.items,
         key=lambda it: (-int(it["source_size"]), str(it["relative_path"])),
     )
     chosen = None
     chosen_probe: VideoProbe | None = None
+    attempts = 0
     for candidate in candidates:
+        if attempts >= SAMPLE_VIDEO_PROBE_LIMIT:
+            break
         if candidate.get("backup_path"):
             if fs.exists(candidate["backup_path"]):
                 continue
         elif fs.exists(candidate["final_output_path"]):
             continue
+        attempts += 1
         try:
             probe = mediaprobe.probe_video(tools, candidate["original_path"])
         except (mediaprobe.ProbeError, OSError, ValueError) as exc:

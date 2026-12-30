@@ -118,7 +118,7 @@ The local UI has four pages:
 
 The main flow has three steps: **choose directory → scan and preflight → start conversion**. Preflight shows candidates, estimated space, blocking reasons, and the selected cleanup policy. It only creates and immediately removes a probe file in the source root; it never converts or deletes media.
 
-The new-job page offers **sample comparison**: up to the 5 largest images, or the 1 largest video with a resolution-adaptive clip of roughly 2–10 seconds; samples use fast preview settings. Outputs live only in the app data directory `samples/`; source files are untouched and no formal output is occupied. Drag the blue divider to compare, click an image for fullscreen zoom, adjust preset, quality/CRF, and source-quality adaptation, then apply to the job form.
+The new-job page offers **sample comparison**: up to the 5 largest images, or the 1 largest video with a resolution-adaptive clip of roughly 2–10 seconds; for very large folders sampling uses a bounded scan (about 4000 entries / 2 seconds) instead of traversing the whole directory; samples use fast preview settings. Outputs live only in the app data directory `samples/`; source files are untouched and no formal output is occupied. Drag the blue divider to compare, click an image for fullscreen zoom, adjust preset, quality/CRF, and source-quality adaptation, then apply to the job form.
 
 Preflight summarizes WebP-incompatible metadata (file count, field counts, collapsible details): dropping those fields and continuing is **checked by default** (ignored fields are recorded in `metadata_checks` and reports); unchecking skips those files individually while others proceed.
 

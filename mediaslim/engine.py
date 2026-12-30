@@ -12,7 +12,7 @@ import os
 import subprocess
 import time
 import uuid
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from typing import Any, Callable, Sequence
 
 from . import exiftool, hardware, mediaprobe
@@ -802,7 +802,8 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
                        concurrency: int | None = None, allow_metadata_loss: bool = True,
                        min_saving_ratio: float | None = None,
                        x265_preset: str | None = None,
-                       video_encoder: str = "software") -> dict:
+                       video_encoder: str = "software",
+                       progress_callback: Callable[[dict], None] | None = None) -> dict:
     """Create a job, scan + analyse + preflight it, and return the job row."""
     mode = normalize_mode(mode)
     video_encoder = hardware.normalize_video_encoder(video_encoder)
@@ -828,29 +829,71 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
                            video_encoder=video_encoder)
     job_id = job["id"]
     store.update_job(job_id, status="PREFLIGHTING")
+
+    def emit(phase: str, completed: int, total: int, percent: float,
+             current_path: str = "", message: str = "") -> None:
+        if progress_callback is None:
+            return
+        try:
+            progress_callback({
+                "phase": phase,
+                "completed": int(completed),
+                "total": int(total),
+                "percent": round(max(0.0, min(100.0, float(percent))), 1),
+                "currentPath": current_path,
+                "message": message,
+            })
+        except Exception:
+            pass
+
     try:
-        scan = scan_tree(fs, root, MediaMode.IMAGE if mode == "image" else MediaMode.VIDEO)
+        emit("scan", 0, 0, 0.0, root, "开始扫描目录")
+        scan = scan_tree(
+            fs, root, MediaMode.IMAGE if mode == "image" else MediaMode.VIDEO,
+            progress_callback=lambda count, path: emit(
+                "scan", count, 0, 0.0, path, f"已扫描 {count} 项"
+            ),
+        )
         store.add_items(job_id, scan.items)
+        emit("scan", scan.scanned_entries, scan.scanned_entries, 15.0, root,
+             f"扫描完成，共处理 {scan.scanned_entries} 项")
         # Analyze candidates. Conflict checks here intentionally happen before any encode.
-        # ffprobe/Pillow header reads are I/O-bound and independent per file; use the same
-        # bounded parallelism as conversion so a large video folder does not scan serially.
+        # ffprobe/Pillow/ExifTool reads are I/O-bound; always use bounded parallelism for
+        # preflight (video conversion concurrency defaults to 1 but probes must not be serial).
         candidates = [it for it in store.get_items(job_id) if it["state"] == "QUEUED"]
+        total_candidates = len(candidates)
+        emit("analyze", 0, total_candidates, 20.0 if total_candidates else 90.0, "",
+             "开始预检分析")
         if candidates:
             exif_pool = (
                 exiftool.ExifToolPool(tools)
                 if mode == "image" and tools.exiftool else None
             )
+            analyze_workers = min(8, max(1, int(concurrency)))
             try:
                 def analyze_one(it):
                     try:
                         _analyze_item(store, fs, tools, job, it, exif_pool)
                     except Exception as exc:
                         _fail_item(store, it, ErrorCodes.SOURCE_UNREADABLE, f"分析失败：{exc}")
-                with ThreadPoolExecutor(max_workers=max(1, min(8, int(concurrency)))) as pool:
-                    list(pool.map(analyze_one, candidates))
+                with ThreadPoolExecutor(max_workers=analyze_workers) as pool:
+                    future_map = {pool.submit(analyze_one, it): it for it in candidates}
+                    for done_count, future in enumerate(as_completed(future_map), 1):
+                        it = future_map[future]
+                        try:
+                            future.result()
+                        except Exception as exc:
+                            _fail_item(store, it, ErrorCodes.SOURCE_UNREADABLE, f"分析失败：{exc}")
+                        emit(
+                            "analyze", done_count, total_candidates,
+                            20.0 + 70.0 * done_count / total_candidates,
+                            it.get("relative_path") or "",
+                            f"已分析 {done_count}/{total_candidates}",
+                        )
             finally:
                 if exif_pool is not None:
                     exif_pool.close()
+        emit("finalize", 0, 1, 92.0, "", "生成预检结果")
 
         reasons: list[str] = []
         warnings: list[str] = []
@@ -888,6 +931,7 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
         store.update_job(job_id, preflight_json=preflight_json,
                          status="READY" if preflight["passed"] else "DRAFT",
                          error_message=None if preflight["passed"] else "；".join(reasons))
+        emit("done", 1, 1, 100.0, "", "预检完成")
         return store.get_job(job_id) or {}
     except Exception as exc:
         store.update_job(job_id, status="DRAFT", error_message=f"预检失败：{exc}")

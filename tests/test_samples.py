@@ -96,6 +96,21 @@ def test_video_sample_uses_one_largest_video_and_creates_frames(tmp_path):
     assert (source / "big.mp4").exists()
 
 
+def test_image_sample_attempt_limit_does_not_count_conflicts(tmp_path, monkeypatch):
+    from PIL import Image
+    import mediaslim.sample as sample_mod
+    tools = _tools_or_skip()
+    source = tmp_path / "src"; source.mkdir()
+    Image.effect_noise((640, 480), 60).convert("RGB").save(source / "big.jpg", "JPEG", quality=85)
+    Image.new("RGB", (320, 240), (10, 20, 30)).save(source / "small.jpg", "JPEG", quality=85)
+    (source / "big.webp").write_bytes(b"existing")
+    monkeypatch.setattr(sample_mod, "SAMPLE_IMAGE_ATTEMPT_LIMIT", 1)
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    result = create_sample(paths, create_filesystem(), tools, str(source), "image",
+                           "general", None, True)
+    assert [it.relative_path for it in result.items] == ["small.jpg"]
+
+
 def test_new_sample_cleans_previous_cache(tmp_path):
     tools = _tools_or_skip()
     source = tmp_path / "src"; source.mkdir(); _make_jpeg(tools, str(source / "a.jpg"))
