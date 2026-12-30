@@ -121,6 +121,52 @@ def test_nvenc_selftest_uses_resolution_above_turing_minimum(monkeypatch):
     assert width % 2 == 0 and height % 2 == 0
 
 
+def test_nvenc_selftest_falls_back_to_hq_when_uhq_rejected(monkeypatch):
+    tunes = []
+
+    class _Result:
+        def __init__(self, returncode, stderr):
+            self.returncode = returncode
+            self.stdout = ""
+            self.stderr = stderr
+
+    def fake_run(cmd, timeout):
+        tune = cmd[cmd.index("-tune") + 1]
+        tunes.append(tune)
+        if tune == "uhq":
+            return _Result(1, "InitializeEncoder failed: invalid param")
+        with open(cmd[-1], "wb") as f:
+            f.write(b"encoded")
+        return _Result(0, "")
+
+    monkeypatch.setattr(hw, "_nvenc_tune_for_ffmpeg", lambda ffmpeg: "uhq")
+    monkeypatch.setattr(hw, "run_tool", fake_run)
+    ok, detail = hw._selftest_encode(ToolSet(ffmpeg="ffmpeg"), "nvenc")
+    assert ok is True and detail == ""
+    assert tunes == ["uhq", "hq"]
+    assert hw._TUNE_CACHE.get("ffmpeg") == "hq"
+
+
+def test_nvenc_selftest_reports_failure_when_hq_also_fails(monkeypatch):
+    tunes = []
+
+    class _Result:
+        returncode = 1
+        stdout = ""
+        stderr = "nvenc unavailable"
+
+    def fake_run(cmd, timeout):
+        tunes.append(cmd[cmd.index("-tune") + 1])
+        return _Result()
+
+    monkeypatch.setattr(hw, "_nvenc_tune_for_ffmpeg", lambda ffmpeg: "uhq")
+    monkeypatch.setattr(hw, "run_tool", fake_run)
+    ok, detail = hw._selftest_encode(ToolSet(ffmpeg="ffmpeg"), "nvenc")
+    assert ok is False and "nvenc unavailable" in detail
+    assert tunes == ["uhq", "hq"]
+    assert "ffmpeg" not in hw._TUNE_CACHE
+
+
 def test_hardware_encode_lock_serializes_threads():
     events = []
 

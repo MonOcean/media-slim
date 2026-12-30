@@ -1138,6 +1138,127 @@ def test_video_encode_args_default_to_medium_and_fast_with_explicit_override():
     assert "-crf" not in nv and "-x265-params" not in nv
 
 
+def test_video_encode_args_preserves_stream_name_as_track_title():
+    from mediaslim.core.models import (
+        AudioStreamInfo, SubtitleStreamInfo, VideoProbe, VideoStreamInfo,
+    )
+    from mediaslim.engine import _video_encode_args
+    probe = VideoProbe(
+        video_streams=[VideoStreamInfo(
+            index=0, codec_name="h264", width=640, height=360,
+            pixel_format="yuv420p", bit_depth=8, tags={"name": "MainVideo"},
+        )],
+        audio_streams=[AudioStreamInfo(
+            index=1, codec_name="aac", channels=2, sample_rate=48000,
+            tags={"NAME": "MainAudio"},
+        )],
+        subtitle_streams=[SubtitleStreamInfo(
+            index=2, codec_name="mov_text", tags={"name": "  "},
+        )],
+    )
+    args = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 24, "general"
+    )
+    v_idx = args.index("-metadata:s:0")
+    assert args[v_idx + 1] == "title=MainVideo"
+    a_idx = args.index("-metadata:s:1")
+    assert args[a_idx + 1] == "title=MainAudio"
+    assert "-metadata:s:2" not in args
+
+
+def test_video_encode_args_skips_ambiguous_or_language_suffixed_stream_names():
+    from mediaslim.core.models import (
+        AudioStreamInfo, SubtitleStreamInfo, VideoProbe, VideoStreamInfo,
+    )
+    from mediaslim.engine import _video_encode_args
+    probe = VideoProbe(
+        video_streams=[VideoStreamInfo(
+            index=0, codec_name="h264", width=640, height=360,
+            pixel_format="yuv420p", bit_depth=8,
+            tags={"name": "Main", "title": "ExistingTitle"},
+        )],
+        audio_streams=[AudioStreamInfo(
+            index=1, codec_name="aac", channels=2, sample_rate=48000,
+            tags={"title": "AudioTitle"},
+        )],
+        subtitle_streams=[SubtitleStreamInfo(
+            index=2, codec_name="mov_text",
+            tags={"name": "Sub", "name-eng": "SubEng"},
+        )],
+    )
+    args = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 24, "general"
+    )
+    assert "-metadata:s:0" not in args
+    assert "-metadata:s:1" not in args
+    assert "-metadata:s:2" not in args
+
+
+def test_video_metadata_unsupported_reason_detects_unrepresentable_stream_names():
+    from mediaslim.core.models import (
+        AudioStreamInfo, SubtitleStreamInfo, VideoProbe, VideoStreamInfo,
+    )
+    from mediaslim.engine import _video_metadata_unsupported_reason
+
+    def probe_with(tags):
+        return VideoProbe(video_streams=[VideoStreamInfo(index=0, tags=tags)])
+
+    assert _video_metadata_unsupported_reason(probe_with({"name": "Main"})) is None
+    assert _video_metadata_unsupported_reason(probe_with({"name": " ", "title": " "})) is None
+    assert "title" in _video_metadata_unsupported_reason(probe_with({"title": "OnlyTitle"}))
+    both = _video_metadata_unsupported_reason(probe_with({"name": "A", "title": "B"}))
+    assert both and "name" in both and "title" in both
+    suffixed = _video_metadata_unsupported_reason(probe_with({"name": "A", "name-eng": "A"}))
+    assert suffixed and "name-eng" in suffixed
+    audio_probe = VideoProbe(audio_streams=[AudioStreamInfo(index=1, tags={"title": "A"})])
+    assert _video_metadata_unsupported_reason(audio_probe) is not None
+    subtitle_probe = VideoProbe(subtitle_streams=[
+        SubtitleStreamInfo(index=2, tags={"title-eng": "S"})
+    ])
+    assert _video_metadata_unsupported_reason(subtitle_probe) is not None
+
+
+def test_video_metadata_unsupported_stream_tags_are_skipped_at_preflight(tmp_path, monkeypatch):
+    import mediaslim.engine as eng
+    from mediaslim.core.models import VideoProbe, VideoStreamInfo
+    store, _ = _store(tmp_path)
+    root = tmp_path / "src"
+    root.mkdir()
+    mp4_header = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 64
+    for name in ("nameonly.mp4", "titled.mp4", "both.mp4", "langname.mp4"):
+        (root / name).write_bytes(mp4_header)
+
+    def fake_probe(tools, path):
+        if path.endswith("nameonly.mp4"):
+            tags = {"name": "Main"}
+        elif path.endswith("titled.mp4"):
+            tags = {"title": "OnlyTitle"}
+        elif path.endswith("both.mp4"):
+            tags = {"name": "Main", "title": "OnlyTitle"}
+        else:
+            tags = {"name": "Main", "name-eng": "Main"}
+        stream = VideoStreamInfo(
+            codec_name="h264", width=1920, height=1080, pixel_format="yuv420p",
+            bit_depth=8, average_frame_rate=30.0, real_frame_rate=30.0,
+            bit_rate=5_000_000, tags=tags,
+        )
+        return VideoProbe(duration_seconds=10.0, video_streams=[stream])
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", fake_probe)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, ToolSet(), str(root), mode="video", cleanup="keep",
+                             preset="general", adaptive=True, extract=False, concurrency=1)
+    items = {i["relative_path"]: i for i in store.get_items(job["id"])}
+    assert items["nameonly.mp4"]["state"] == "QUEUED"
+    for name in ("titled.mp4", "both.mp4", "langname.mp4"):
+        assert items[name]["state"] == "SKIPPED"
+        assert items[name]["error_code"] == "VIDEO_METADATA_UNSUPPORTED"
+        assert (root / name).exists()
+    pf = json.loads(job["preflight_json"])
+    groups = {g["reason_code"]: g for g in pf["skipped_groups"]}
+    assert groups["VIDEO_METADATA_UNSUPPORTED"]["count"] == 3
+
+
 def test_run_tool_progress_parses_progress_blocks_and_times_out():
     import sys
     import time

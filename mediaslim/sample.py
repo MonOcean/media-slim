@@ -27,7 +27,8 @@ from .core.quality import (
 )
 from .engine import (
     _image_encode_args, _unsupported_video_reason, _verify_lossless_webp_pixels,
-    _video_encode_args, baseline_for, normalize_mode, validate_options,
+    _video_encode_args, _video_metadata_unsupported_reason, baseline_for,
+    normalize_mode, validate_options,
 )
 from .scanner import scan_tree
 from .tools import ToolSet, run_tool, run_tool_bytes
@@ -340,7 +341,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
             warnings.append(f"{candidate['relative_path']}：无法读取视频信息（{exc}）")
             continue
         reason = _unsupported_video_reason(probe)
-        if reason:
+        if reason or _video_metadata_unsupported_reason(probe):
             continue
         if is_lossless_preset(preset):
             v = probe.primary_video

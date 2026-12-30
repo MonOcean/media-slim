@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- 修复视频流 `name` 标签在转换为 MP4 后丢失导致 `METADATA_MISMATCH` 的问题：将源流 `name` 映射为 ffmpeg 流 `title` 元数据以写出轨道 `udta/name` atom；对于 MP4 封装无法保留的流级 `title`、`name`+`title` 冲突及 QuickTime 语言后缀轨道名（`name-<lang>`/`title-<lang>`），在预检阶段以 `VIDEO_METADATA_UNSUPPORTED` 分组跳过并保留源文件，不再编码后误报元数据缺失；试样模式同步跳过。
+- NVIDIA NVENC 自检在驱动/GPU 运行时不支持 `-tune uhq` 时自动回退到 `hq` 重试并缓存所选 tune，避免硬件加速被永久判为不可用。
+
 ## 0.7.1 — 2026-12-30
 
 ### Fixed

@@ -272,27 +272,46 @@ def _selftest_encode(tools: ToolSet, backend: str) -> tuple[bool, str]:
     workdir = tempfile.mkdtemp(prefix="mediaslim-hwcheck-")
     out = os.path.join(workdir, "probe.mp4")
     encoder = "hevc_nvenc" if backend == "nvenc" else "hevc_videotoolbox"
-    # Turing+ NVENC requires width >= 129 for HEVC; 128-wide clips fail with EINVAL.
-    cmd = [
-        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-        "-f", "lavfi", "-i", "testsrc2=size=256x144:rate=10", "-t", "0.3",
-        "-frames:v", "3", "-c:v", encoder,
-    ]
-    if backend == "nvenc":
-        cmd += ["-profile:v", "main", "-preset", "p7", "-tune",
-                _nvenc_tune_for_ffmpeg(tools.ffmpeg), "-rc", "vbr", "-cq", "30", "-b:v", "0"]
-    else:
-        cmd += ["-profile:v", "main", "-q:v", "60", "-b:v", "0",
-                "-allow_sw", "0", "-realtime", "0", "-prio_speed", "0"]
-    cmd += ["-pix_fmt", "yuv420p", "-an", "-f", "mp4", out]
-    try:
-        r = run_tool(cmd, 30)
+
+    def build_command(tune: str | None) -> list[str]:
+        # Turing+ NVENC requires width >= 129 for HEVC; 128-wide clips fail with EINVAL.
+        cmd = [
+            tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "testsrc2=size=256x144:rate=10", "-t", "0.3",
+            "-frames:v", "3", "-c:v", encoder,
+        ]
+        if backend == "nvenc":
+            cmd += ["-profile:v", "main", "-preset", "p7", "-tune", tune or "hq",
+                    "-rc", "vbr", "-cq", "30", "-b:v", "0"]
+        else:
+            cmd += ["-profile:v", "main", "-q:v", "60", "-b:v", "0",
+                    "-allow_sw", "0", "-realtime", "0", "-prio_speed", "0"]
+        cmd += ["-pix_fmt", "yuv420p", "-an", "-f", "mp4", out]
+        return cmd
+
+    def attempt(tune: str | None) -> tuple[bool, str]:
+        try:
+            r = run_tool(build_command(tune), 30)
+        except Exception as exc:
+            return False, f"{type(exc).__name__}: {exc}"
         if r.returncode != 0 or not os.path.isfile(out) or os.path.getsize(out) <= 0:
             err = (r.stderr or r.stdout or f"ffmpeg 退出码 {r.returncode}").strip()
             return False, err[-600:]
         return True, ""
-    except Exception as exc:
-        return False, f"{type(exc).__name__}: {exc}"
+
+    try:
+        tune = _nvenc_tune_for_ffmpeg(tools.ffmpeg) if backend == "nvenc" else None
+        ok, detail = attempt(tune)
+        if not ok and backend == "nvenc" and tune == "uhq":
+            try:
+                if os.path.exists(out):
+                    os.unlink(out)
+            except OSError:
+                pass
+            ok, detail = attempt("hq")
+            if ok:
+                _TUNE_CACHE[tools.ffmpeg] = "hq"
+        return ok, detail
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

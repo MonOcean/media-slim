@@ -75,6 +75,7 @@ SKIP_REASON_LABELS = {
     ErrorCodes.VIDEO_STREAM_UNSUPPORTED: "视频流数量不受支持",
     ErrorCodes.ANIMATED_UNSUPPORTED: "动态图片",
     ErrorCodes.METADATA_UNSUPPORTED: "WebP 无法保留元数据",
+    ErrorCodes.VIDEO_METADATA_UNSUPPORTED: "视频流元数据无法安全保留",
     ErrorCodes.SOURCE_UNREADABLE: "无法读取源文件",
     ErrorCodes.HDR_IMAGE_UNSUPPORTED: "HDR 图片不支持",
     ErrorCodes.RAW_UNSUPPORTED: "RAW 图片不支持",
@@ -346,6 +347,34 @@ def _unsupported_video_reason(probe: VideoProbe) -> str | None:
     return None
 
 
+def _video_metadata_unsupported_reason(probe: VideoProbe) -> str | None:
+    """Detect stream tags FFmpeg's MP4 muxer cannot preserve.
+
+    The muxer writes a single track ``name`` atom from the ``title`` metadata key
+    and cannot write track ``title`` atoms or language-suffixed track names.
+    """
+    streams = [
+        *probe.video_streams, *probe.audio_streams, *probe.subtitle_streams,
+    ]
+    for stream in streams:
+        tags = {
+            str(key).casefold(): str(value)
+            for key, value in (stream.tags or {}).items()
+            if str(value).strip()
+        }
+        suffixed = sorted(k for k in tags if k.startswith(("name-", "title-")))
+        if suffixed:
+            return (
+                f"流 {stream.index} 含 MP4 无法保留的语言后缀轨道名："
+                + ", ".join(suffixed)
+            )
+        if "title" in tags:
+            if "name" in tags:
+                return f"流 {stream.index} 同时含 name 与 title，MP4 仅能保存一个轨道名"
+            return f"流 {stream.index} 含 MP4 无法保留的 title 标签"
+    return None
+
+
 def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                   exif_pool: exiftool.ExifToolPool | None = None) -> bool:
     """Fill source quality + effective params. Return True when the item stays a candidate."""
@@ -393,6 +422,11 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
             reason = _unsupported_video_reason(probe)
             if reason:
                 _skip_item(store, item, reason, f"视频特性当前无法安全保留：{reason}")
+                return False
+            metadata_reason = _video_metadata_unsupported_reason(probe)
+            if metadata_reason:
+                _skip_item(store, item, ErrorCodes.VIDEO_METADATA_UNSUPPORTED,
+                           f"视频流元数据无法安全保留：{metadata_reason}；跳过并保留源文件")
                 return False
             signals = mediaprobe.video_quality_signals(probe)
             assessment = evaluate_video(signals)
@@ -1046,6 +1080,32 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
         _cleanup_file(store, fs, job, item)
 
 
+def _stream_name_metadata_args(probe: VideoProbe) -> list[str]:
+    """Map stream ``name`` tags to ``title`` so the MP4 muxer writes track ``name`` atoms.
+
+    The MOV/MP4 muxer writes the track ``name`` atom from the stream metadata key
+    ``title``, while the demuxer exposes that atom as the stream tag ``name``.
+    Sources with a stream ``title`` or language-suffixed track names are skipped at
+    preflight because MP4 cannot carry them.
+    """
+    args: list[str] = []
+    streams = [*probe.video_streams, *probe.audio_streams, *probe.subtitle_streams]
+    for stream in streams:
+        tags = {
+            str(key).casefold(): str(value)
+            for key, value in (stream.tags or {}).items()
+            if str(value).strip()
+        }
+        if "title" in tags or any(
+            key.startswith(("name-", "title-")) for key in tags
+        ):
+            continue
+        name = tags.get("name")
+        if name:
+            args += [f"-metadata:s:{stream.index}", f"title={name}"]
+    return args
+
+
 def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe,
                        effective: int, preset: str, *, x265_preset: str | None = None,
                        progress: bool = False, hardware_decode: str | None = None,
@@ -1063,6 +1123,7 @@ def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe
     if hardware_decode:
         args += ["-hwaccel", hardware_decode]
     args += ["-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0"]
+    args += _stream_name_metadata_args(probe)
     if hardware_backend:
         quality = hardware.hardware_quality_params(hardware_backend, effective)
         if hardware_backend == "nvenc":
@@ -1130,6 +1191,11 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
     reason = _unsupported_video_reason(source_probe)
     if reason:
         _skip_item(store, item, reason, "视频特性不支持")
+        return
+    metadata_reason = _video_metadata_unsupported_reason(source_probe)
+    if metadata_reason:
+        _skip_item(store, item, ErrorCodes.VIDEO_METADATA_UNSUPPORTED,
+                   f"视频流元数据无法安全保留：{metadata_reason}；跳过并保留源文件")
         return
     args = _video_encode_args(tools, original, temp, source_probe, effective, job["preset"],
                               x265_preset=_job_x265_preset(job), progress=True,
