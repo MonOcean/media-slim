@@ -1,4 +1,4 @@
-"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v5)."""
+"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v6)."""
 
 import pytest
 
@@ -134,6 +134,24 @@ def test_image_effective_quality_never_lowers_baseline():
     off = compute_effective_image(82, SourceQualityTier.VERY_LOW, False)
     assert "adaptive off" in off.reason
     assert "not applied" in off.reason
+
+
+def test_image_adaptive_caps_target_quality_to_source_jpeg_quality():
+    capped = compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=78)
+    assert capped.effective == 78
+    assert capped.source_quality_bound == 78
+    assert "source JPEG quality 78" in capped.reason
+    # Adaptive off ignores the source-quality cap and keeps baseline.
+    off = compute_effective_image(95, SourceQualityTier.NORMAL, False, source_jpeg_quality=78)
+    assert off.effective == 95
+    assert off.source_quality_bound is None
+    # A high-quality source never raises the target above baseline.
+    high = compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=98)
+    assert high.effective == 95
+    assert high.source_quality_bound is None
+    # Out-of-range estimates are clamped to a valid quality range.
+    assert compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=0).effective == 1
+    assert compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=200).effective == 95
 
 
 def test_video_pixels_use_display_dimensions_and_low_tier_cap():
@@ -278,7 +296,7 @@ def test_low_gain_defaults_to_ten_percent_and_can_be_overridden():
 
 def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     snap = create_snapshot()
-    assert snap.version == "quality-policy-v5"
+    assert snap.version == "quality-policy-v6"
     assert snap.image_floors["very_low"] == 93
     assert snap.image_floors["low"] == 90
     assert snap.video_caps["very_low"] == 18
@@ -301,7 +319,7 @@ def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
 
 
 def test_quality_policy_constant_surface_and_csharp_aliases():
-    assert QualityPolicy.Version == "quality-policy-v5"
+    assert QualityPolicy.Version == "quality-policy-v6"
     assert QualityPolicy.DefaultImageQuality == 82
     assert QualityPolicy.DefaultVideoCrf == 24
     assert QualityPolicy.VeryLowImageQualityFloor == 93
@@ -312,14 +330,14 @@ def test_quality_policy_constant_surface_and_csharp_aliases():
     assert a.tier == SourceQualityTier.VERY_LOW
     assert QualityPolicy.TierName(SourceQualityTier.VERY_LOW) == "very_low"
     assert QualityPolicy.LowGainThreshold(MediaMode.VIDEO) == 0.10
-    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v5"
+    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v6"
     # snake_case functions also exist as class attributes.
     assert QualityPolicy.evaluate_image is evaluate_image
     # Default policy version is stamped on assessments and effective params.
-    assert a.policy_version == "quality-policy-v5"
+    assert a.policy_version == "quality-policy-v6"
     assert (
         compute_effective(MediaMode.IMAGE, 82, SourceQualityTier.LOW, True).policy_version
-        == "quality-policy-v5"
+        == "quality-policy-v6"
     )
 
 

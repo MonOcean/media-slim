@@ -472,7 +472,16 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                 is_lossy=(item["kind"] == "JPEG"), format=info.format or item["kind"],
             )
             assessment = evaluate_image(signals)
-            effective = compute_effective_image(int(job["baseline"]), assessment.tier, bool(job["adaptive"]))
+            adaptive_on = bool(job["adaptive"])
+            source_jpeg_quality = (
+                info.jpeg_quality
+                if adaptive_on and is_lossless_preset(job["preset"]) and item["kind"] == "JPEG"
+                else None
+            )
+            effective = compute_effective_image(
+                int(job["baseline"]), assessment.tier, adaptive_on,
+                source_jpeg_quality=source_jpeg_quality,
+            )
             estimate_context = {
                 "kind": item["kind"],
                 "jpeg_quality": info.jpeg_quality,

@@ -7,7 +7,7 @@
 1. 只有 F8 可以删除源文件（trash 模式下为移入同级 `分析目录-trash`）。清理目标必须是 `cleanupTargetPath`，且绝不等于 `finalOutputPath`。同名视频只处理 `.orig` 备份；其他只处理原 `originalPath`。不覆盖回收站已有文件。
 2. F4、F5、F6 全部成功之前不得入清理队列；F8 前必须再验证输出摘要、`metadata_checks.passed`、清理目标摘要和 journal 路径角色。不要用“同路径的当前文件”或“源没变”替代快照验证。
 3. 元数据缺失 / 被改写 / 无法验证是失败，不是警告。唯一例外：预扫时已检测到并在预检中列出的 WebP 容器不支持字段（IPTC/Photoshop/File:Comment），且任务级 `allow_metadata_loss=1` 明确许可时，才可按该字段集合忽略；必须把被忽略字段写入 `metadata_checks.ignored_fields_json` 与报告。预扫未列出的字段、其他 required 字段缺失/改写、源快照变化仍必须失败或跳过，都不得提交、不清理。不要新增 silently strip、`-map_metadata -1`、放宽 `MetadataComparer` 或把 missing field 当作 OK 的捷径。未许可的 `METADATA_UNSUPPORTED` → `SKIPPED`；F4 才发现 → `FAILED`，都不提交、不清理。运行中不再要求用户审批。
-4. 低收益阈值默认 10%，按任务保存在 `jobs.min_saving_ratio` 且可调；自适应只能提高画质；不要为达到节省阈值降低已计算的有效 quality / CRF。
+4. 低收益阈值默认 10%，按任务保存在 `jobs.min_saving_ratio` 且可调；自适应只能提高画质；不要为达到节省阈值降低已计算的有效 quality / CRF（唯一例外：`lossless` 预设 JPEG 开启自适应时可按源 JPEG 估算质量上限下调目标 quality，以实现视觉相对源无损，不得用于通过低收益门槛）。
 5. 默认清理策略必须保留；开始按钮文案必须随策略变化：“开始转换并清理” / “开始转换（保留源文件）”。
 6. 不覆盖已有目标 / `.orig`，不自动加序号；临时输出只能叫 `.mediaslim.<uuid>.tmp`，永不成为正式输出。
 7. 跳过 / 失败 / 取消时不删除源；实际释放字节只在 F8 成功落账后计且只计一次。崩溃恢复不能自动开始新的 F8。

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `quality-policy-v6`：`lossless` 预设且启用源质量自适应时，JPEG 的有效 WebP quality 会按源 JPEG 量化表估算 quality 上限动态下调（`EffectiveQuality.source_quality_bound`），以“视觉相对源无损”为目标，避免用高于源画质的 quality 重编码导致体积增大；其他预设与视频规则不变，自适应关闭时仍使用基线。
+
 ## 0.7.4 — 2026-12-30
 
 ### Changed

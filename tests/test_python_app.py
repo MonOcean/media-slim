@@ -1259,6 +1259,34 @@ def test_video_metadata_unsupported_stream_tags_are_skipped_at_preflight(tmp_pat
     assert groups["VIDEO_METADATA_UNSUPPORTED"]["count"] == 3
 
 
+def test_lossless_jpeg_adaptive_caps_quality_to_estimated_source(tmp_path):
+    from PIL import Image
+    from mediaslim.mediaprobe import probe_image_info
+    store, _ = _store(tmp_path)
+    root = tmp_path / "src"
+    root.mkdir()
+    Image.new("RGB", (1400, 1000), (120, 140, 160)).save(
+        root / "photo.jpg", "JPEG", quality=75
+    )
+    info = probe_image_info(str(root / "photo.jpg"))
+    assert info.jpeg_quality is not None and info.jpeg_quality < 90
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, ToolSet(), str(root), mode="image", cleanup="keep",
+                             preset="lossless", adaptive=True, extract=False, concurrency=1)
+    item = store.get_items(job["id"])[0]
+    effective = json.loads(item["effective_params_json"])
+    assert effective["baseline"] == 95
+    assert effective["effective"] == info.jpeg_quality
+    assert effective["source_quality_bound"] == info.jpeg_quality
+
+    job_off = create_and_prepare(store, fs, ToolSet(), str(root), mode="image", cleanup="keep",
+                                 preset="lossless", adaptive=False, extract=False, concurrency=1)
+    item_off = store.get_items(job_off["id"])[0]
+    effective_off = json.loads(item_off["effective_params_json"])
+    assert effective_off["effective"] == 95
+    assert effective_off["source_quality_bound"] is None
+
+
 def test_video_preflight_estimate_context_and_bounds_from_probe(tmp_path, monkeypatch):
     import mediaslim.engine as eng
     from mediaslim.core.models import AudioStreamInfo, VideoProbe, VideoStreamInfo

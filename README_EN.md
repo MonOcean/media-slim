@@ -151,7 +151,7 @@ Four cleanup policies:
 | `low_quality` | 75 / `-m 4` | 27 / medium |
 | `custom` | 0–100 / `-m 4` | 0–51 / medium |
 
-“Lossless” means visually lossless: sources already reasonably compressed with sufficient quality (JPEG estimated quality ≥ 90, already HEVC/AV1/VP9, high bitrate bppf ≥ 0.15) offer little gain and are skipped; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning. Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18), never lower, and can be disabled; see `docs/QUALITY_POLICY_V5.md`. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
+“Lossless” means visually lossless: sources already reasonably compressed with sufficient quality (JPEG estimated quality ≥ 90, already HEVC/AV1/VP9, high bitrate bppf ≥ 0.15) offer little gain and are skipped; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning. Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18); `lossless`-preset JPEGs additionally cap the target quality at the estimated source JPEG quality (visually lossless relative to source, avoiding larger output from higher-quality re-encoding); it can be disabled; see `docs/QUALITY_POLICY_V6.md`. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
 
 ## CLI and data
 
@@ -209,7 +209,7 @@ The Python test suite covers core policy, path/state rules, metadata comparison,
 - Subdirectory fingerprint extraction reuses verified rows from a parent `file-fp.db`; conversion lineage backfill is still not wired in.
 - Hardware acceleration (advanced option) supports Windows NVIDIA RTX 30 series and later (NVENC/NVDEC) and macOS Apple M1 and later (VideoToolbox) using the provisional community baseline mapping `community-hardware-v1` (not yet calibrated on a real-device matrix); only 8-bit H.264/HEVC 4:2:0 SDR sources are supported, HDR/10-bit/other codecs are skipped with sources preserved, and hardware mode forces concurrency 1. VFR, multiple video streams, attachments/data streams, and non-`mov_text` subtitles are safely skipped.
 - Real Windows validation, long paths, SMB disconnects, tray/notifications, and similar cross-platform scenarios still need coverage.
-- The `quality-policy-v5` thresholds and lossless skip lines (JPEG estimated quality 90, video bppf 0.15) are still initial empirical values, not calibrated on a large real-device sample set.
+- The `quality-policy-v6` thresholds and lossless skip lines (JPEG estimated quality 90, video bppf 0.15) are still initial empirical values, not calibrated on a large real-device sample set.
 
 ## License
 

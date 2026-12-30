@@ -239,7 +239,15 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
             is_lossy=(candidate["kind"] == "JPEG"), format=pillow_fmt or candidate["kind"],
         )
         assessment = evaluate_image(signals)
-        effective_obj = compute_effective_image(baseline, assessment.tier, bool(adaptive))
+        source_jpeg_quality = (
+            info.jpeg_quality
+            if adaptive and is_lossless_preset(preset) and candidate["kind"] == "JPEG"
+            else None
+        )
+        effective_obj = compute_effective_image(
+            baseline, assessment.tier, bool(adaptive),
+            source_jpeg_quality=source_jpeg_quality,
+        )
         effective = int(effective_obj.effective)
         unsupported: list[str] = []
         idx = len(items)

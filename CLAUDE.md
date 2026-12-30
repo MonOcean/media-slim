@@ -28,7 +28,7 @@ CLI 主要子命令：`tools`、`scan`、`prepare`、`convert`、`run-job`、`ru
 
 ## 架构要点
 
-- **纯领域层 `mediaslim/core/`**：无 UI / 外部进程依赖。`quality.py` 实现 `quality-policy-v5`（lossless/general/low_quality/custom 预设、阈值、有效 quality/CRF、可配置低收益门槛默认 10%）；`path_policy.py` 计算路径角色、清理目标与同级 `A-trash` 回收站路径；`state_machine.py` 定义终态；`metadata_compare.py` 逐字段比对元数据。
+- **纯领域层 `mediaslim/core/`**：无 UI / 外部进程依赖。`quality.py` 实现 `quality-policy-v6`（lossless/general/low_quality/custom 预设、阈值、有效 quality/CRF、可配置低收益门槛默认 10%）；`path_policy.py` 计算路径角色、清理目标与同级 `A-trash` 回收站路径；`state_machine.py` 定义终态；`metadata_compare.py` 逐字段比对元数据。
 - **文件系统端口 `ports.py` + `platforms/`**：引擎只依赖 `Filesystem` 协议；Windows / macOS 适配器（共享 POSIX 基类）处理隐藏属性、大小写、Unicode、reparse/symlink 等差异；不支持平台直接拒绝。
 - **引擎 `engine.py`**：`create_and_prepare` 扫描 + 源目录写删探针 + 工具能力自检 + 质量/元数据基线 + WebP 不兼容元数据预扫；`run_job` 获取跨进程 job 锁后，以有界线程池处理 `QUEUED` item。每个文件独占 F0–F8 全流程（预检、编码、校验、提交、清理）。提交前写 F5 `commit` journal，删除前写 F8 `cleanup` journal。图片使用线程安全的 `ExifToolPool` 常驻会话，源/输出摘要、元数据与 probe/解码校验做文件内并行；`probe_video` 默认合并为单次 ffprobe 调用，若首帧不是主视频流（如音频流在前的文件）再回退一次 `-select_streams v:0` 取主视频首帧 side data，保持 HDR mastering/CLL 字段等价。
 - **任务库 `store.py`**：SQLite `jobs-python.db`（jobs / items / attempts / metadata_checks / journal），WAL + `busy_timeout`，**每线程连接**；绝不可让多个线程共享同一连接并发访问。`jobs.allow_metadata_loss` 与 `metadata_checks.ignored_fields_json` 由启动时增量迁移添加。
@@ -45,7 +45,7 @@ CLI 主要子命令：`tools`、`scan`、`prepare`、`convert`、`run-job`、`ru
 1. 只有 F8 的 `_cleanup_file` 可删除源文件（或按 `trash` 策略移入同级 `分析目录-trash`）；目标必须是重新计算出的 `cleanupTargetPath`，且绝不等于 `finalOutputPath`。同名视频只处理 `.orig` 备份，其他只处理原 `originalPath`；回收站目标冲突绝不覆盖。
 2. F4/F5/F6 全部成功前不得入清理队列；F8 删除前必须重新验证 metadata proof、输出与清理目标摘要、源大小/mtime、路径角色与 symlink/reparse 属性。不得用“当前文件未变”替代快照验证。
 3. 元数据缺失 / 被改写 / 无法验证是失败而非警告；唯一例外是预扫已列出且任务级 `allow_metadata_loss=1` 明确许可的 WebP 不支持字段（IPTC/Photoshop/File:Comment），此时才可按预扫字段集合忽略并记入 `metadata_checks.ignored_fields_json` 与报告。预扫未列出的字段、其他 required 字段缺失/改写、源快照变化仍须失败/跳过。不得新增静默 strip、`-map_metadata -1`、放宽 `MetadataComparer` 或把 missing field 当 OK。未许可的 `METADATA_UNSUPPORTED` → `SKIPPED`；F4 才发现 → `FAILED`，均不提交、不清理。
-4. 低收益门槛默认可调为 10%（任务级 `jobs.min_saving_ratio`，可在 UI/CLI/API 设置）；自适应只能提高画质，不得为过阈值降低已计算的有效 quality / CRF。
+4. 低收益门槛默认可调为 10%（任务级 `jobs.min_saving_ratio`，可在 UI/CLI/API 设置）；自适应只能提高画质，不得为过阈值降低已计算的有效 quality / CRF（唯一例外：`lossless` 预设 JPEG 开启自适应时可按源 JPEG 估算质量上限下调目标 quality，以实现视觉相对源无损，不得用于通过低收益门槛）。
 5. 默认清理策略保留；开始按钮文案必须随策略变化（“开始转换并清理” / “开始转换（保留源文件）”）。
 6. 不覆盖已有目标 / `.orig`，不自动加序号；临时输出只能叫 `.mediaslim.<uuid>.tmp`，永不成为正式输出。
 7. 跳过 / 失败 / 取消时不删除源；`released_bytes` 只在 F8 成功落账后计且只计一次；崩溃恢复不自动发起新的 F8。
@@ -55,7 +55,7 @@ CLI 主要子命令：`tools`、`scan`、`prepare`、`convert`、`run-job`、`ru
 ## 编辑约定
 
 - 中文文档与 UI 字符串；Python 使用类型标注；除现有 Flask / Pillow / pywebview 与测试依赖外尽量不加包。
-- 修改 `quality-policy-v5` 常量、预设或阈值时必须同步更新 `docs/QUALITY_POLICY_V5.md`、相关测试与策略版本。
+- 修改 `quality-policy-v6` 常量、预设或阈值时必须同步更新 `docs/QUALITY_POLICY_V6.md`、相关测试与策略版本。
 - 新增安全路径必须有测试；测试只使用 `tempfile` 临时目录与合成样本，不触碰真实媒体目录，不提交 `.tools/`、`.work/`、`artifacts/`、`*.db` 或任何密钥/个人路径。
 - 不创建未获许可的简化实现或用模拟数据绕过问题；遇到难以修复的问题应汇报而非降级健壮性。
 - 不无依据声称已知未完成项（Windows/macOS 签名/安装包、Windows 真机 SMB/长路径/占用验收、硬件编码跨设备矩阵标定/Windows NVIDIA 实机验收、真实样本阈值标定、lineage 回填、托盘/通知、视频关键帧缩略图）已完成。

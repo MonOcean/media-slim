@@ -151,7 +151,7 @@ python3 scripts/build_python_app.py --onefile    # 单文件（启动时解压�
 | `low_quality`（低质转化） | 75 / `-m 4` | 27 / medium |
 | `custom` | 0–100 / `-m 4` | 0–51 / medium |
 
-“无损”定义为视觉无损：原档已合理压缩且质量充足（JPEG 估算 quality ≥ 90、已是 HEVC/AV1/VP9、高码率 bppf ≥ 0.15）时继续转换收益较小，跳过并保留原档；PNG/BMP/TIFF 用 WebP 无损编码并逐字节校验像素；HDR/10-bit 色彩参数与音频流复制保留。选择非无损预设且清理策略会删除/移动原档时，界面与预检会显示风险提醒。源质量自适应默认开启：源分辨率/体积/码率偏低时自动提高画质下限（图片 quality 下限 90/93，视频 CRF 上限 20/18），只升不降，可关闭；详见 `docs/QUALITY_POLICY_V5.md`。最小节省比例默认 10%，可在高级选项中调整。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
+“无损”定义为视觉无损：原档已合理压缩且质量充足（JPEG 估算 quality ≥ 90、已是 HEVC/AV1/VP9、高码率 bppf ≥ 0.15）时继续转换收益较小，跳过并保留原档；PNG/BMP/TIFF 用 WebP 无损编码并逐字节校验像素；HDR/10-bit 色彩参数与音频流复制保留。选择非无损预设且清理策略会删除/移动原档时，界面与预检会显示风险提醒。源质量自适应默认开启：源分辨率/体积/码率偏低时自动提高画质下限（图片 quality 下限 90/93，视频 CRF 上限 20/18）；`lossless` 预设的 JPEG 额外按源 JPEG 估算画质动态下调目标 quality（最高不超过源画质，视觉相对源无损，避免高质量重编码导致体积变大）；可关闭；详见 `docs/QUALITY_POLICY_V6.md`。最小节省比例默认 10%，可在高级选项中调整。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
 
 ## 命令行与数据
 
@@ -209,7 +209,7 @@ python3 -m pytest tests -q
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；但仍未与转换 lineage 回填联动。
 - 硬件加速（高级选项）支持 Windows NVIDIA RTX 30 系及以上（NVENC/NVDEC）与 macOS Apple M1 及以上（VideoToolbox），采用社区经验基线映射 `community-hardware-v1`（尚未做真实设备矩阵标定），仅支持 8-bit H.264/HEVC 4:2:0 SDR 源；HDR/10-bit/其他编码等直接跳过并保留源文件，硬件模式固定并发 1；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等会安全跳过。
 - Windows 真机验证、长路径、SMB 断线、托盘/通知等跨平台场景仍需补充。
-- `quality-policy-v5` 的阈值与 lossless 跳过线（JPEG 估算 quality 90、视频 bppf 0.15）仍是最初经验值，未用大量真实设备样本校准。
+- `quality-policy-v6` 的阈值与 lossless 跳过线（JPEG 估算 quality 90、视频 bppf 0.15）仍是最初经验值，未用大量真实设备样本校准。
 
 ## 许可证
 

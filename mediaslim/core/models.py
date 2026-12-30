@@ -14,7 +14,7 @@ from enum import Enum
 
 #: Value of ``QualityPolicy.Version``.  Kept here so model defaults do not need
 #: a circular import of ``quality.py``.
-QUALITY_POLICY_VERSION = "quality-policy-v5"
+QUALITY_POLICY_VERSION = "quality-policy-v6"
 
 
 class _StrEnum(str, Enum):
@@ -354,6 +354,7 @@ class EffectiveQuality:
     adaptive_enabled: bool = False
     tier: SourceQualityTier = SourceQualityTier.NORMAL
     tier_bound: int | None = None
+    source_quality_bound: int | None = None
     reason: str = ""
     policy_version: str = QUALITY_POLICY_VERSION
 

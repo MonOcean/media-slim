@@ -27,7 +27,7 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v5"
+VERSION = "quality-policy-v6"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
@@ -441,7 +441,8 @@ def compute_effective(
 
 
 def compute_effective_image(
-    baseline: int, tier: SourceQualityTier, adaptive: bool
+    baseline: int, tier: SourceQualityTier, adaptive: bool,
+    source_jpeg_quality: int | None = None,
 ) -> EffectiveQuality:
     if baseline < 0 or baseline > 100:
         raise ValueError("baseline")
@@ -453,7 +454,14 @@ def compute_effective_image(
     else:
         floor = None
 
-    if not adaptive or floor is None:
+    source_cap: int | None = None
+    if adaptive and source_jpeg_quality is not None:
+        try:
+            source_cap = max(1, min(100, int(source_jpeg_quality)))
+        except (TypeError, ValueError):
+            source_cap = None
+
+    if not adaptive:
         return EffectiveQuality(
             mode=MediaMode.IMAGE,
             baseline=baseline,
@@ -462,14 +470,31 @@ def compute_effective_image(
             tier=tier,
             tier_bound=None,
             reason=(
-                f"normal tier: quality stays at baseline {baseline}"
-                if adaptive
-                else f"adaptive off: quality stays at baseline {baseline}; "
+                f"adaptive off: quality stays at baseline {baseline}; "
                 f"tier floor is not applied"
             ),
         )
+    if floor is None and source_cap is None:
+        return EffectiveQuality(
+            mode=MediaMode.IMAGE,
+            baseline=baseline,
+            effective=baseline,
+            adaptive_enabled=adaptive,
+            tier=tier,
+            tier_bound=None,
+            reason=f"normal tier: quality stays at baseline {baseline}",
+        )
 
-    effective = min(100, max(baseline, floor))
+    effective = baseline if floor is None else min(100, max(baseline, floor))
+    source_bound: int | None = None
+    reasons = [f"baseline {baseline}"]
+    if floor is not None:
+        reasons.append(f"{tier_name(tier)} floor {floor}")
+    if source_cap is not None and source_cap < effective:
+        effective = source_cap
+        source_bound = source_cap
+        reasons.append(f"source JPEG quality {source_cap} caps target")
+    reasons.append(f"-> {effective}")
     return EffectiveQuality(
         mode=MediaMode.IMAGE,
         baseline=baseline,
@@ -477,7 +502,8 @@ def compute_effective_image(
         adaptive_enabled=adaptive,
         tier=tier,
         tier_bound=floor,
-        reason=f"baseline {baseline}, {tier_name(tier)} floor {floor} -> max = {effective}",
+        source_quality_bound=source_bound,
+        reason=", ".join(reasons),
     )
 
 

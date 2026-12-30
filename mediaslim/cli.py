@@ -303,12 +303,12 @@ def cmd_version(args) -> int:
     payload = {
         "version": __version__,
         "display_version": display_version(),
-        "quality_policy": "quality-policy-v5",
+        "quality_policy": "quality-policy-v6",
     }
     if getattr(args, "json", False):
         _json(payload)
     else:
-        print(f"MediaSlim Python {display_version()} (quality-policy-v5)")
+        print(f"MediaSlim Python {display_version()} (quality-policy-v6)")
     return 0
 
 
