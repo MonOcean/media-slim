@@ -98,11 +98,12 @@ Tool lookup order: `MEDIASLIM_TOOL_DIR` → `tools/` next to the executable → 
 
 ```bash
 python3 -m pip install pyinstaller
-python3 scripts/build_python_app.py              # console-less desktop app
+python3 scripts/build_python_app.py              # console-less directory bundle (default)
 python3 scripts/build_python_app.py --console    # keep terminal logs for diagnostics
+python3 scripts/build_python_app.py --onefile    # single file (extracts to system temp at startup; not recommended)
 ```
 
-Output goes to `artifacts/<platform>-<arch>/`: `MediaSlim.app` on macOS, `MediaSlim.exe` on Windows. Builds must run on the target OS; PyInstaller cannot cross-compile. The standalone app opens the local UI on launch and creates the job database in the platform data directory. Code signing, notarisation, and installers for Windows/macOS are not finished yet.
+Output goes to `artifacts/<platform>-<arch>/`: `MediaSlim.app` on macOS, and a `MediaSlim/` directory containing `MediaSlim.exe` on Windows. The default onedir bundle never extracts runtime files into the system temp directory. Builds must run on the target OS; PyInstaller cannot cross-compile. The standalone app opens the local UI on launch and writes its job database, logs, caches and temporary files only to the sibling `MediaSlimData/` directory next to the executable, never to system data or temp directories. Code signing, notarisation, and installers for Windows/macOS are not finished yet.
 
 ## UI
 
@@ -176,10 +177,12 @@ python3 -m mediaslim retry-cleanup <jobId>
 - `--data-dir DIR`: override data directory
 - `--json`: machine-readable output
 
-Default data directories:
+Default data and temporary directory lives beside the executable:
 
-- Windows: `%LOCALAPPDATA%\MediaSlim\`
-- macOS: `~/Library/Application Support/MediaSlim/`
+- Windows: `<directory containing MediaSlim.exe>\MediaSlimData\`
+- macOS: `<directory containing MediaSlim.app>/MediaSlimData/`
+
+`tmp/` holds temporary files for the app, tool self-tests and child processes; `cache/` holds WebView cache. Explicit `--data-dir` / `MEDIASLIM_DATA_DIR` still take precedence. Per-file `.mediaslim.<uuid>.tmp` outputs and the root write/delete probe remain next to the source files because same-volume atomic rename and permission checks are safety requirements; they are not system temp files.
 
 The job database is `jobs-python.db`; reports are written to `reports/<jobId>/manifest.json` and `manifest.csv`. The source-directory fingerprint database is `file-fp.db` (written only by fingerprint extraction; duplicate analysis is read-only). Sample cache lives in the app data directory `samples/` and is cleaned at startup; it never writes to source directories.
 

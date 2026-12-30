@@ -125,7 +125,11 @@ def main() -> int:
             _shutdown_and_exit()
 
         _bind_close_hook(window, _on_close)
-        webview.start()
+        import inspect
+        if "storage_path" in inspect.signature(webview.start).parameters:
+            webview.start(storage_path=paths.cache)
+        else:
+            webview.start()
         if not closed["called"]:
             _on_close()
         return 0

@@ -101,11 +101,14 @@ jobs:
           $version = $env:GITHUB_REF_NAME.TrimStart('v')
           $exe = Get-ChildItem artifacts -Recurse -Filter MediaSlim.exe | Select-Object -First 1
           if ($null -eq $exe) { throw 'MediaSlim.exe not found after build' }
+          $appDir = $exe.Directory.FullName
           $stage = Join-Path $env:RUNNER_TEMP 'MediaSlim-win-x64'
           if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
           New-Item -ItemType Directory -Force $stage | Out-Null
-          Copy-Item $exe.FullName (Join-Path $stage 'MediaSlim.exe')
-          Copy-Item tools (Join-Path $stage 'tools') -Recurse -Force
+          $appStage = Join-Path $stage 'MediaSlim'
+          New-Item -ItemType Directory -Force $appStage | Out-Null
+          Copy-Item (Join-Path $appDir '*') $appStage -Recurse -Force
+          Copy-Item tools (Join-Path $appStage 'tools') -Recurse -Force
           Copy-Item tests\sample_media (Join-Path $stage 'sample-media') -Recurse -Force
           Copy-Item README.md, LICENSE, THIRD_PARTY.md $stage -Force
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "release/MediaSlim-${version}-windows-x64.zip" -CompressionLevel Optimal

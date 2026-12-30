@@ -320,7 +320,8 @@ def cmd_ui(args) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="mediaslim", description="MediaSlim Python edition（本地媒体压缩）")
-    p.add_argument("--data-dir", default=None, help="本地任务库/日志目录（默认按平台）")
+    p.add_argument("--data-dir", default=None,
+                   help="本地任务库/日志/临时目录（默认可执行文件同级 MediaSlimData）")
     sub = p.add_subparsers(dest="command")
 
     t = sub.add_parser("tools", help="查看外部工具")
@@ -441,6 +442,8 @@ def main(argv: list[str] | None = None) -> int:
         p.print_help()
         return 0
     try:
+        if getattr(args, "command", None) not in (None, "version", "scan", "duplicates"):
+            resolve_data_paths(getattr(args, "data_dir", None))
         return int(args.func(args))
     except KeyboardInterrupt:
         print("已中断", file=sys.stderr)

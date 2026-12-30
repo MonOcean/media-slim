@@ -98,11 +98,12 @@ python3 -m mediaslim ui
 
 ```bash
 python3 -m pip install pyinstaller
-python3 scripts/build_python_app.py              # 无控制台窗口的桌面应用
+python3 scripts/build_python_app.py              # 无控制台窗口的目录式桌面应用（默认）
 python3 scripts/build_python_app.py --console    # 保留终端日志，便于诊断
+python3 scripts/build_python_app.py --onefile    # 单文件（启动时解压到系统临时目录，不推荐）
 ```
 
-输出在 `artifacts/<平台>-<架构>/`：macOS 是 `MediaSlim.app`，Windows 是 `MediaSlim.exe`。构建必须在本机进行，PyInstaller 不能交叉编译。独立应用会在启动时打开本地界面，并在系统数据目录创建任务库。Windows/macOS 的代码签名、公证与安装包尚未完成。
+输出在 `artifacts/<平台>-<架构>/`：macOS 是 `MediaSlim.app`，Windows 是 `MediaSlim/` 目录（内含 `MediaSlim.exe`）。默认使用 onedir 目录包，启动时不会向系统临时目录解压运行文件。构建必须在本机进行，PyInstaller 不能交叉编译。独立应用会在启动时打开本地界面，所有任务库、日志、缓存与临时文件都写入可执行文件同级目录的 `MediaSlimData/`，不写系统数据目录或系统临时目录。Windows/macOS 的代码签名、公证与安装包尚未完成。
 
 ## 使用界面
 
@@ -176,10 +177,12 @@ python3 -m mediaslim retry-cleanup <jobId>
 - `--data-dir DIR`：覆盖数据目录
 - `--json`：机器可读输出
 
-数据默认目录：
+数据与临时目录默认位于可执行文件同级目录：
 
-- Windows：`%LOCALAPPDATA%\MediaSlim\`
-- macOS：`~/Library/Application Support/MediaSlim/`
+- Windows：`<MediaSlim.exe 所在目录>\MediaSlimData\`
+- macOS：`<MediaSlim.app 所在目录>/MediaSlimData/`
+
+其中 `tmp/` 用于程序、外部工具自检与子进程的临时文件，`cache/` 用于 WebView 缓存；显式传入的 `--data-dir` / `MEDIASLIM_DATA_DIR` 优先。转换过程中与源文件同目录创建的 `.mediaslim.<uuid>.tmp` 和根目录写/删探针仍保留在源文件旁，这是同卷原子替换和权限校验的安全要求，不属于系统临时目录。
 
 任务数据库是 `jobs-python.db`，报告保存在 `reports/<jobId>/manifest.json` 和 `manifest.csv`。源目录的特征库是 `file-fp.db`（只在特征提取时写入；重复分析只读）。试样缓存位于数据目录 `samples/`，启动时清理，不写源目录。
 

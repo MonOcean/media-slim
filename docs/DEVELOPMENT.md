@@ -70,15 +70,15 @@ python3 -m pip install pyinstaller
 python3 scripts/build_python_app.py
 ```
 
-默认输出无控制台的桌面应用：macOS `.app`、Windows `.exe`，位于 `artifacts/<平台>-<架构>/`。应用通过 pywebview 打开独立原生窗口（不唤起浏览器），构建脚本会收集 `webview` 后端资源；`--console` 用于诊断构建。PyInstaller 不能交叉编译；每个平台必须在对应系统构建。签名、公证、安装程序与 Windows pywebview 原生窗口验收尚未完成；仅 macOS arm64 在本地完成构建与启动冒烟。仅支持 Windows 和 macOS 构建。
+默认输出无控制台的桌面应用目录包（onedir）：macOS `.app`、Windows `MediaSlim/` 目录（内含 `MediaSlim.exe`），位于 `artifacts/<平台>-<架构>/`。默认 onedir 启动时不会向系统临时目录解压运行文件；`--onefile` 仍可显式选择但不推荐。应用通过 pywebview 打开独立原生窗口（不唤起浏览器），构建脚本会收集 `webview` 后端资源；`--console` 用于诊断构建。PyInstaller 不能交叉编译；每个平台必须在对应系统构建。签名、公证、安装程序与 Windows pywebview 原生窗口验收尚未完成；仅 macOS arm64 在本地完成构建与启动冒烟。仅支持 Windows 和 macOS 构建。
 
-Windows 构建固定传入 `--noupx`（避免 UPX 压缩壳触发杀毒误报），并在构建时生成 PE 版本资源（`CompanyName`/`ProductName`/`FileDescription`/`OriginalFilename`/版本号）与 manifest（`asInvoker`、`longPathAware`）。Release 工作流支持可选的 Authenticode 签名：配置 `WINDOWS_SIGNING_CERT_PFX_BASE64` 与 `WINDOWS_SIGNING_CERT_PASSWORD` 后会对 `MediaSlim.exe` 执行 `signtool`；未配置证书时跳过。若 360 等杀软仍静态误报，可用 `--onedir` 构建对比排查，并通过杀软官方误报反馈渠道提交样本；行为拦截（程序按用户选择删除/移动源文件）最终需代码签名与厂商白名单解决。
+Windows 构建固定传入 `--noupx`（避免 UPX 压缩壳触发杀毒误报），并在构建时生成 PE 版本资源（`CompanyName`/`ProductName`/`FileDescription`/`OriginalFilename`/版本号）与 manifest（`asInvoker`、`longPathAware`）。Release 工作流将 Windows 目录包与 `tools/` 一起打包，支持可选的 Authenticode 签名：配置 `WINDOWS_SIGNING_CERT_PFX_BASE64` 与 `WINDOWS_SIGNING_CERT_PASSWORD` 后会对 `MediaSlim.exe` 执行 `signtool`；未配置证书时跳过。若 360 等杀软仍静态误报，可通过杀软官方误报反馈渠道提交样本；行为拦截（程序按用户选择删除/移动源文件）最终需代码签名与厂商白名单解决。
 
 ## 数据位置
 
-- Windows：`%LOCALAPPDATA%\MediaSlim\`
-- macOS：`~/Library/Application Support/MediaSlim/`
-- `--data-dir` / `MEDIASLIM_DATA_DIR` 可覆盖；显式覆盖不可写时不会静默换目录。
+- 默认：可执行文件同级目录的 `MediaSlimData/`（Windows 为 `MediaSlim.exe` 同级，macOS 为 `MediaSlim.app` 同级；源码运行时为仓库根目录）；其中 `tmp/` 用于 Python `tempfile`、外部工具自检与子进程临时文件（同时设置 `TMP`/`TEMP`/`TMPDIR`），`cache/` 用于 WebView 缓存；`resolve_data_paths()` 负责切换全局临时目录。
+- `--data-dir` / `MEDIASLIM_DATA_DIR` 可覆盖；显式覆盖不可写时不会静默换目录。README 所述的 `MediaSlimData/` 是唯一默认写入位置，不写 `%LOCALAPPDATA%`、`Application Support` 或系统临时目录。
+- 例外（安全规则要求，不属于系统临时目录）：转换临时输出 `.mediaslim.<uuid>.tmp` 与根目录写/删探针保留在源文件旁，以保证同卷原子替换与权限校验。
 
 Python 任务库：`jobs-python.db`。报告：`reports/<job>/manifest.{json,csv}`。源目录特征库：`file-fp.db`。试样缓存：`samples/<sampleId>/`（启动时清理，不写源目录）。
 

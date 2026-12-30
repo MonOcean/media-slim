@@ -57,3 +57,17 @@ def test_pyinstaller_args_disable_upx_and_embed_windows_resources(tmp_path):
     )
     assert "--onedir" in onedir and "--console" in onedir
     assert "--version-file" not in onedir and "--manifest" not in onedir
+
+
+def test_build_script_defaults_to_onedir_and_keeps_onefile_opt_in():
+    script = _build_script()
+    parser = script.build_parser()
+    default = parser.parse_args([])
+    assert default.onefile is False
+    explicit = parser.parse_args(["--onefile"])
+    assert explicit.onefile is True
+    assert not (explicit.onefile and explicit.onedir)
+    assert script.build_pyinstaller_args(
+        ROOT, name="MediaSlim", console=False, onedir=not default.onefile,
+        dist_dir=Path("dist"), build_dir=Path("build"),
+    ).count("--onedir") == 1

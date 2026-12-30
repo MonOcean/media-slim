@@ -4,7 +4,8 @@
 Usage:
     python3 scripts/build_python_app.py --console
 
-Output: artifacts/<platform>/MediaSlim[.exe] (one-file).
+Output: artifacts/<platform>/MediaSlim[.app] (directory bundle by default so
+startup never extracts to the system temp directory).
 Requires: pip install pyinstaller
 """
 from __future__ import annotations
@@ -124,11 +125,20 @@ def build_pyinstaller_args(root: Path, *, name: str, console: bool, onedir: bool
     return py_args
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser()
     parser.add_argument("--console", action="store_true", help="keep a console window / terminal logging")
-    parser.add_argument("--onedir", action="store_true", help="use a directory bundle instead of one-file")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--onedir", action="store_true",
+                      help="use a directory bundle (default; no runtime temp extraction)")
+    mode.add_argument("--onefile", action="store_true",
+                      help="build a single-file executable (extracts to system temp at startup; not recommended)")
     parser.add_argument("--name", default="MediaSlim")
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parents[1]
@@ -170,7 +180,7 @@ def main() -> int:
         manifest_file.write_text(windows_manifest(version), encoding="utf-8")
 
     py_args = build_pyinstaller_args(
-        root, name=args.name, console=args.console, onedir=args.onedir,
+        root, name=args.name, console=args.console, onedir=not args.onefile,
         dist_dir=dist_dir, build_dir=build_dir,
         version_file=version_file, manifest_file=manifest_file,
     )

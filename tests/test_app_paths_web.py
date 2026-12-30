@@ -5,8 +5,58 @@ import os
 import pytest
 
 import mediaslim.app_paths as app_paths
-from mediaslim.app_paths import AppPaths, DataDirectoryError, resolve_data_paths
+from mediaslim.app_paths import AppPaths, DataDirectoryError, configure_process_temp, resolve_data_paths
 from mediaslim.web.server import create_app
+
+
+def test_default_data_dir_is_sibling_of_executable(tmp_path, monkeypatch):
+    exe = tmp_path / "app" / "MediaSlim.exe"
+    exe.parent.mkdir()
+    exe.write_bytes(b"exe")
+    monkeypatch.setattr(app_paths.sys, "platform", "win32")
+    monkeypatch.setattr(app_paths.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(app_paths.sys, "executable", str(exe))
+    assert app_paths._default_candidates() == [str(exe.parent / "MediaSlimData")]
+
+    app_exe = tmp_path / "Apps" / "MediaSlim.app" / "Contents" / "MacOS" / "MediaSlim"
+    app_exe.parent.mkdir(parents=True)
+    app_exe.write_bytes(b"exe")
+    monkeypatch.setattr(app_paths.sys, "platform", "darwin")
+    monkeypatch.setattr(app_paths.sys, "executable", str(app_exe))
+    assert app_paths._default_candidates() == [str(tmp_path / "Apps" / "MediaSlimData")]
+
+
+def test_resolve_data_paths_redirects_tempfile_and_env_to_sibling_dir(tmp_path, monkeypatch):
+    import shutil
+    import tempfile
+    monkeypatch.setattr(app_paths.sys, "platform", "win32")
+    monkeypatch.setattr(app_paths, "application_dir", lambda: str(tmp_path / "app"))
+    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
+    for key in ("TMP", "TEMP", "TMPDIR"):
+        monkeypatch.setenv(key, "")
+    paths = resolve_data_paths()
+    assert paths.root == str(tmp_path / "app" / "MediaSlimData")
+    assert paths.temp == str(tmp_path / "app" / "MediaSlimData" / "tmp")
+    assert os.path.isdir(paths.temp) and os.path.isdir(paths.cache)
+    assert tempfile.gettempdir() == paths.temp
+    for key in ("TMP", "TEMP", "TMPDIR"):
+        assert os.environ[key] == paths.temp
+    created = tempfile.mkdtemp(prefix="mediaslim-test-")
+    try:
+        assert os.path.dirname(created) == paths.temp
+    finally:
+        shutil.rmtree(created, ignore_errors=True)
+
+
+def test_configure_process_temp_creates_missing_tmp(tmp_path, monkeypatch):
+    import tempfile
+    paths = AppPaths(str(tmp_path / "data"))
+    monkeypatch.setattr(tempfile, "tempdir", tempfile.tempdir)
+    for key in ("TMP", "TEMP", "TMPDIR"):
+        monkeypatch.setenv(key, "")
+    configure_process_temp(paths)
+    assert os.path.isdir(paths.temp)
+    assert tempfile.tempdir == paths.temp
 
 
 def test_data_dir_falls_back_when_first_candidate_is_a_file(tmp_path, monkeypatch):

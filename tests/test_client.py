@@ -16,7 +16,12 @@ def _fake_webview():
         return object()
 
     mod.create_window = create_window
-    mod.start = lambda *a, **k: started.append(True)
+
+    def start(*a, storage_path=None, **k):
+        started.append(True)
+        created["storage_path"] = storage_path
+
+    mod.start = start
     return mod, created, started
 
 
@@ -36,6 +41,7 @@ def test_gui_opens_native_window_without_browser(tmp_path, monkeypatch):
     assert gui.main() == 0
     assert created["title"].startswith("MediaSlim v")
     assert created["url"].startswith("http://127.0.0.1:")
+    assert created["storage_path"] == paths.cache
     assert started == [True]
     assert shutdown == [True]
 

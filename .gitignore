@@ -21,6 +21,7 @@ htmlcov/
 Thumbs.db
 
 # Local runtime data, logs, reports and temporary media outputs
+MediaSlimData/
 *.db
 *.db-journal
 *.db-wal
