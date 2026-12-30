@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- 特征提取多并发优化：大批量特征计算（≥ 64 项且并发 > 1）改用 `ProcessPoolExecutor` 绕过 Python GIL；提取过程通过 `FingerprintStore.batch()` 延迟批量提交 SQLite 写入，避免逐行 `synchronous=FULL` fsync；CLI/GUI 入口调用 `multiprocessing.freeze_support()` 以支持打包应用。
+
 ## 0.7.5 — 2026-12-30
 
 ### Changed

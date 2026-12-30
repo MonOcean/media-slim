@@ -240,6 +240,26 @@ def test_extract_features_emits_monotonic_progress(tmp_path):
     assert compute_events[-1]["percent"] == 100.0
 
 
+def test_extract_features_large_image_batch_uses_process_pool(tmp_path):
+    from PIL import Image
+    source = tmp_path / "many"
+    source.mkdir()
+    for i in range(64):
+        Image.effect_noise((96, 96), 60).convert("RGB").save(
+            source / f"p{i}.jpg", "JPEG", quality=85
+        )
+    events = []
+    summary = extract_features(
+        create_filesystem(), ToolSet(), str(source), "image",
+        concurrency=2, progress_callback=events.append,
+    )
+    assert summary.files_seen == 64 and summary.computed == 64 and summary.failed == 0
+    with FingerprintStore(db_path_for_root(str(source))) as st:
+        rows = st.get_active_rows()
+        assert len(rows) == 64 and all(r["feature_state"] == "ok" for r in rows)
+    assert events[-1]["phase"] == "done" and events[-1]["percent"] == 100.0
+
+
 def test_extract_features_concurrency_validation_and_parallel(tmp_path):
     from PIL import Image
     from mediaslim.platforms import create_filesystem

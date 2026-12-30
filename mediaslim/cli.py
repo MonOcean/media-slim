@@ -433,6 +433,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    import multiprocessing
+    multiprocessing.freeze_support()
     if sys.platform not in ("win32", "darwin"):
         print("MediaSlim 仅支持 Windows 和 macOS。", file=sys.stderr)
         return 2

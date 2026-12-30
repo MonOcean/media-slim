@@ -11,7 +11,8 @@ from __future__ import annotations
 
 import csv
 import hashlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import json
 import math
 import os
@@ -32,6 +33,8 @@ from .tools import ToolSet, run_tool, run_tool_bytes
 PHASH_ALGO = "mediaslim-phash-dct-v1"
 KEYFRAME_ALGO = "mediaslim-keyframe-v1"
 DEFAULT_EXTRACT_CONCURRENCY = 8
+#: Batches at least this many feature computations use a process pool to bypass the GIL.
+FEATURE_PROCESS_POOL_MIN_ITEMS = 64
 APP_ID = "mediaslim-file-fp"
 
 
@@ -110,6 +113,7 @@ class FingerprintStore:
     def __init__(self, path: str, read_only: bool = False):
         self.path = path
         self.read_only = read_only
+        self._defer_commits = False
         if not read_only:
             os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
             self._conn = sqlite3.connect(path, timeout=5.0)
@@ -161,6 +165,36 @@ class FingerprintStore:
     def __exit__(self, *exc):
         self.close()
 
+    def _write(self, sql: str, params: Iterable = ()):
+        try:
+            cur = self._conn.execute(sql, params)
+            if not self._defer_commits:
+                self._conn.commit()
+            return cur
+        except Exception:
+            if not self._defer_commits:
+                self._conn.rollback()
+            raise
+
+    @contextmanager
+    def batch(self):
+        """Defer per-row commits so bulk extraction avoids one fsync per row."""
+        if self.read_only:
+            yield
+            return
+        previous = self._defer_commits
+        self._defer_commits = True
+        try:
+            yield
+            if not previous:
+                self._conn.commit()
+        except Exception:
+            if not previous:
+                self._conn.rollback()
+            raise
+        finally:
+            self._defer_commits = previous
+
     def is_initialized(self) -> bool:
         try:
             row = self._conn.execute("SELECT value FROM meta WHERE key='app_id'").fetchone()
@@ -172,12 +206,11 @@ class FingerprintStore:
         return {r[0]: r[1] for r in self._conn.execute("SELECT key,value FROM meta")}
 
     def set_meta(self, **values) -> None:
-        with self._conn:
-            for k, v in values.items():
-                self._conn.execute(
-                    "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (k, str(v)),
-                )
+        for k, v in values.items():
+            self._write(
+                "INSERT INTO meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (k, str(v)),
+            )
 
     def find_current(self, full_path: str, content_md5: str) -> dict | None:
         r = self._conn.execute(
@@ -194,8 +227,7 @@ class FingerprintStore:
         return dict(r) if r else None
 
     def supersede_path(self, full_path: str) -> None:
-        with self._conn:
-            self._conn.execute("UPDATE catalog SET state='superseded' WHERE full_path=? AND state='active'", (full_path,))
+        self._write("UPDATE catalog SET state='superseded' WHERE full_path=? AND state='active'", (full_path,))
 
     def add_snapshot(self, row: dict) -> int:
         fields = ["full_path", "content_md5", "size", "mtime_ns", "media_type", "state",
@@ -203,23 +235,21 @@ class FingerprintStore:
                   "low_information", "width", "height", "phash", "duration_ms",
                   "keyframe_count", "algo_version", "updated_at"]
         vals = [row.get(k) for k in fields]
-        with self._conn:
-            cur = self._conn.execute(
-                "INSERT INTO catalog(" + ",".join(fields) + ") VALUES(" + ",".join("?" for _ in fields) + ")",
-                vals,
-            )
-            return int(cur.lastrowid)
+        cur = self._write(
+            "INSERT INTO catalog(" + ",".join(fields) + ") VALUES(" + ",".join("?" for _ in fields) + ")",
+            vals,
+        )
+        return int(cur.lastrowid)
 
     def set_keyframes(self, file_id: int, frames: Iterable[dict]) -> None:
-        with self._conn:
-            self._conn.execute("DELETE FROM video_keyframes WHERE file_id=?", (file_id,))
-            for i, f in enumerate(frames):
-                self._conn.execute(
-                    "INSERT INTO video_keyframes(file_id,seq,timestamp_ms,phash,scene_score,low_information) "
-                    "VALUES(?,?,?,?,?,?)",
-                    (file_id, i, int(f.get("timestamp_ms", i * 1000)), f.get("phash", "0" * 16),
-                     float(f.get("scene_score", 0.5)), int(bool(f.get("low_information", False)))),
-                )
+        self._write("DELETE FROM video_keyframes WHERE file_id=?", (file_id,))
+        for i, f in enumerate(frames):
+            self._write(
+                "INSERT INTO video_keyframes(file_id,seq,timestamp_ms,phash,scene_score,low_information) "
+                "VALUES(?,?,?,?,?,?)",
+                (file_id, i, int(f.get("timestamp_ms", i * 1000)), f.get("phash", "0" * 16),
+                 float(f.get("scene_score", 0.5)), int(bool(f.get("low_information", False)))),
+            )
 
     def get_active_rows(self) -> list[dict]:
         return [dict(r) for r in self._conn.execute(
@@ -407,6 +437,16 @@ def _ancestor_feature_dbs(root: str, child_db: str) -> list[str]:
     return donors
 
 
+def _compute_feature_task(mode: str, path: str, tools: ToolSet
+                          ) -> tuple[str, dict | None, str | None]:
+    try:
+        if mode == "image":
+            return path, compute_image_features(path), None
+        return path, compute_video_features(tools, path), None
+    except Exception as exc:
+        return path, None, str(exc) or type(exc).__name__
+
+
 def extract_features(fs, tools: ToolSet, root: str, scope: str = "both",
                      concurrency: int = DEFAULT_EXTRACT_CONCURRENCY,
                      progress_callback: Callable[[dict], None] | None = None
@@ -455,160 +495,165 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both",
             continue
     modes = ["image", "video"] if scope == "both" else [scope]
     try:
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            scanned: list[tuple[str, list[dict]]] = []
-            for mode in modes:
-                scan = scan_tree(fs, root, "image" if mode == "image" else "video",
-                                 include_webp=(mode == "image"))
-                items = scan.items
-                for item in items:
-                    seen.add(item["original_path"])
-                summary.files_seen += len(items)
-                scanned.append((mode, items))
-            total_items = sum(len(items) for _, items in scanned)
-            emit("scan", 0, total_items, 0.0)
+        with store.batch():
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                scanned: list[tuple[str, list[dict]]] = []
+                for mode in modes:
+                    scan = scan_tree(fs, root, "image" if mode == "image" else "video",
+                                     include_webp=(mode == "image"))
+                    items = scan.items
+                    for item in items:
+                        seen.add(item["original_path"])
+                    summary.files_seen += len(items)
+                    scanned.append((mode, items))
+                total_items = sum(len(items) for _, items in scanned)
+                emit("scan", 0, total_items, 0.0)
 
-            def hash_one(item: dict):
-                full = item["original_path"]
-                try:
-                    return item, md5_file(full), None
-                except Exception as exc:
-                    return item, None, exc
-
-            changed_by_mode: list[tuple[str, list[tuple[dict, str]]]] = []
-            hash_done = 0
-            for mode, items in scanned:
-                changed_items: list[tuple[dict, str]] = []
-                for item, md5, err in pool.map(hash_one, items):
-                    hash_done += 1
+                def hash_one(item: dict):
                     full = item["original_path"]
                     try:
-                        if err is not None or md5 is None:
-                            summary.failed += 1
-                            summary.errors.append(f"{full}: {err}")
-                            continue
-                        try:
-                            cur = store.find_current(full, md5)
-                            if cur and cur.get("feature_state") == "ok":
-                                summary.unchanged += 1
-                                continue
-                            if store.active_at_path(full) is not None:
-                                summary.changed += 1
-                            store.supersede_path(full)
-                            donor = None
-                            donor_store: FingerprintStore | None = None
-                            donor_source = ""
-                            for donor_path, dstore in donor_stores:
-                                row = dstore.find_donor(
-                                    md5, os.path.getsize(full),
-                                    "image" if mode == "image" else "video",
-                                )
-                                if row and row.get("algo_version") == (
-                                    PHASH_ALGO if mode == "image" else KEYFRAME_ALGO
-                                ):
-                                    donor, donor_store, donor_source = row, dstore, donor_path
-                                    break
-                            if donor is not None:
-                                st = os.stat(full)
-                                row = {
-                                    "full_path": full, "content_md5": md5, "size": st.st_size,
-                                    "mtime_ns": st.st_mtime_ns, "media_type": mode,
-                                    "state": "active", "feature_state": "ok",
-                                    "feature_origin": "reused", "feature_source_db": donor_source,
-                                    "lineage_id": None, "needs_reconciliation": 0,
-                                    "low_information": int(donor.get("low_information") or 0),
-                                    "width": donor.get("width"), "height": donor.get("height"),
-                                    "phash": donor.get("phash"), "duration_ms": donor.get("duration_ms"),
-                                    "keyframe_count": donor.get("keyframe_count"),
-                                    "algo_version": donor.get("algo_version"), "updated_at": utcnow(),
-                                }
-                                fid = store.add_snapshot(row)
-                                if mode == "video":
-                                    store.set_keyframes(fid, donor_store.get_keyframes(donor["id"]))
-                                summary.reused += 1
-                                continue
-                            changed_items.append((item, md5))
-                        except Exception as exc:
-                            summary.failed += 1
-                            summary.errors.append(f"{full}: {exc}")
-                    finally:
-                        emit("hash", hash_done, total_items,
-                             30.0 * hash_done / max(1, total_items), full)
-                changed_by_mode.append((mode, changed_items))
-
-            changed_total = sum(len(items) for _, items in changed_by_mode)
-            emit("compute", 0, changed_total, 30.0 if changed_total else 100.0)
-            computed_done = 0
-            for mode, changed_items in changed_by_mode:
-                if not changed_items:
-                    continue
-
-                def compute_one(entry: tuple[dict, str]):
-                    item, md5 = entry
-                    full = item["original_path"]
-                    try:
-                        if mode == "image":
-                            return item, md5, compute_image_features(full), None
-                        return item, md5, compute_video_features(tools, full), None
+                        return item, md5_file(full), None
                     except Exception as exc:
-                        return item, md5, None, exc
+                        return item, None, exc
 
-                for item, md5, feat, err in pool.map(compute_one, changed_items):
-                    full = item["original_path"]
-                    computed_done += 1
-                    try:
-                        if err is not None or feat is None:
-                            summary.failed += 1
-                            summary.errors.append(f"{full}: {err}")
-                            continue
+                changed_by_mode: list[tuple[str, list[tuple[dict, str]]]] = []
+                hash_done = 0
+                for mode, items in scanned:
+                    changed_items: list[tuple[dict, str]] = []
+                    for item, md5, err in pool.map(hash_one, items):
+                        hash_done += 1
+                        full = item["original_path"]
                         try:
-                            st = os.stat(full)
-                            if mode == "image":
-                                row = {
-                                    "full_path": full, "content_md5": md5, "size": st.st_size,
-                                    "mtime_ns": st.st_mtime_ns, "media_type": "image",
-                                    "state": "active", "feature_state": "ok",
-                                    "feature_origin": "computed", "feature_source_db": None,
-                                    "lineage_id": None, "needs_reconciliation": 0,
-                                    "low_information": int(feat["low_information"]),
-                                    "width": feat["width"], "height": feat["height"],
-                                    "phash": feat["phash"], "duration_ms": None,
-                                    "keyframe_count": None, "algo_version": PHASH_ALGO,
-                                    "updated_at": utcnow(),
-                                }
-                                store.add_snapshot(row)
-                            else:
-                                row = {
-                                    "full_path": full, "content_md5": md5, "size": st.st_size,
-                                    "mtime_ns": st.st_mtime_ns, "media_type": "video",
-                                    "state": "active", "feature_state": "ok",
-                                    "feature_origin": "computed", "feature_source_db": None,
-                                    "lineage_id": None, "needs_reconciliation": 0,
-                                    "low_information": int(feat["low_information"]),
-                                    "width": feat["width"], "height": feat["height"],
-                                    "phash": None, "duration_ms": feat["duration_ms"],
-                                    "keyframe_count": feat["keyframe_count"],
-                                    "algo_version": KEYFRAME_ALGO, "updated_at": utcnow(),
-                                }
-                                fid = store.add_snapshot(row)
-                                store.set_keyframes(fid, feat["frames"])
-                            summary.computed += 1
-                        except Exception as exc:
-                            summary.failed += 1
-                            summary.errors.append(f"{full}: {exc}")
-                    finally:
-                        percent = 30.0 + (70.0 * computed_done / changed_total
-                                          if changed_total else 70.0)
-                        emit("compute", computed_done, changed_total, percent, full)
-        # Mark active rows of scoped media types whose file no longer exists as missing.
-        all_rows = store.get_active_rows()
-        with store._conn:
+                            if err is not None or md5 is None:
+                                summary.failed += 1
+                                summary.errors.append(f"{full}: {err}")
+                                continue
+                            try:
+                                cur = store.find_current(full, md5)
+                                if cur and cur.get("feature_state") == "ok":
+                                    summary.unchanged += 1
+                                    continue
+                                if store.active_at_path(full) is not None:
+                                    summary.changed += 1
+                                store.supersede_path(full)
+                                donor = None
+                                donor_store: FingerprintStore | None = None
+                                donor_source = ""
+                                for donor_path, dstore in donor_stores:
+                                    row = dstore.find_donor(
+                                        md5, os.path.getsize(full),
+                                        "image" if mode == "image" else "video",
+                                    )
+                                    if row and row.get("algo_version") == (
+                                        PHASH_ALGO if mode == "image" else KEYFRAME_ALGO
+                                    ):
+                                        donor, donor_store, donor_source = row, dstore, donor_path
+                                        break
+                                if donor is not None:
+                                    st = os.stat(full)
+                                    row = {
+                                        "full_path": full, "content_md5": md5, "size": st.st_size,
+                                        "mtime_ns": st.st_mtime_ns, "media_type": mode,
+                                        "state": "active", "feature_state": "ok",
+                                        "feature_origin": "reused", "feature_source_db": donor_source,
+                                        "lineage_id": None, "needs_reconciliation": 0,
+                                        "low_information": int(donor.get("low_information") or 0),
+                                        "width": donor.get("width"), "height": donor.get("height"),
+                                        "phash": donor.get("phash"), "duration_ms": donor.get("duration_ms"),
+                                        "keyframe_count": donor.get("keyframe_count"),
+                                        "algo_version": donor.get("algo_version"), "updated_at": utcnow(),
+                                    }
+                                    fid = store.add_snapshot(row)
+                                    if mode == "video":
+                                        store.set_keyframes(fid, donor_store.get_keyframes(donor["id"]))
+                                    summary.reused += 1
+                                    continue
+                                changed_items.append((item, md5))
+                            except Exception as exc:
+                                summary.failed += 1
+                                summary.errors.append(f"{full}: {exc}")
+                        finally:
+                            emit("hash", hash_done, total_items,
+                                 30.0 * hash_done / max(1, total_items), full)
+                    changed_by_mode.append((mode, changed_items))
+
+                changed_all: list[tuple[str, dict, str]] = [
+                    (mode, item, md5)
+                    for mode, entries in changed_by_mode
+                    for item, md5 in entries
+                ]
+                changed_total = len(changed_all)
+                emit("compute", 0, changed_total, 30.0 if changed_total else 100.0)
+                if changed_total:
+                    use_processes = (
+                        workers > 1 and changed_total >= FEATURE_PROCESS_POOL_MIN_ITEMS
+                    )
+                    executor_cm = (
+                        ProcessPoolExecutor(max_workers=workers)
+                        if use_processes else nullcontext(pool)
+                    )
+                    with executor_cm as compute_pool:
+                        stream = compute_pool.map(
+                            _compute_feature_task,
+                            [mode for mode, _, _ in changed_all],
+                            [item["original_path"] for _, item, _ in changed_all],
+                            [tools for _ in changed_all],
+                        )
+                        for done_index, ((mode, item, md5), (path, feat, err)) in enumerate(
+                                zip(changed_all, stream), start=1):
+                            full = item["original_path"]
+                            try:
+                                if err is not None or feat is None:
+                                    summary.failed += 1
+                                    summary.errors.append(f"{full}: {err}")
+                                    continue
+                                try:
+                                    st = os.stat(full)
+                                    if mode == "image":
+                                        row = {
+                                            "full_path": full, "content_md5": md5, "size": st.st_size,
+                                            "mtime_ns": st.st_mtime_ns, "media_type": "image",
+                                            "state": "active", "feature_state": "ok",
+                                            "feature_origin": "computed", "feature_source_db": None,
+                                            "lineage_id": None, "needs_reconciliation": 0,
+                                            "low_information": int(feat["low_information"]),
+                                            "width": feat["width"], "height": feat["height"],
+                                            "phash": feat["phash"], "duration_ms": None,
+                                            "keyframe_count": None, "algo_version": PHASH_ALGO,
+                                            "updated_at": utcnow(),
+                                        }
+                                        store.add_snapshot(row)
+                                    else:
+                                        row = {
+                                            "full_path": full, "content_md5": md5, "size": st.st_size,
+                                            "mtime_ns": st.st_mtime_ns, "media_type": "video",
+                                            "state": "active", "feature_state": "ok",
+                                            "feature_origin": "computed", "feature_source_db": None,
+                                            "lineage_id": None, "needs_reconciliation": 0,
+                                            "low_information": int(feat["low_information"]),
+                                            "width": feat["width"], "height": feat["height"],
+                                            "phash": None, "duration_ms": feat["duration_ms"],
+                                            "keyframe_count": feat["keyframe_count"],
+                                            "algo_version": KEYFRAME_ALGO, "updated_at": utcnow(),
+                                        }
+                                        fid = store.add_snapshot(row)
+                                        store.set_keyframes(fid, feat["frames"])
+                                    summary.computed += 1
+                                except Exception as exc:
+                                    summary.failed += 1
+                                    summary.errors.append(f"{full}: {exc}")
+                            finally:
+                                percent = 30.0 + (70.0 * done_index / changed_total
+                                                  if changed_total else 70.0)
+                                emit("compute", done_index, changed_total, percent, full)
+            # Mark active rows of scoped media types whose file no longer exists as missing.
+            all_rows = store.get_active_rows()
             for r in all_rows:
                 if (scope == "both" or r["media_type"] == scope) and r["full_path"] not in seen and not os.path.exists(r["full_path"]):
-                    store._conn.execute("UPDATE catalog SET state='missing' WHERE id=?", (r["id"],))
+                    store._write("UPDATE catalog SET state='missing' WHERE id=?", (r["id"],))
                     summary.missing += 1
-        store.set_meta(index_state="complete", last_complete_at=utcnow(), last_scan_at=utcnow(),
-                       root_path=root, phash_algo_version=PHASH_ALGO, keyframe_algo_version=KEYFRAME_ALGO)
+            store.set_meta(index_state="complete", last_complete_at=utcnow(), last_scan_at=utcnow(),
+                           root_path=root, phash_algo_version=PHASH_ALGO, keyframe_algo_version=KEYFRAME_ALGO)
         emit("done", summary.files_seen, summary.files_seen, 100.0)
         return summary
     finally:

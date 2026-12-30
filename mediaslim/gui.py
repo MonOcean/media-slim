@@ -92,6 +92,8 @@ def _bind_close_hook(window, callback) -> None:
 
 
 def main() -> int:
+    import multiprocessing
+    multiprocessing.freeze_support()
     if sys.platform not in ("win32", "darwin"):
         _show_error("MediaSlim 仅支持 Windows 和 macOS。")
         return 2
