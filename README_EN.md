@@ -6,6 +6,8 @@
 
 Supports Windows and macOS only (Windows x64 / macOS arm64); platform differences such as file attributes, path semantics, case folding, and Unicode live behind dedicated adapters. Linux support has been removed.
 
+> **Warning: video re-encoding is generally not recommended.** It typically consumes a large amount of compute time (hours for long videos) while often producing no significant storage reduction. Prefer image processing, or only use it when the source video clearly has room to shrink.
+
 ## Vision: visually lossless, smaller storage
 
 Help people save disk space for image/video collections: reduce size as much as possible **without losses the human eye is likely to notice**, not chase the smallest file at any cost.
