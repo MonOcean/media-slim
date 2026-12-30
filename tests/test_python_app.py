@@ -1335,7 +1335,8 @@ def test_cancel_during_video_encode_stops_promptly_and_preserves_source(tmp_path
     monkeypatch.setattr(eng.mediaprobe, "probe_video", lambda tools, path: probe)
     started = threading.Event()
 
-    def fake_progress(cmd, timeout=120.0, *, on_progress=None, env=None, cancel_check=None):
+    def fake_progress(cmd, timeout=120.0, *, on_progress=None, env=None, cancel_check=None,
+                      stop_check=None):
         started.set()
         if on_progress:
             on_progress({"out_time_us": "50000000", "progress": "continue"})
@@ -1368,6 +1369,101 @@ def test_cancel_during_video_encode_stops_promptly_and_preserves_source(tmp_path
     assert not list(root.glob(".mediaslim.*"))
     assert store.counts(job["id"])["released_bytes"] == 0
     assert store.get_journals() == []
+
+
+def test_run_tool_progress_stop_check_kills_tool_promptly():
+    import sys
+    import time
+    import mediaslim.tools as tools_mod
+    started = time.monotonic()
+
+    def stop_check():
+        return time.monotonic() - started > 0.2
+
+    with pytest.raises(tools_mod.ToolStopped) as exc:
+        tools_mod.run_tool_progress(
+            [sys.executable, "-c", "import time; time.sleep(10)"], 5,
+            stop_check=stop_check,
+        )
+    assert time.monotonic() - started < 3
+    assert exc.value.reason == "stopped"
+
+
+def test_low_gain_early_stop_requires_progress_and_safety_margin(tmp_path):
+    from mediaslim.engine import _LowGainEarlyStop
+    temp = tmp_path / "out.tmp"
+    temp.write_bytes(b"x" * 900)
+    stop = _LowGainEarlyStop(str(temp), source_size=1000, duration_seconds=200.0,
+                             min_saving_ratio=0.10)
+    # Below 10% progress: never stop even if size looks large.
+    stop.observe({"out_time_us": "10000000", "progress": "continue"})  # 5%
+    assert not stop.should_stop()
+    # 10% progress is only 20s encoded (< 30s minimum): never stop.
+    stop.observe({"out_time_us": "20000000", "progress": "continue"})
+    assert not stop.should_stop()
+    # 50% progress (100s): projected saving 6% >= threshold - margin (5%) -> keep going.
+    temp.write_bytes(b"x" * 470)  # projected 940 -> saving 6%
+    stop.observe({"out_time_us": "100000000", "progress": "continue"})
+    assert not stop.should_stop()
+    # Projected saving 4% < 5% -> stop.
+    temp.write_bytes(b"x" * 480)  # projected 960 -> saving 4%
+    stop.observe({"out_time_us": "100000000", "progress": "continue"})
+    assert stop.should_stop()
+    assert "预估节省" in stop.stop_message
+
+
+def test_video_low_gain_early_stop_skips_and_preserves_source(tmp_path, monkeypatch):
+    import mediaslim.engine as eng
+    from mediaslim.core.models import VideoProbe, VideoStreamInfo
+    from mediaslim.tools import ToolStopped
+    store, _ = _store(tmp_path)
+    root = tmp_path / "src"
+    root.mkdir()
+    source = root / "long.mp4"
+    source.write_bytes(b"s" * 100)
+    st = source.stat()
+    job = store.create_job(str(root), "video", "after", "lossless", 18, True, False, 1,
+                           x265_preset="medium")
+    store.update_job(job["id"], status="READY",
+                     preflight_json=json.dumps({"passed": True}))
+    store.add_items(job["id"], [{
+        "relative_path": "long.mp4", "original_path": str(source),
+        "final_output_path": str(root / "out.mp4"), "backup_path": None,
+        "cleanup_target_path": str(source), "kind": "VIDEO",
+        "source_size": st.st_size, "source_mtime_ns": st.st_mtime_ns,
+    }])
+    item = store.get_items(job["id"])[0]
+    store.update_item(item["id"], state="ENCODING", effective_params_json='{"effective": 18}')
+    probe = VideoProbe(duration_seconds=100.0, video_streams=[VideoStreamInfo(
+        width=1920, height=1080, bit_depth=8, pixel_format="yuv420p",
+    )])
+    fs = create_filesystem()
+    temp = tmp_path / "out.mediaslim.tmp"
+    calls = []
+
+    def fake_progress(cmd, timeout=120.0, *, on_progress=None, cancel_check=None, env=None,
+                      stop_check=None):
+        calls.append(cmd)
+        temp.write_bytes(b"o" * 95)
+        on_progress({"out_time_us": "50000000", "progress": "continue"})
+        assert stop_check is not None and stop_check()
+        raise ToolStopped(cmd, stderr="early stop", reason="stopped")
+
+    monkeypatch.setattr(eng, "run_tool_progress", fake_progress)
+    eng._convert_video(store, fs, ToolSet(ffmpeg="ffmpeg"), job, item, str(temp),
+                       source_probe=probe, source_digest="d")
+    after = store.get_item(item["id"])
+    assert after["state"] == "SKIPPED"
+    assert after["error_code"] == "LOW_GAIN"
+    assert "编码中途预估节省" in after["error_message"]
+    assert source.read_bytes() == b"s" * 100
+    assert not temp.exists()
+    assert store.get_journals() == []
+    assert store.counts(job["id"])["released_bytes"] == 0
+    row = store._conn().execute(
+        "SELECT exit_code, output_size FROM attempts WHERE item_id=?", (item["id"],)
+    ).fetchone()
+    assert row is not None and row["exit_code"] is None and row["output_size"] == 95
 
 
 def test_video_encode_progress_percent_from_ffmpeg_fields():
@@ -1408,7 +1504,8 @@ def test_video_encode_timeout_reports_readable_error_and_attempt(tmp_path, monke
     temp = tmp_path / "clip.mediaslim.tmp"
     calls = []
 
-    def fake_progress(cmd, timeout=120.0, *, on_progress=None, cancel_check=None, env=None):
+    def fake_progress(cmd, timeout=120.0, *, on_progress=None, cancel_check=None, env=None,
+                      stop_check=None):
         calls.append((cmd, timeout))
         raise subprocess.TimeoutExpired(cmd, timeout, stderr="encoder stalled tail")
 

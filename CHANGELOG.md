@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- 视频编码中途低收益早停：编码进度 ≥ 10% 且已编码 ≥ 30 秒后按临时输出大小预测最终节省率，低于任务门槛减 5 个百分点安全余量时提前中止 ffmpeg、删除临时文件并以 `SKIPPED / LOW_GAIN` 保留源文件；未触发早停仍按真实输出大小判定，不改变有效 quality/CRF，也不触发提交或清理。
+
 ### Fixed
 
 - 修复视频流 `name` 标签在转换为 MP4 后丢失导致 `METADATA_MISMATCH` 的问题：将源流 `name` 映射为 ffmpeg 流 `title` 元数据以写出轨道 `udta/name` atom；对于 MP4 封装无法保留的流级 `title`、`name`+`title` 冲突及 QuickTime 语言后缀轨道名（`name-<lang>`/`title-<lang>`），在预检阶段以 `VIDEO_METADATA_UNSUPPORTED` 分组跳过并保留源文件，不再编码后误报元数据缺失；试样模式同步跳过。

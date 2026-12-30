@@ -162,8 +162,18 @@ class ToolCancelled(RuntimeError):
         self.stderr = stderr
 
 
+class ToolStopped(RuntimeError):
+    """Raised when a running tool is stopped early for a non-cancel reason."""
+
+    def __init__(self, cmd: list[str], stderr: str = "", reason: str = ""):
+        super().__init__(f"tool stopped: {reason}" if reason else "tool stopped")
+        self.cmd = cmd
+        self.stderr = stderr
+        self.reason = reason
+
+
 def run_tool_progress(cmd: list[str], timeout: float | None = 120.0, *,
-                      on_progress=None, cancel_check=None,
+                      on_progress=None, cancel_check=None, stop_check=None,
                       env: dict | None = None) -> subprocess.CompletedProcess:
     """Run a tool while reading ``key=value`` progress blocks from stdout.
 
@@ -224,6 +234,8 @@ def run_tool_progress(cmd: list[str], timeout: float | None = 120.0, *,
     deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
     timed_out = False
     cancelled = False
+    stopped = False
+    stop_reason = ""
     try:
         while True:
             if proc.poll() is not None:
@@ -233,6 +245,9 @@ def run_tool_progress(cmd: list[str], timeout: float | None = 120.0, *,
             if cancel_check is not None and cancel_check():
                 cancelled = True
                 stop_reason = "cancel"
+            elif stop_check is not None and stop_check():
+                stopped = True
+                stop_reason = "stopped"
             elif deadline is not None and time.monotonic() >= deadline:
                 timed_out = True
                 stop_reason = "timeout"
@@ -258,6 +273,8 @@ def run_tool_progress(cmd: list[str], timeout: float | None = 120.0, *,
         raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr)
     if cancelled:
         raise ToolCancelled(cmd, stderr)
+    if stopped:
+        raise ToolStopped(cmd, stderr, stop_reason)
     return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
 
 

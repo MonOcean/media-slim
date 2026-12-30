@@ -35,12 +35,19 @@ from .filelock import JobLockError, acquire_job_lock
 from .probe import probe_root, result_to_dict
 from .scanner import scan_tree
 from .store import JobStore, utcnow
-from .tools import ToolCancelled, ToolSet, run_tool, run_tool_bytes, run_tool_progress
+from .tools import (
+    ToolCancelled, ToolSet, ToolStopped, run_tool, run_tool_bytes, run_tool_progress,
+)
 
 
 ALLOWED_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
 #: Generous ceiling for long videos on slow CPUs; old 1h cap aborted legitimate encodes.
 VIDEO_ENCODE_TIMEOUT_SECONDS = 24 * 60 * 60
+#: Early low-gain abort thresholds: only stop once enough of the file has been encoded
+#: and the projected result is clearly below the job threshold.
+LOW_GAIN_EARLY_STOP_MIN_PROGRESS = 0.10
+LOW_GAIN_EARLY_STOP_MIN_SECONDS = 30.0
+LOW_GAIN_EARLY_STOP_MARGIN = 0.05
 ALLOWED_SUBTITLE = {"mov_text"}
 SKIPPED_GROUP_ITEM_LIMIT = 100
 
@@ -267,10 +274,13 @@ def video_encode_progress_percent(fields: dict, duration_seconds: float | None) 
     return max(0.0, min(100.0, pct))
 
 
-def _video_progress_callback(store: JobStore, item_id: int, duration_seconds: float | None):
+def _video_progress_callback(store: JobStore, item_id: int, duration_seconds: float | None,
+                             early_stop: "_LowGainEarlyStop | None" = None):
     last_bucket = [-1]
 
     def on_progress(fields: dict) -> None:
+        if early_stop is not None:
+            early_stop.observe(fields)
         pct = video_encode_progress_percent(fields, duration_seconds)
         if pct is None:
             return
@@ -281,6 +291,51 @@ def _video_progress_callback(store: JobStore, item_id: int, duration_seconds: fl
         store.update_item(item_id, encode_progress=pct)
 
     return on_progress
+
+
+class _LowGainEarlyStop:
+    """Stop an in-flight encode when projected saving is clearly below the threshold."""
+
+    def __init__(self, temp_path: str, source_size: int, duration_seconds: float | None,
+                 min_saving_ratio: float):
+        self.temp_path = temp_path
+        self.source_size = int(source_size)
+        self.duration_seconds = duration_seconds
+        self.min_saving_ratio = float(min_saving_ratio)
+        self.stop_message = ""
+        self.observed_size = 0
+        self.observed_progress = 0.0
+
+    def observe(self, fields: dict) -> None:
+        if self.stop_message:
+            return
+        if not self.duration_seconds or self.duration_seconds <= 0 or self.source_size <= 0:
+            return
+        pct = video_encode_progress_percent(fields, self.duration_seconds)
+        if pct is None or pct >= 100.0:
+            return
+        self.observed_progress = pct
+        if pct / 100.0 < LOW_GAIN_EARLY_STOP_MIN_PROGRESS:
+            return
+        if self.duration_seconds * pct / 100.0 < LOW_GAIN_EARLY_STOP_MIN_SECONDS:
+            return
+        try:
+            size = os.path.getsize(self.temp_path)
+        except OSError:
+            return
+        if size <= 0:
+            return
+        self.observed_size = size
+        predicted_size = size * 100.0 / pct
+        predicted_saving = (self.source_size - predicted_size) / float(self.source_size)
+        if predicted_saving < self.min_saving_ratio - LOW_GAIN_EARLY_STOP_MARGIN:
+            self.stop_message = (
+                f"编码中途预估节省 {predicted_saving * 100:.1f}% 低于门槛 "
+                f"{self.min_saving_ratio * 100:g}%（已编码 {pct:.0f}%），提前停止并保留源文件"
+            )
+
+    def should_stop(self) -> bool:
+        return bool(self.stop_message)
 
 
 def _tool_output_text(value) -> str:
@@ -1204,12 +1259,19 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
                               nvenc_tune=nvenc_tune_value)
     started_at = utcnow()
     cancel_check = _cancel_requested_checker(store, job["id"])
+    min_saving = _job_min_saving_ratio(job, MediaMode.VIDEO)
+    early_stop = _LowGainEarlyStop(
+        temp, source_size, source_probe.duration_seconds, min_saving,
+    )
 
     def run_encode():
         return run_tool_progress(
             args, VIDEO_ENCODE_TIMEOUT_SECONDS,
-            on_progress=_video_progress_callback(store, item["id"], source_probe.duration_seconds),
+            on_progress=_video_progress_callback(
+                store, item["id"], source_probe.duration_seconds, early_stop=early_stop,
+            ),
             cancel_check=cancel_check,
+            stop_check=early_stop.should_stop,
         )
 
     try:
@@ -1223,6 +1285,14 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
                           _tool_output_text(exc.stderr)[-2000:], effective, None,
                           started_at=started_at)
         raise
+    except ToolStopped as exc:
+        store.add_attempt(item["id"], encoder_name, _j(args[1:]), None,
+                          _tool_output_text(exc.stderr)[-2000:], effective,
+                          early_stop.observed_size or None, started_at=started_at)
+        _delete_temp(fs, temp)
+        _skip_item(store, item, ErrorCodes.LOW_GAIN,
+                   early_stop.stop_message or "编码中途预估节省不足，提前停止并保留源文件")
+        return
     except subprocess.TimeoutExpired as exc:
         stderr_tail = _tool_output_text(exc.stderr)[-2000:]
         store.add_attempt(item["id"], encoder_name, _j(args[1:]), None, stderr_tail,
@@ -1270,7 +1340,6 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
     store.save_metadata_check(item["id"], passed=True, missing_fields=list(cmp.missing_fields),
                               changed_fields=list(cmp.changed_fields),
                               source_digest=item.get("source_digest"), output_digest=out_digest)
-    min_saving = _job_min_saving_ratio(job, MediaMode.VIDEO)
     if not meets_low_gain_threshold(MediaMode.VIDEO, source_size, out_size, min_saving):
         _skip_item(store, item, ErrorCodes.LOW_GAIN,
                    f"视频节省不足 {min_saving * 100:g}%，跳过并保留源文件")

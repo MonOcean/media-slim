@@ -117,6 +117,7 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 - 要求 `sourceSize > outputSize` 且 `saving >= min_saving_ratio`；不达标 → `SKIPPED LOW_GAIN`（删临时输出、不提交、保留源）。
 - 自适应提高质量后若变成低收益，仍跳过；**不能为通过阈值降低已经计算的有效 quality / CRF**，也不能回退到更低基线。
 - 阈值可调低（例如默认 10%），但降低门槛只影响是否提交，不会改变有效 quality/CRF。
+- 长视频编码中途早停：当编码进度 ≥ 10% 且已编码 ≥ 30 秒后，按当前临时输出大小与进度预测最终大小；若预测节省率低于 `min_saving_ratio - 0.05`（预留 5 个百分点安全余量，避免片头场景差异误判），中止 ffmpeg、删除临时文件、记录尝试并标记 `SKIPPED LOW_GAIN`，保留源文件且不提交/不清理。未触发早停的继续完整编码，最终仍以真实输出大小判定；早停不改变有效 quality/CRF。常量：`LOW_GAIN_EARLY_STOP_MIN_PROGRESS = 0.10`、`LOW_GAIN_EARLY_STOP_MIN_SECONDS = 30.0`、`LOW_GAIN_EARLY_STOP_MARGIN = 0.05`（`engine.py`）。
 - 图片 WebP/HEIC/AVIF 等已高效格式在扫描阶段排除；视频在 `lossless` 预设跳过 HEVC/AV1/VP9，其他预设保持现有转换规则（转换前仍做全部安全/元数据校验）。
 
 ## 记录
