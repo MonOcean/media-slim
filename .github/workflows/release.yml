@@ -40,6 +40,8 @@ jobs:
         include:
           - os: windows-latest
             platform: windows-x64
+          - os: macos-latest
+            platform: macos-arm64
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -55,6 +57,16 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: python scripts/install_windows_tools.py --dest tools
+
+      - name: Verify macOS arm64 runner
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          arch="$(uname -m)"
+          if [ "$arch" != "arm64" ]; then
+            echo "Expected an arm64 macOS runner, got $arch" >&2
+            exit 1
+          fi
 
       - name: Build standalone application
         run: python scripts/build_python_app.py
@@ -112,6 +124,26 @@ jobs:
           Copy-Item tests\sample_media (Join-Path $stage 'sample-media') -Recurse -Force
           Copy-Item README.md, LICENSE, THIRD_PARTY.md $stage -Force
           Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "release/MediaSlim-${version}-windows-x64.zip" -CompressionLevel Optimal
+
+      - name: Package macOS ZIP
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p release
+          version="${GITHUB_REF_NAME#v}"
+          app="$(find artifacts -type d -name 'MediaSlim.app' -print -quit)"
+          if [ -z "$app" ]; then
+            echo "MediaSlim.app not found after build" >&2
+            exit 1
+          fi
+          stage="$RUNNER_TEMP/MediaSlim-mac"
+          rm -rf "$stage"
+          mkdir -p "$stage"
+          cp -R "$app" "$stage/MediaSlim.app"
+          cp -R tests/sample_media "$stage/sample-media"
+          cp README.md LICENSE THIRD_PARTY.md "$stage/"
+          (cd "$stage" && zip -q -r -y "$GITHUB_WORKSPACE/release/MediaSlim-${version}-macos-arm64.zip" MediaSlim.app sample-media README.md LICENSE THIRD_PARTY.md)
 
       - uses: actions/upload-artifact@v4
         with:

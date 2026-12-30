@@ -1,13 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Release 工作流新增 macOS arm64 构建任务（`macos-latest` 上校验 arm64 后构建 onedir `.app` 并打包 `MediaSlim-<版本>-macos-arm64.zip`），与 Windows 资产一起发布。
+
 ## 0.7.3 — 2026-12-30
 
 ### Changed
 
 - 独立应用的所有运行数据、缓存与临时文件统一写入可执行文件同级 `MediaSlimData/`（macOS 为 `.app` 同级；含 `tmp/` 与 WebView `cache/`），不再写 `%LOCALAPPDATA%`、`Application Support` 或系统临时目录；Python `tempfile` 与子进程 `TMP`/`TEMP`/`TMPDIR` 同步重定向。打包默认改为 onedir 目录包（避免 onefile 启动时向系统临时目录解压），Windows 发布 zip 布局调整为 `MediaSlim/MediaSlim.exe`。
 - 预检空间估算改为分段经验模型并输出区间：图片按格式/估算 JPEG quality 与预设估算；视频分离流复制的音频/容器字节，按源编码 bppf、分辨率/帧率/时长、有效 CRF、x265 preset、硬件后端与 10-bit 调整目标码率；UI 显示“预计可省”区间，空间峰值与可用空间检查改用保守高界，并明确标注为估算。
-- Windows 打包加固以降低杀毒软件误报：PyInstaller 固定 `--noupx`，补充 PE 版本资源与 manifest（`asInvoker`、`longPathAware`）；Release 工作流支持通过 `WINDOWS_SIGNING_CERT_PFX_BASE64` / `WINDOWS_SIGNING_CERT_PASSWORD` 配置可选的 Authenticode 签名。
-
 - Windows 打包加固以降低杀毒软件误报：PyInstaller 固定 `--noupx`，补充 PE 版本资源与 manifest（`asInvoker`、`longPathAware`）；Release 工作流支持通过 `WINDOWS_SIGNING_CERT_PFX_BASE64` / `WINDOWS_SIGNING_CERT_PASSWORD` 配置可选的 Authenticode 签名。
 
 ## 0.7.2 — 2026-12-30
