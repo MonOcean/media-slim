@@ -72,6 +72,8 @@ python3 scripts/build_python_app.py
 
 默认输出无控制台的桌面应用：macOS `.app`、Windows `.exe`，位于 `artifacts/<平台>-<架构>/`。应用通过 pywebview 打开独立原生窗口（不唤起浏览器），构建脚本会收集 `webview` 后端资源；`--console` 用于诊断构建。PyInstaller 不能交叉编译；每个平台必须在对应系统构建。签名、公证、安装程序与 Windows pywebview 原生窗口验收尚未完成；仅 macOS arm64 在本地完成构建与启动冒烟。仅支持 Windows 和 macOS 构建。
 
+Windows 构建固定传入 `--noupx`（避免 UPX 压缩壳触发杀毒误报），并在构建时生成 PE 版本资源（`CompanyName`/`ProductName`/`FileDescription`/`OriginalFilename`/版本号）与 manifest（`asInvoker`、`longPathAware`）。Release 工作流支持可选的 Authenticode 签名：配置 `WINDOWS_SIGNING_CERT_PFX_BASE64` 与 `WINDOWS_SIGNING_CERT_PASSWORD` 后会对 `MediaSlim.exe` 执行 `signtool`；未配置证书时跳过。若 360 等杀软仍静态误报，可用 `--onedir` 构建对比排查，并通过杀软官方误报反馈渠道提交样本；行为拦截（程序按用户选择删除/移动源文件）最终需代码签名与厂商白名单解决。
+
 ## 数据位置
 
 - Windows：`%LOCALAPPDATA%\MediaSlim\`

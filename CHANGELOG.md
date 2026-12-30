@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Windows 打包加固以降低杀毒软件误报：PyInstaller 固定 `--noupx`，补充 PE 版本资源与 manifest（`asInvoker`、`longPathAware`）；Release 工作流支持通过 `WINDOWS_SIGNING_CERT_PFX_BASE64` / `WINDOWS_SIGNING_CERT_PASSWORD` 配置可选的 Authenticode 签名。
+
 ## 0.7.2 — 2026-12-30
 
 ### Added

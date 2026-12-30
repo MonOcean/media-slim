@@ -14,9 +14,114 @@ import importlib.metadata as md
 import importlib.util
 import os
 import platform
+import re
 import shutil
 import sys
 from pathlib import Path
+
+
+def project_version(root: Path) -> str:
+    match = re.search(
+        r'(?m)^version\s*=\s*"([^"]+)"',
+        (root / "pyproject.toml").read_text(encoding="utf-8"),
+    )
+    return match.group(1) if match else "0.0.0"
+
+
+def _version_tuple(version: str) -> tuple[int, int, int, int]:
+    parts = [int(part) for part in re.findall(r"\d+", version)[:4]]
+    while len(parts) < 4:
+        parts.append(0)
+    return tuple(parts)  # type: ignore[return-value]
+
+
+def windows_version_info(version: str) -> str:
+    values = _version_tuple(version)
+    dotted = ".".join(str(n) for n in values)
+    short = ".".join(str(n) for n in values[:3])
+    return f"""# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={values},
+    prodvers={values},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        u'040904B0',
+        [StringStruct(u'CompanyName', u'MediaSlim'),
+         StringStruct(u'FileDescription', u'MediaSlim local media compressor'),
+         StringStruct(u'FileVersion', u'{short}'),
+         StringStruct(u'InternalName', u'MediaSlim'),
+         StringStruct(u'LegalCopyright', u'MediaSlim contributors'),
+         StringStruct(u'OriginalFilename', u'MediaSlim.exe'),
+         StringStruct(u'ProductName', u'MediaSlim'),
+         StringStruct(u'ProductVersion', u'{dotted}')])
+    ]),
+    VarFileInfo([VarStruct(u'Translation', [1033, 1200])])
+  ]
+)
+"""
+
+
+def windows_manifest(version: str) -> str:
+    dotted = ".".join(str(n) for n in _version_tuple(version))
+    return f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="MediaSlim" version="{dotted}" processorArchitecture="amd64"/>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}}"/>
+    </application>
+  </compatibility>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true</dpiAware>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>
+"""
+
+
+def build_pyinstaller_args(root: Path, *, name: str, console: bool, onedir: bool,
+                           dist_dir: Path, build_dir: Path,
+                           version_file: Path | None = None,
+                           manifest_file: Path | None = None) -> list[str]:
+    py_args = [
+        "--noconfirm",
+        "--noupx",
+        "--name", name,
+        "--onedir" if onedir else "--onefile",
+        "--console" if console else "--windowed",
+        "--paths", str(root),
+        "--collect-submodules", "mediaslim",
+        "--collect-all", "webview",
+        "--add-data", f"{root / 'mediaslim' / 'web' / 'templates'}{os.pathsep}mediaslim/web/templates",
+        "--add-data", f"{root / 'mediaslim' / 'web' / 'static'}{os.pathsep}mediaslim/web/static",
+        "--distpath", str(dist_dir),
+        "--workpath", str(build_dir),
+        "--specpath", str(root / ".work"),
+    ]
+    if version_file is not None:
+        py_args += ["--version-file", str(version_file)]
+    if manifest_file is not None:
+        py_args += ["--manifest", str(manifest_file)]
+    py_args.append(str(root / "launcher_gui.py"))
+    return py_args
 
 
 def main() -> int:
@@ -53,21 +158,22 @@ def main() -> int:
     if dist_dir.exists():
         shutil.rmtree(dist_dir, ignore_errors=True)
 
-    py_args = [
-        "--noconfirm",
-        "--name", args.name,
-        "--onefile" if not args.onedir else "--onedir",
-        "--console" if args.console else "--windowed",
-        "--paths", str(root),
-        "--collect-submodules", "mediaslim",
-        "--collect-all", "webview",
-        "--add-data", f"{root / 'mediaslim' / 'web' / 'templates'}{os.pathsep}mediaslim/web/templates",
-        "--add-data", f"{root / 'mediaslim' / 'web' / 'static'}{os.pathsep}mediaslim/web/static",
-        "--distpath", str(dist_dir),
-        "--workpath", str(build_dir),
-        "--specpath", str(root / ".work"),
-        str(root / "launcher_gui.py"),
-    ]
+    version_file = None
+    manifest_file = None
+    if sys.platform == "win32":
+        work_dir = root / ".work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        version = project_version(root)
+        version_file = work_dir / "windows-version-info.txt"
+        manifest_file = work_dir / "MediaSlim.manifest"
+        version_file.write_text(windows_version_info(version), encoding="utf-8")
+        manifest_file.write_text(windows_manifest(version), encoding="utf-8")
+
+    py_args = build_pyinstaller_args(
+        root, name=args.name, console=args.console, onedir=args.onedir,
+        dist_dir=dist_dir, build_dir=build_dir,
+        version_file=version_file, manifest_file=manifest_file,
+    )
     run(py_args)
     out_dir.mkdir(parents=True, exist_ok=True)
     built = dist_dir / args.name

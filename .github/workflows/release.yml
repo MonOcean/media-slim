@@ -59,6 +59,39 @@ jobs:
       - name: Build standalone application
         run: python scripts/build_python_app.py
 
+      - name: Sign Windows executable (optional)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_PFX_BASE64 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNING_CERT_BASE64)) {
+            Write-Host 'WINDOWS_SIGNING_CERT_PFX_BASE64 not configured; skipping Authenticode signing'
+            exit 0
+          }
+          $exe = Get-ChildItem artifacts -Recurse -Filter MediaSlim.exe | Select-Object -First 1
+          if ($null -eq $exe) { throw 'MediaSlim.exe not found after build' }
+          $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+          if ($null -ne $signtool) {
+            $signtoolPath = $signtool.Source
+          } else {
+            $candidate = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if ($null -eq $candidate) { throw 'signtool.exe not found on runner' }
+            $signtoolPath = $candidate.FullName
+          }
+          $certPath = Join-Path $env:RUNNER_TEMP 'mediaslim-signing.pfx'
+          try {
+            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:SIGNING_CERT_BASE64))
+            & $signtoolPath sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $certPath /p $env:SIGNING_CERT_PASSWORD $exe.FullName
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
+          } finally {
+            Remove-Item $certPath -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Package Windows portable ZIP with tools
         if: runner.os == 'Windows'
         shell: pwsh
