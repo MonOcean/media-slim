@@ -51,16 +51,16 @@ Help people save disk space for image/video collections: reduce size as much as 
 
 ## Current status
 
-- **Version 0.7.4**: core rules, SQLite job store, scan/preflight, WebP image / HEVC video conversion, metadata verification, cleanup, journal recovery, duplicate analysis, reports, CLI, and local Web UI.
+- **Version 0.7.5**: core rules, SQLite job store, scan/preflight, WebP image / HEVC video conversion, metadata verification, cleanup, journal recovery, duplicate analysis, reports, CLI, and local Web UI.
 - Requires Python **3.11+**; external tools: ffmpeg / ffprobe / cwebp / ExifTool.
 - Built and smoke-tested locally as a PyInstaller `.app` on macOS arm64; the Windows build must be produced on Windows and is not signed/notarised yet.
 
 ## Download
 
-[v0.7.4 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.7.4):
+[v0.7.5 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.7.5):
 
-- `MediaSlim-0.7.4-windows-x64.zip`: Windows x64 portable package bundled with verified ffmpeg / ffprobe / no-WIC cwebp / ExifTool
-- `MediaSlim-0.7.4-macos-arm64.zip`: macOS arm64 `.app`
+- `MediaSlim-0.7.5-windows-x64.zip`: Windows x64 portable package bundled with verified ffmpeg / ffprobe / no-WIC cwebp / ExifTool
+- `MediaSlim-0.7.5-macos-arm64.zip`: macOS arm64 `.app`
 - `SHA256SUMS`: SHA-256 checksums for the assets above
 
 On macOS, ffmpeg / ffprobe / cwebp / ExifTool must also be available on the system (the Windows package bundles them).
