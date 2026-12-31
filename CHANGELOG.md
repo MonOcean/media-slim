@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- `quality-policy-v8`：源质量自适应下调目标 quality 时，WebP 目标不再直接取源 JPEG 估算 quality，而是先加 15 跨编码器余量（`ADAPTIVE_SOURCE_QUALITY_MARGIN = 15`，例如源估算 80 → 上限 95）再受基线 - 20 下限约束，避免等数值 WebP quality 相对 JPEG 造成的局部细节明显丢失；若提高后达不到低收益门槛则跳过并保留源文件。
+
 ### Fixed
 
 - 重复分析重新提取特征时按路径 + 大小 + mtime 跳过未变化文件，不再逐一计算 MD5，只对新增/修改/缺失部分做 diff 更新；仅 mtime 变化的同内容文件会刷新记录的时间戳。

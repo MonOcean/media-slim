@@ -6,7 +6,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| `mediaslim/core/` | 纯领域规则：`quality-policy-v7`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
+| `mediaslim/core/` | 纯领域规则：`quality-policy-v8`、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
 | `mediaslim/ports.py` + `platforms/` | `Filesystem` 端口；Windows / macOS 适配器（共享 POSIX 基类）处理属性、reparse/junction、大小写与 Unicode 差异；其他平台明确拒绝。 |
 | `mediaslim/store.py` | SQLite `jobs-python.db`：jobs、items、attempts、metadata_checks、journal。 |
 | `mediaslim/engine.py` | 扫描预检、图片/视频转换、提交、清理、暂停/取消/继续、并发调度。 |

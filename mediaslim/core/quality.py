@@ -27,7 +27,7 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v7"
+VERSION = "quality-policy-v8"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
@@ -49,6 +49,11 @@ LOSSLESS_SKIP_VIDEO_BPPF = 0.15
 #: Adaptive image quality may lower the preset baseline through the source-JPEG
 #: quality cap, but never below ``baseline - margin`` (lossless 95 -> 75).
 ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN = 20
+
+#: WebP quality is not directly comparable to the IJG JPEG quality estimate:
+#: at the same numeric quality WebP loses visibly more fine detail. The adaptive
+#: source cap therefore adds this cross-codec margin before capping.
+ADAPTIVE_SOURCE_QUALITY_MARGIN = 15
 
 #: 8-bit Pillow modes that cwebp can encode losslessly to WebP without dropping
 #: channels or precision. 16-bit, CMYK and other modes are skipped by the caller.
@@ -458,12 +463,17 @@ def compute_effective_image(
     else:
         floor = None
 
+    estimated_source: int | None = None
     source_cap: int | None = None
     if adaptive and source_jpeg_quality is not None:
         try:
-            source_cap = max(1, min(100, int(source_jpeg_quality)))
+            estimated_source = max(1, min(100, int(source_jpeg_quality)))
         except (TypeError, ValueError):
-            source_cap = None
+            estimated_source = None
+        if estimated_source is not None:
+            source_cap = min(
+                100, estimated_source + ADAPTIVE_SOURCE_QUALITY_MARGIN
+            )
 
     if not adaptive:
         return EffectiveQuality(
@@ -502,12 +512,16 @@ def compute_effective_image(
             source_bound = bounded_cap
             if source_cap < adaptive_floor:
                 reasons.append(
-                    f"source JPEG quality {source_cap} hits adaptive floor "
+                    f"source JPEG quality {estimated_source} + "
+                    f"{ADAPTIVE_SOURCE_QUALITY_MARGIN} hits adaptive floor "
                     f"{adaptive_floor} (baseline {baseline} - "
                     f"{ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN})"
                 )
             else:
-                reasons.append(f"source JPEG quality {source_cap} caps target")
+                reasons.append(
+                    f"source JPEG quality {estimated_source} + "
+                    f"{ADAPTIVE_SOURCE_QUALITY_MARGIN} caps target at {source_cap}"
+                )
     reasons.append(f"-> {effective}")
     return EffectiveQuality(
         mode=MediaMode.IMAGE,
@@ -874,6 +888,7 @@ class QualityPolicy:
     LosslessSkipJpegQuality = LOSSLESS_SKIP_JPEG_QUALITY
     LosslessSkipVideoBppf = LOSSLESS_SKIP_VIDEO_BPPF
     AdaptiveImageQualityFloorMargin = ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN
+    AdaptiveSourceQualityMargin = ADAPTIVE_SOURCE_QUALITY_MARGIN
     IsLosslessPreset = staticmethod(is_lossless_preset)
     PresetBaseline = staticmethod(preset_baseline)
     DefaultX265Preset = staticmethod(default_x265_preset)
@@ -947,6 +962,7 @@ __all__ = [
     "LOSSLESS_SKIP_JPEG_QUALITY",
     "LOSSLESS_SKIP_VIDEO_BPPF",
     "ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN",
+    "ADAPTIVE_SOURCE_QUALITY_MARGIN",
     "LOSSLESS_IMAGE_MODES",
     "LOSSLESS_SKIP_VIDEO_CODECS",
     "X265_PRESETS",

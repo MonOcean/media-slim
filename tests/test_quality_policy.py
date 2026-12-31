@@ -1,4 +1,4 @@
-"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v7)."""
+"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v8)."""
 
 import pytest
 
@@ -137,10 +137,12 @@ def test_image_effective_quality_never_lowers_baseline():
 
 
 def test_image_adaptive_caps_target_quality_to_source_jpeg_quality():
+    # WebP gets the cross-codec margin (+15) on top of the JPEG quality estimate.
     capped = compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=78)
-    assert capped.effective == 78
-    assert capped.source_quality_bound == 78
+    assert capped.effective == 93
+    assert capped.source_quality_bound == 93
     assert "source JPEG quality 78" in capped.reason
+    assert "+ 15" in capped.reason
     # Adaptive off ignores the source-quality cap and keeps baseline.
     off = compute_effective_image(95, SourceQualityTier.NORMAL, False, source_jpeg_quality=78)
     assert off.effective == 95
@@ -149,6 +151,15 @@ def test_image_adaptive_caps_target_quality_to_source_jpeg_quality():
     high = compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=98)
     assert high.effective == 95
     assert high.source_quality_bound is None
+    # A source at estimate 80 maps to WebP 95 and keeps the baseline uncapped.
+    source80 = compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=80)
+    assert source80.effective == 95 and source80.source_quality_bound is None
+    assert (
+        compute_effective_image(
+            95, SourceQualityTier.NORMAL, True, source_jpeg_quality=70
+        ).effective
+        == 85
+    )
     # Source-quality capping never drops below preset baseline - 20 (lossless 95 -> 75).
     low_source = compute_effective_image(
         95, SourceQualityTier.NORMAL, True, source_jpeg_quality=0
@@ -165,14 +176,18 @@ def test_image_adaptive_caps_target_quality_to_source_jpeg_quality():
     )
     assert (
         compute_effective_image(
-            95, SourceQualityTier.NORMAL, True, source_jpeg_quality=75
+            95, SourceQualityTier.NORMAL, True, source_jpeg_quality=60
         ).effective
         == 75
     )
+    floor_at_75 = compute_effective_image(
+        95, SourceQualityTier.NORMAL, True, source_jpeg_quality=75
+    )
+    assert floor_at_75.effective == 90 and floor_at_75.source_quality_bound == 90
     above_floor = compute_effective_image(
         95, SourceQualityTier.NORMAL, True, source_jpeg_quality=76
     )
-    assert above_floor.effective == 76 and above_floor.source_quality_bound == 76
+    assert above_floor.effective == 91 and above_floor.source_quality_bound == 91
     assert (
         compute_effective_image(
             95, SourceQualityTier.VERY_LOW, True, source_jpeg_quality=50
@@ -183,6 +198,11 @@ def test_image_adaptive_caps_target_quality_to_source_jpeg_quality():
         82, SourceQualityTier.NORMAL, True, source_jpeg_quality=30
     )
     assert general_floor.effective == 62 and general_floor.source_quality_bound == 62
+    general_above_floor = compute_effective_image(
+        82, SourceQualityTier.NORMAL, True, source_jpeg_quality=50
+    )
+    assert general_above_floor.effective == 65
+    assert general_above_floor.source_quality_bound == 65
     assert (
         compute_effective_image(
             95, SourceQualityTier.NORMAL, True, source_jpeg_quality=200
@@ -333,7 +353,7 @@ def test_low_gain_defaults_to_ten_percent_and_can_be_overridden():
 
 def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     snap = create_snapshot()
-    assert snap.version == "quality-policy-v7"
+    assert snap.version == "quality-policy-v8"
     assert snap.image_floors["very_low"] == 93
     assert snap.image_floors["low"] == 90
     assert snap.video_caps["very_low"] == 18
@@ -356,26 +376,27 @@ def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
 
 
 def test_quality_policy_constant_surface_and_csharp_aliases():
-    assert QualityPolicy.Version == "quality-policy-v7"
+    assert QualityPolicy.Version == "quality-policy-v8"
     assert QualityPolicy.DefaultImageQuality == 82
     assert QualityPolicy.DefaultVideoCrf == 24
     assert QualityPolicy.VeryLowImageQualityFloor == 93
     assert QualityPolicy.VeryLowVideoCrfCap == 18
     assert QualityPolicy.AdaptiveImageQualityFloorMargin == 20
+    assert QualityPolicy.AdaptiveSourceQualityMargin == 15
     a = QualityPolicy.EvaluateImage(
         ImageQualitySignals(file_size_bytes=100_000, width=1600, height=1200, is_lossy=True)
     )
     assert a.tier == SourceQualityTier.VERY_LOW
     assert QualityPolicy.TierName(SourceQualityTier.VERY_LOW) == "very_low"
     assert QualityPolicy.LowGainThreshold(MediaMode.VIDEO) == 0.10
-    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v7"
+    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v8"
     # snake_case functions also exist as class attributes.
     assert QualityPolicy.evaluate_image is evaluate_image
     # Default policy version is stamped on assessments and effective params.
-    assert a.policy_version == "quality-policy-v7"
+    assert a.policy_version == "quality-policy-v8"
     assert (
         compute_effective(MediaMode.IMAGE, 82, SourceQualityTier.LOW, True).policy_version
-        == "quality-policy-v7"
+        == "quality-policy-v8"
     )
 
 

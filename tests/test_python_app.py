@@ -1327,8 +1327,9 @@ def test_lossless_jpeg_adaptive_caps_quality_to_estimated_source(tmp_path):
     item = store.get_items(job["id"])[0]
     effective = json.loads(item["effective_params_json"])
     assert effective["baseline"] == 95
-    assert effective["effective"] == info.jpeg_quality
-    assert effective["source_quality_bound"] == info.jpeg_quality
+    assert info.jpeg_quality + 15 <= 95
+    assert effective["effective"] == info.jpeg_quality + 15
+    assert effective["source_quality_bound"] == info.jpeg_quality + 15
 
     job_off = create_and_prepare(store, fs, ToolSet(), str(root), mode="image", cleanup="keep",
                                  preset="lossless", adaptive=False, extract=False, concurrency=1)
@@ -1352,6 +1353,22 @@ def test_lossless_jpeg_adaptive_caps_quality_to_estimated_source(tmp_path):
     assert effective_low["baseline"] == 95
     assert effective_low["effective"] == 75
     assert effective_low["source_quality_bound"] == 75
+
+    q80_root = tmp_path / "src_q80"
+    q80_root.mkdir()
+    Image.new("RGB", (1400, 1000), (120, 140, 160)).save(
+        q80_root / "q80.jpg", "JPEG", quality=80
+    )
+    q80_info = probe_image_info(str(q80_root / "q80.jpg"))
+    assert q80_info.jpeg_quality is not None and q80_info.jpeg_quality >= 78
+    job_q80 = create_and_prepare(store, fs, ToolSet(), str(q80_root), mode="image",
+                                 cleanup="keep", preset="lossless", adaptive=True,
+                                 extract=False, concurrency=1)
+    q80_item = store.get_items(job_q80["id"])[0]
+    effective_q80 = json.loads(q80_item["effective_params_json"])
+    assert effective_q80["baseline"] == 95
+    assert effective_q80["effective"] == 95
+    assert effective_q80["source_quality_bound"] is None
 
 
 def test_video_preflight_estimate_context_and_bounds_from_probe(tmp_path, monkeypatch):
