@@ -1337,6 +1337,22 @@ def test_lossless_jpeg_adaptive_caps_quality_to_estimated_source(tmp_path):
     assert effective_off["effective"] == 95
     assert effective_off["source_quality_bound"] is None
 
+    low_root = tmp_path / "src_low"
+    low_root.mkdir()
+    Image.new("RGB", (1400, 1000), (120, 140, 160)).save(
+        low_root / "low.jpg", "JPEG", quality=50
+    )
+    low_info = probe_image_info(str(low_root / "low.jpg"))
+    assert low_info.jpeg_quality is not None and low_info.jpeg_quality < 75
+    job_low = create_and_prepare(store, fs, ToolSet(), str(low_root), mode="image",
+                                 cleanup="keep", preset="lossless", adaptive=True,
+                                 extract=False, concurrency=1)
+    low_item = store.get_items(job_low["id"])[0]
+    effective_low = json.loads(low_item["effective_params_json"])
+    assert effective_low["baseline"] == 95
+    assert effective_low["effective"] == 75
+    assert effective_low["source_quality_bound"] == 75
+
 
 def test_video_preflight_estimate_context_and_bounds_from_probe(tmp_path, monkeypatch):
     import mediaslim.engine as eng

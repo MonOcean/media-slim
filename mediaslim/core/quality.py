@@ -27,7 +27,7 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v6"
+VERSION = "quality-policy-v7"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
@@ -45,6 +45,10 @@ LOSSLESS_IMAGE_QUALITY = 95
 LOSSLESS_VIDEO_CRF = 18
 LOSSLESS_SKIP_JPEG_QUALITY = 90
 LOSSLESS_SKIP_VIDEO_BPPF = 0.15
+
+#: Adaptive image quality may lower the preset baseline through the source-JPEG
+#: quality cap, but never below ``baseline - margin`` (lossless 95 -> 75).
+ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN = 20
 
 #: 8-bit Pillow modes that cwebp can encode losslessly to WebP without dropping
 #: channels or precision. 16-bit, CMYK and other modes are skipped by the caller.
@@ -490,10 +494,20 @@ def compute_effective_image(
     reasons = [f"baseline {baseline}"]
     if floor is not None:
         reasons.append(f"{tier_name(tier)} floor {floor}")
-    if source_cap is not None and source_cap < effective:
-        effective = source_cap
-        source_bound = source_cap
-        reasons.append(f"source JPEG quality {source_cap} caps target")
+    adaptive_floor = max(1, baseline - ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN)
+    if source_cap is not None:
+        bounded_cap = max(source_cap, adaptive_floor)
+        if bounded_cap < effective:
+            effective = bounded_cap
+            source_bound = bounded_cap
+            if source_cap < adaptive_floor:
+                reasons.append(
+                    f"source JPEG quality {source_cap} hits adaptive floor "
+                    f"{adaptive_floor} (baseline {baseline} - "
+                    f"{ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN})"
+                )
+            else:
+                reasons.append(f"source JPEG quality {source_cap} caps target")
     reasons.append(f"-> {effective}")
     return EffectiveQuality(
         mode=MediaMode.IMAGE,
@@ -859,6 +873,7 @@ class QualityPolicy:
     LosslessVideoCrf = LOSSLESS_VIDEO_CRF
     LosslessSkipJpegQuality = LOSSLESS_SKIP_JPEG_QUALITY
     LosslessSkipVideoBppf = LOSSLESS_SKIP_VIDEO_BPPF
+    AdaptiveImageQualityFloorMargin = ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN
     IsLosslessPreset = staticmethod(is_lossless_preset)
     PresetBaseline = staticmethod(preset_baseline)
     DefaultX265Preset = staticmethod(default_x265_preset)
@@ -931,6 +946,7 @@ __all__ = [
     "LOSSLESS_VIDEO_CRF",
     "LOSSLESS_SKIP_JPEG_QUALITY",
     "LOSSLESS_SKIP_VIDEO_BPPF",
+    "ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN",
     "LOSSLESS_IMAGE_MODES",
     "LOSSLESS_SKIP_VIDEO_CODECS",
     "X265_PRESETS",

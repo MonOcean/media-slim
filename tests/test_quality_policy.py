@@ -1,4 +1,4 @@
-"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v6)."""
+"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v7)."""
 
 import pytest
 
@@ -149,9 +149,46 @@ def test_image_adaptive_caps_target_quality_to_source_jpeg_quality():
     high = compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=98)
     assert high.effective == 95
     assert high.source_quality_bound is None
-    # Out-of-range estimates are clamped to a valid quality range.
-    assert compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=0).effective == 1
-    assert compute_effective_image(95, SourceQualityTier.NORMAL, True, source_jpeg_quality=200).effective == 95
+    # Source-quality capping never drops below preset baseline - 20 (lossless 95 -> 75).
+    low_source = compute_effective_image(
+        95, SourceQualityTier.NORMAL, True, source_jpeg_quality=0
+    )
+    assert low_source.effective == 75
+    assert low_source.source_quality_bound == 75
+    assert "source JPEG quality 1" in low_source.reason
+    assert "adaptive floor 75" in low_source.reason
+    assert (
+        compute_effective_image(
+            95, SourceQualityTier.NORMAL, True, source_jpeg_quality=50
+        ).effective
+        == 75
+    )
+    assert (
+        compute_effective_image(
+            95, SourceQualityTier.NORMAL, True, source_jpeg_quality=75
+        ).effective
+        == 75
+    )
+    above_floor = compute_effective_image(
+        95, SourceQualityTier.NORMAL, True, source_jpeg_quality=76
+    )
+    assert above_floor.effective == 76 and above_floor.source_quality_bound == 76
+    assert (
+        compute_effective_image(
+            95, SourceQualityTier.VERY_LOW, True, source_jpeg_quality=50
+        ).effective
+        == 75
+    )
+    general_floor = compute_effective_image(
+        82, SourceQualityTier.NORMAL, True, source_jpeg_quality=30
+    )
+    assert general_floor.effective == 62 and general_floor.source_quality_bound == 62
+    assert (
+        compute_effective_image(
+            95, SourceQualityTier.NORMAL, True, source_jpeg_quality=200
+        ).effective
+        == 95
+    )
 
 
 def test_video_pixels_use_display_dimensions_and_low_tier_cap():
@@ -296,7 +333,7 @@ def test_low_gain_defaults_to_ten_percent_and_can_be_overridden():
 
 def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     snap = create_snapshot()
-    assert snap.version == "quality-policy-v6"
+    assert snap.version == "quality-policy-v7"
     assert snap.image_floors["very_low"] == 93
     assert snap.image_floors["low"] == 90
     assert snap.video_caps["very_low"] == 18
@@ -319,25 +356,26 @@ def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
 
 
 def test_quality_policy_constant_surface_and_csharp_aliases():
-    assert QualityPolicy.Version == "quality-policy-v6"
+    assert QualityPolicy.Version == "quality-policy-v7"
     assert QualityPolicy.DefaultImageQuality == 82
     assert QualityPolicy.DefaultVideoCrf == 24
     assert QualityPolicy.VeryLowImageQualityFloor == 93
     assert QualityPolicy.VeryLowVideoCrfCap == 18
+    assert QualityPolicy.AdaptiveImageQualityFloorMargin == 20
     a = QualityPolicy.EvaluateImage(
         ImageQualitySignals(file_size_bytes=100_000, width=1600, height=1200, is_lossy=True)
     )
     assert a.tier == SourceQualityTier.VERY_LOW
     assert QualityPolicy.TierName(SourceQualityTier.VERY_LOW) == "very_low"
     assert QualityPolicy.LowGainThreshold(MediaMode.VIDEO) == 0.10
-    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v6"
+    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v7"
     # snake_case functions also exist as class attributes.
     assert QualityPolicy.evaluate_image is evaluate_image
     # Default policy version is stamped on assessments and effective params.
-    assert a.policy_version == "quality-policy-v6"
+    assert a.policy_version == "quality-policy-v7"
     assert (
         compute_effective(MediaMode.IMAGE, 82, SourceQualityTier.LOW, True).policy_version
-        == "quality-policy-v6"
+        == "quality-policy-v7"
     )
 
 
