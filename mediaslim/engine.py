@@ -9,6 +9,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import time
 import uuid
@@ -1177,6 +1178,81 @@ def _convert_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
             _delete_temp(fs, temp)
 
 
+def _jpeg_scan_data(path: str) -> bytes:
+    """Return the JPEG bytes from the SOS marker onward (encoded image data)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if not data.startswith(b"\xff\xd8"):
+        raise ValueError("不是 JPEG 文件")
+    i = 2
+    while i + 1 < len(data):
+        if data[i] != 0xFF:
+            raise ValueError("JPEG 段结构损坏")
+        while i < len(data) and data[i] == 0xFF:
+            i += 1
+        if i >= len(data):
+            break
+        marker = data[i]
+        i += 1
+        if marker == 0xDA:
+            return data[i - 2:]
+        if marker in (0xD8, 0xD9, 0x01) or 0xD0 <= marker <= 0xD7:
+            continue
+        if i + 2 > len(data):
+            raise ValueError("JPEG 段长度损坏")
+        length = int.from_bytes(data[i:i + 2], "big")
+        if length < 2 or i + length > len(data):
+            raise ValueError("JPEG 段长度损坏")
+        i += length
+    raise ValueError("JPEG 缺少扫描数据")
+
+
+def _consolidate_jpeg_metadata(tools: ToolSet, original: str, temp_source: str,
+                               base_meta: str, ignored_fields: list[str],
+                               exif_pool: exiftool.ExifToolPool | None) -> bool:
+    """Rebuild a temp JPEG copy with single standard EXIF/XMP segments.
+
+    cwebp keeps only the first EXIF/XMP APP1 marker with an exact header, while
+    ExifTool merges duplicate and non-standard markers when reading the source.
+    The copy keeps the original scan data byte-for-byte and is verified against the
+    original metadata baseline before it may be used for encoding.
+    """
+    if not tools.exiftool:
+        return False
+    try:
+        shutil.copyfile(original, temp_source)
+        cleared = run_tool(tools.exiftool_cmd() + [
+            "-overwrite_original", "-all=", "--", temp_source,
+        ], 120)
+        if cleared.returncode != 0:
+            return False
+        copied = run_tool(tools.exiftool_cmd() + [
+            "-overwrite_original", "-tagsFromFile", original,
+            "-all:all", "-unsafe", "-icc_profile", "--", temp_source,
+        ], 120)
+        if copied.returncode != 0:
+            return False
+        if _jpeg_scan_data(original) != _jpeg_scan_data(temp_source):
+            return False
+        copy_meta = _read_metadata(tools, temp_source, exif_pool)
+        return compare_images(base_meta, copy_meta, ignored_fields=ignored_fields).passed
+    except Exception:
+        return False
+
+
+def _bmp_to_png_temp(original: str, temp_png: str) -> str | None:
+    """Decode a BMP with Pillow and store it as a lossless PNG intermediate."""
+    from PIL import Image
+    try:
+        with Image.open(original) as im:
+            if getattr(im, "is_animated", False):
+                return "动态图片不参与当前图片转换"
+            im.save(temp_png, format="PNG")
+    except Exception as exc:
+        return f"无法解码 BMP 源文件：{exc}"
+    return None
+
+
 def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, temp: str,
                    exif_pool: exiftool.ExifToolPool | None = None,
                    base_meta: str | None = None,
@@ -1184,6 +1260,7 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
     original = item["original_path"]
     final = item["final_output_path"]
     source_size = int(item["source_size"])
+    kind = str(item["kind"] or "").upper()
     effective = _load_effective(item)
     if base_meta is None:
         base_meta = _read_metadata(tools, original, exif_pool)
@@ -1203,48 +1280,79 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
                        "预检未许可的 WebP 不兼容元数据：" + ", ".join(unapproved[:12]))
             return
         ignored_fields = sorted(current)
-    lossless_webp = is_lossless_preset(job["preset"]) and str(item["kind"] or "").upper() != "JPEG"
-    # Write WebP via stdout + Python so cwebp never has to open an output path
-    # itself (Windows encoded paths / forward-slash temp paths were brittle).
-    args = _image_encode_args(tools, original, "-", item["kind"], job["preset"], effective)
-    r = run_tool_bytes(args, 600)
-    err_text = (r.stderr or b"").decode("utf-8", "replace")
-    store.add_attempt(
-        item["id"], "cwebp", _j(args[1:]), r.returncode, err_text[-2000:], effective,
-        len(r.stdout) if r.returncode == 0 and r.stdout else None,
-    )
-    if r.returncode != 0 or not r.stdout:
-        _fail_item(store, item, ErrorCodes.ENCODE_FAILED,
-                   (err_text.strip() or "cwebp 失败")[:500])
-        return
-    try:
-        with open(temp, "wb") as f:
-            f.write(r.stdout)
-    except OSError as exc:
-        _fail_item(store, item, ErrorCodes.ENCODE_FAILED,
-                   f"无法写入临时输出（{temp}）：{exc}"[:500])
-        return
-    if not fs.exists(temp):
-        _fail_item(store, item, ErrorCodes.ENCODE_FAILED, "cwebp 输出临时文件不存在")
-        return
-    if lossless_webp:
+    lossless_webp = is_lossless_preset(job["preset"]) and kind != "JPEG"
+
+    def encode_to_temp(source_path: str) -> str | None:
+        # Write WebP via stdout + Python so cwebp never has to open an output path
+        # itself (Windows encoded paths / forward-slash temp paths were brittle).
+        args = _image_encode_args(tools, source_path, "-", kind, job["preset"], effective)
+        r = run_tool_bytes(args, 600)
+        err_text = (r.stderr or b"").decode("utf-8", "replace")
+        store.add_attempt(
+            item["id"], "cwebp", _j(args[1:]), r.returncode, err_text[-2000:], effective,
+            len(r.stdout) if r.returncode == 0 and r.stdout else None,
+        )
+        if r.returncode != 0 or not r.stdout:
+            return err_text.strip() or "cwebp 失败"
         try:
-            _verify_lossless_webp_pixels(original, temp)
-        except Exception as exc:
-            _fail_item(store, item, ErrorCodes.OUTPUT_MISMATCH, str(exc)[:500])
+            with open(temp, "wb") as f:
+                f.write(r.stdout)
+        except OSError as exc:
+            return f"无法写入临时输出（{temp}）：{exc}"
+        if not fs.exists(temp):
+            return "cwebp 输出临时文件不存在"
+        return None
+
+    def read_output() -> tuple[str, Any, str, Any]:
+        return tuple(_parallel([
+            lambda: _read_metadata(tools, temp, exif_pool),
+            lambda: mediaprobe.probe_image_size(temp),
+            lambda: _sha256_file(temp),
+            lambda: fs.entry(temp),
+        ]))
+
+    encode_source = original
+    bmp_temp: str | None = None
+    try:
+        if kind == "BMP":
+            # cwebp has no BMP decoder; use a lossless PNG intermediate.
+            bmp_temp = fs.normalize(path_policy.create_temp_path(original, uuid.uuid4()))
+            bmp_error = _bmp_to_png_temp(original, bmp_temp)
+            if bmp_error:
+                _fail_item(store, item, ErrorCodes.ENCODE_FAILED, bmp_error[:500])
+                return
+            encode_source = bmp_temp
+        encode_error = encode_to_temp(encode_source)
+        if encode_error:
+            _fail_item(store, item, ErrorCodes.ENCODE_FAILED, encode_error[:500])
             return
-    store.update_item(item["id"], state=FileState.VERIFYING.value)
-    out_meta, probe_result, out_digest, out_entry = _parallel([
-        lambda: _read_metadata(tools, temp, exif_pool),
-        lambda: mediaprobe.probe_image_size(temp),
-        lambda: _sha256_file(temp),
-        lambda: fs.entry(temp),
-    ])
-    cmp = compare_images(base_meta, out_meta, ignored_fields=ignored_fields)
-    if not cmp.passed:
-        _fail_item(store, item, ErrorCodes.METADATA_MISMATCH,
-                   "元数据校验失败：" + cmp.summary[:300])
-        return
+        if lossless_webp:
+            try:
+                _verify_lossless_webp_pixels(original, temp)
+            except Exception as exc:
+                _fail_item(store, item, ErrorCodes.OUTPUT_MISMATCH, str(exc)[:500])
+                return
+        store.update_item(item["id"], state=FileState.VERIFYING.value)
+        out_meta, probe_result, out_digest, out_entry = read_output()
+        cmp = compare_images(base_meta, out_meta, ignored_fields=ignored_fields)
+        if not cmp.passed and cmp.missing_fields and kind == "JPEG":
+            retry_source = fs.normalize(path_policy.create_temp_path(original, uuid.uuid4()))
+            try:
+                if _consolidate_jpeg_metadata(
+                    tools, original, retry_source, base_meta, ignored_fields, exif_pool
+                ):
+                    if encode_to_temp(retry_source) is None:
+                        out_meta, probe_result, out_digest, out_entry = read_output()
+                        cmp = compare_images(base_meta, out_meta, ignored_fields=ignored_fields)
+            finally:
+                _delete_temp(fs, retry_source)
+        if not cmp.passed:
+            _fail_item(store, item, ErrorCodes.METADATA_MISMATCH,
+                       "元数据校验失败：" + cmp.summary[:300])
+            return
+    finally:
+        if bmp_temp:
+            _delete_temp(fs, bmp_temp)
     src_q = _load_quality(item)
     expected = (src_q.get("metrics") or {})
     w, h, _, _ = probe_result

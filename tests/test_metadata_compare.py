@@ -747,3 +747,28 @@ def test_ifd1_thumbnail_offset_is_layout_derived_but_thumbnail_data_is_still_req
                                  "IFD1:ThumbnailLength": 949}])
     res = compare_images(src, missing_thumb)
     assert not res.passed and "IFD1:ThumbnailImage" in res.missing_fields
+
+
+def test_other_image_offset_tags_are_layout_derived_in_any_group():
+    from mediaslim.core.metadata_compare import is_ignored_layout_field
+    for key in ("InteropIFD:OtherImageStart", "ExifIFD:OtherImageStart",
+                "SubIFD1:OtherImageStart", "MakerNotes:PreviewImageStart"):
+        assert is_ignored_layout_field(key) is True
+    src = json.dumps([{
+        "InteropIFD:OtherImageStart": 1246,
+        "InteropIFD:OtherImageLength": 56,
+        "InteropIFD:OtherImage": "(Binary data 56 bytes)",
+    }])
+    out = json.dumps([{
+        "InteropIFD:OtherImageStart": 1338,
+        "InteropIFD:OtherImageLength": 56,
+        "InteropIFD:OtherImage": "(Binary data 56 bytes)",
+    }])
+    assert "InteropIFD:OtherImageStart" not in required_field_keys(src)
+    assert compare_images(src, out).passed is True
+    missing_length = json.dumps([{
+        "InteropIFD:OtherImageStart": 1338,
+        "InteropIFD:OtherImage": "(Binary data 56 bytes)",
+    }])
+    res = compare_images(src, missing_length)
+    assert not res.passed and "InteropIFD:OtherImageLength" in res.missing_fields

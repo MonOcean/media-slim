@@ -39,8 +39,23 @@ REQUIRED_GROUPS = frozenset(
     )
 )
 
-#: Container-layout-derived fields that legitimately change when Exif is rewritten
-#: into a WebP container. The referenced thumbnail data itself is still compared.
+#: Container-layout-derived offset tags that legitimately change when Exif is
+#: rewritten into a WebP container. ExifTool reports these as file-absolute offsets,
+#: so their values shift whenever the embedded TIFF block starts at a different file
+#: position. Ignoring is by tag name because ExifTool may place the same offset tag
+#: in different IFDs (e.g. InteropIFD/ExifIFD:OtherImageStart). The referenced data
+#: and its length tag are still compared.
+IGNORED_LAYOUT_TAG_NAMES = frozenset({
+    "thumbnailoffset",
+    "otherimagestart",
+    "previewimagestart",
+    "jpgfromrawstart",
+    "previewjxlstart",
+    "embeddedjxlstart",
+    "idcpreviewstart",
+})
+
+#: Kept for compatibility with callers using the original full-key constant.
 IGNORED_LAYOUT_FIELDS = frozenset({"ifd1:thumbnailoffset"})
 
 OPTIONAL_TECHNICAL_FILE_TAGS = frozenset(
@@ -115,7 +130,11 @@ def is_non_empty(value: Any) -> bool:
 
 
 def is_ignored_layout_field(key: str) -> bool:
-    return str(key).casefold() in IGNORED_LAYOUT_FIELDS
+    folded = str(key).casefold()
+    if folded in IGNORED_LAYOUT_FIELDS:
+        return True
+    tag = folded[folded.find(":") + 1:] if ":" in folded else folded
+    return tag in IGNORED_LAYOUT_TAG_NAMES
 
 
 def required_field_keys(source_json: str) -> list[str]:
@@ -580,6 +599,7 @@ class VideoMetadataComparer:
 
 __all__ = [
     "REQUIRED_GROUPS",
+    "IGNORED_LAYOUT_TAG_NAMES",
     "IGNORED_LAYOUT_FIELDS",
     "OPTIONAL_TECHNICAL_FILE_TAGS",
     "TECHNICAL_FORMAT_TAGS",
