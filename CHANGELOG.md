@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.8 — 2026-12-31
+
+### Changed
+
+- `quality-policy-v7`：源质量自适应下调目标 quality 时设下限为基线（预设档位）- 20（`ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN = 20`，如 lossless 预设 95 最低 75），避免低质量源 JPEG 估算把目标 quality 拉到 50 等过低值；`source_quality_bound` 记录实际生效的上限。
+
+### Fixed
+
+- 修复 cwebp 仅保留第一个标准 EXIF/XMP APP1 段导致的 `METADATA_MISMATCH`：当 JPEG 含重复或非标准 EXIF/XMP 段时，用 ExifTool 将源文件合并元数据重建到临时副本后再编码，并按原始基线重新完整校验。
+- 修复 EXIF 布局偏移字段（如 `InteropIFD:OtherImageStart` / `ExifIFD:OtherImageStart`）在 JPEG→WebP 容器切换后被误判为元数据改变的问题；对应长度与内嵌数据仍参与校验。
+- 修复 BMP 源文件必然 `ENCODE_FAILED` 的问题：cwebp 不支持 BMP 输入，改为 Pillow 无损解码为临时 PNG 后交给 cwebp；无损预设继续对原始 BMP 逐像素校验。
+
 ## 0.7.7 — 2026-12-31
 
 ### Changed

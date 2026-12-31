@@ -82,10 +82,10 @@ python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
 
 ## Download
 
-[v0.7.7 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.7.7):
+[v0.7.8 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.7.8):
 
-- `MediaSlim-0.7.7-windows-x64.zip`: Windows x64 portable package bundled with ffmpeg / ffprobe / no-WIC cwebp / ExifTool
-- `MediaSlim-0.7.7-macos-arm64.zip`: macOS arm64 `.app`
+- `MediaSlim-0.7.8-windows-x64.zip`: Windows x64 portable package bundled with ffmpeg / ffprobe / no-WIC cwebp / ExifTool
+- `MediaSlim-0.7.8-macos-arm64.zip`: macOS arm64 `.app`
 - `SHA256SUMS`: SHA-256 checksums for the assets above
 
 The Windows package bundles the required external tools; on macOS, `ffmpeg` / `ffprobe` / `cwebp` / `ExifTool` must be available on the system.
