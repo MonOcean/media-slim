@@ -1357,7 +1357,8 @@
     try {
       const th = Number($("#dupThreshold").value || 8);
       const r = await fetchJSON("/api/duplicates?root_path=" + encodeURIComponent(root) + "&threshold=" + encodeURIComponent(th));
-      $("#dupStatus").textContent = "特征库 " + (r.activeRows || 0) + " 条，已提取 " + (r.extractedOk || 0) + "，缺失 " + (r.missingFeatures || 0);
+      const ignoredMissing = r.excludedMissingFiles ? "，已忽略不存在 " + r.excludedMissingFiles + " 条" : "";
+      $("#dupStatus").textContent = "特征库 " + (r.activeRows || 0) + " 条，已提取 " + (r.extractedOk || 0) + "，缺失 " + (r.missingFeatures || 0) + ignoredMissing;
       renderDuplicateReport(r);
     } catch (err) {
       $("#dupStatus").textContent = err.message;

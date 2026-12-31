@@ -433,6 +433,28 @@ def probe_video(tools: ToolSet, path: str) -> VideoProbe:
     return probe
 
 
+def probe_video_basic(tools: ToolSet, path: str) -> VideoProbe:
+    """Streams/format only probe for feature extraction.
+
+    Skips first-frame side data and the packet-bitrate fallback, which are needed
+    for quality/encoding decisions but not for duplicate feature dimensions,
+    rotation and duration.
+    """
+    if not tools.ffprobe:
+        raise ProbeError("缺少 ffprobe")
+    r = run_tool([tools.ffprobe, "-v", "error", "-print_format", "json",
+                  "-show_format", "-show_streams", "--", path], 120)
+    if r.returncode != 0:
+        raise ProbeError(f"ffprobe failed: {(r.stderr or r.stdout or '').strip()[:800]}")
+    try:
+        data = json.loads(r.stdout or "{}")
+    except json.JSONDecodeError as exc:
+        raise ProbeError(f"ffprobe JSON 无法解析：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ProbeError("ffprobe JSON 不是对象")
+    return parse_video_probe(data, None)
+
+
 def video_quality_signals(probe: VideoProbe) -> VideoQualitySignals:
     v = probe.primary_video
     if v is None:

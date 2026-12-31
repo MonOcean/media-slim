@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import csv
 import hashlib
+from itertools import combinations
+from operator import mul
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 import json
@@ -219,6 +221,12 @@ class FingerprintStore:
         ).fetchone()
         return dict(r) if r else None
 
+    def refresh_current_stat(self, file_id: int, size: int, mtime_ns: int) -> None:
+        self._write(
+            "UPDATE catalog SET size=?, mtime_ns=?, updated_at=? WHERE id=?",
+            (int(size), int(mtime_ns), utcnow(), int(file_id)),
+        )
+
     def active_at_path(self, full_path: str) -> dict | None:
         r = self._conn.execute(
             "SELECT * FROM catalog WHERE full_path=? AND state='active' ORDER BY id DESC LIMIT 1",
@@ -269,6 +277,14 @@ class FingerprintStore:
             "SELECT * FROM video_keyframes WHERE file_id=? ORDER BY seq", (file_id,)
         )]
 
+    def all_keyframes(self) -> dict[int, list[dict]]:
+        grouped: dict[int, list[dict]] = {}
+        for r in self._conn.execute(
+            "SELECT * FROM video_keyframes ORDER BY file_id, seq"
+        ):
+            grouped.setdefault(int(r["file_id"]), []).append(dict(r))
+        return grouped
+
     def coverage(self) -> dict:
         rows = self._conn.execute(
             "SELECT COUNT(*) AS n, SUM(CASE WHEN feature_state='ok' THEN 1 ELSE 0 END) AS ok, "
@@ -317,14 +333,14 @@ def phash_64(gray: bytes) -> int:
     tmp = [[0.0] * 8 for _ in range(32)]
     for y in range(32):
         row = gray[y * 32:(y + 1) * 32]
+        tmp_row = tmp[y]
         for u in range(8):
-            cu = cos[u]
-            tmp[y][u] = sum(row[x] * cu[x] for x in range(32))
-    coeff = []
-    for v in range(8):
-        cv = cos[v]
-        for u in range(8):
-            coeff.append(sum(tmp[y][u] * cv[y] for y in range(32)))
+            tmp_row[u] = sum(map(mul, row, cos[u]))
+    coeff = [0.0] * 64
+    for u in range(8):
+        column = [tmp[y][u] for y in range(32)]
+        for v in range(8):
+            coeff[v * 8 + u] = sum(map(mul, column, cos[v]))
     ordered = sorted(coeff)
     median = (ordered[31] + ordered[32]) / 2.0
     bits = 0
@@ -370,15 +386,33 @@ def _frame_gray_binary(tools: ToolSet, path: str, t_sec: float) -> bytes | None:
     return r.stdout[:1024] if r.returncode == 0 and len(r.stdout) >= 1024 else None
 
 
-def compute_video_features(tools: ToolSet, path: str) -> dict:
-    probe = mediaprobe.probe_video(tools, path)
+def _frames_gray_binary(tools: ToolSet, path: str, times: list[float],
+                        frame_workers: int = 1) -> list[bytes | None]:
+    """Extract representative frames, optionally in parallel processes."""
+    if not times:
+        return []
+    workers = max(1, min(int(frame_workers), len(times)))
+    if workers <= 1:
+        return [_frame_gray_binary(tools, path, t_sec) for t_sec in times]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(
+            lambda t_sec: _frame_gray_binary(tools, path, t_sec), times
+        ))
+
+
+def compute_video_features(tools: ToolSet, path: str, frame_workers: int = 1) -> dict:
+    probe = mediaprobe.probe_video_basic(tools, path)
     v = probe.primary_video
     if v is None or probe.duration_seconds <= 0:
         raise ValueError("视频没有可用的时长/视频流")
     duration_ms = int(round(probe.duration_seconds * 1000))
+    fracs = (0.1, 0.3, 0.5, 0.7, 0.9)
+    grays = _frames_gray_binary(
+        tools, path, [probe.duration_seconds * frac for frac in fracs],
+        frame_workers=frame_workers,
+    )
     frames = []
-    for frac in (0.1, 0.3, 0.5, 0.7, 0.9):
-        gray = _frame_gray_binary(tools, path, probe.duration_seconds * frac)
+    for frac, gray in zip(fracs, grays):
         if gray is None:
             continue
         frames.append({
@@ -437,12 +471,15 @@ def _ancestor_feature_dbs(root: str, child_db: str) -> list[str]:
     return donors
 
 
-def _compute_feature_task(mode: str, path: str, tools: ToolSet
+def _compute_feature_task(mode: str, path: str, tools: ToolSet,
+                          video_frame_workers: int = 1
                           ) -> tuple[str, dict | None, str | None]:
     try:
         if mode == "image":
             return path, compute_image_features(path), None
-        return path, compute_video_features(tools, path), None
+        return path, compute_video_features(
+            tools, path, frame_workers=video_frame_workers
+        ), None
     except Exception as exc:
         return path, None, str(exc) or type(exc).__name__
 
@@ -516,14 +553,60 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both",
                     except Exception as exc:
                         return item, None, exc
 
+                initial_active_rows = store.get_active_rows()
+                active_by_path = {r["full_path"]: r for r in initial_active_rows}
+                donor_index: dict[tuple[str, int, str], tuple[dict, FingerprintStore, str]] = {}
+
+                def index_donors(donor_store: FingerprintStore, source_path: str,
+                                 rows: list[dict]) -> None:
+                    for row in rows:
+                        if (row.get("feature_state") != "ok"
+                                or row.get("needs_reconciliation")):
+                            continue
+                        media = str(row.get("media_type") or "")
+                        expected_algo = (
+                            PHASH_ALGO if media == "image"
+                            else KEYFRAME_ALGO if media == "video" else ""
+                        )
+                        if not expected_algo or row.get("algo_version") != expected_algo:
+                            continue
+                        key = (row["content_md5"], int(row["size"]), media)
+                        donor_index.setdefault(key, (row, donor_store, source_path))
+
+                for donor_path, dstore in donor_stores:
+                    index_donors(dstore, donor_path, dstore.get_active_rows())
+                index_donors(store, path, initial_active_rows)
                 changed_by_mode: list[tuple[str, list[tuple[dict, str]]]] = []
                 hash_done = 0
                 for mode, items in scanned:
+                    pending: list[dict] = []
+                    stat_unchanged: set[str] = set()
+                    for item in items:
+                        full = item["original_path"]
+                        prev = active_by_path.get(full)
+                        if (
+                            prev is not None
+                            and prev.get("state") == "active"
+                            and prev.get("feature_state") == "ok"
+                            and int(prev.get("size") or -1) == int(item["source_size"])
+                            and int(prev.get("mtime_ns") or -1) == int(item["source_mtime_ns"])
+                        ):
+                            stat_unchanged.add(full)
+                        else:
+                            pending.append(item)
+                    hashed: dict[str, tuple[dict, str | None, Exception | None]] = {}
+                    if pending:
+                        for item, md5, err in pool.map(hash_one, pending):
+                            hashed[item["original_path"]] = (item, md5, err)
                     changed_items: list[tuple[dict, str]] = []
-                    for item, md5, err in pool.map(hash_one, items):
+                    for item in items:
                         hash_done += 1
                         full = item["original_path"]
                         try:
+                            if full in stat_unchanged:
+                                summary.unchanged += 1
+                                continue
+                            _, md5, err = hashed[full]
                             if err is not None or md5 is None:
                                 summary.failed += 1
                                 summary.errors.append(f"{full}: {err}")
@@ -531,6 +614,13 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both",
                             try:
                                 cur = store.find_current(full, md5)
                                 if cur and cur.get("feature_state") == "ok":
+                                    if (int(cur.get("size") or -1) != int(item["source_size"])
+                                            or int(cur.get("mtime_ns") or -1)
+                                            != int(item["source_mtime_ns"])):
+                                        store.refresh_current_stat(
+                                            cur["id"], item["source_size"],
+                                            item["source_mtime_ns"],
+                                        )
                                     summary.unchanged += 1
                                     continue
                                 if store.active_at_path(full) is not None:
@@ -539,17 +629,12 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both",
                                 donor = None
                                 donor_store: FingerprintStore | None = None
                                 donor_source = ""
-                                for donor_path, dstore in donor_stores:
-                                    row = dstore.find_donor(
-                                        md5, os.path.getsize(full),
-                                        "image" if mode == "image" else "video",
-                                    )
-                                    if row and row.get("algo_version") == (
-                                        PHASH_ALGO if mode == "image" else KEYFRAME_ALGO
-                                    ):
-                                        donor, donor_store, donor_source = row, dstore, donor_path
-                                        break
-                                if donor is not None:
+                                donor_info = donor_index.get(
+                                    (md5, int(item["source_size"]), mode)
+                                )
+                                if donor_info is not None:
+                                    donor, donor_store, donor_source = donor_info
+                                if donor is not None and donor_store is not None:
                                     st = os.stat(full)
                                     row = {
                                         "full_path": full, "content_md5": md5, "size": st.st_size,
@@ -585,67 +670,100 @@ def extract_features(fs, tools: ToolSet, root: str, scope: str = "both",
                 changed_total = len(changed_all)
                 emit("compute", 0, changed_total, 30.0 if changed_total else 100.0)
                 if changed_total:
+                    # Identical content only needs one feature computation per batch.
+                    unique_entries: list[tuple[str, dict, str]] = []
+                    groups: dict[tuple[str, str, int], list[tuple[dict, str]]] = {}
+                    for mode, item, md5 in changed_all:
+                        key = (mode, md5, int(item["source_size"]))
+                        bucket = groups.get(key)
+                        if bucket is None:
+                            groups[key] = [(item, md5)]
+                            unique_entries.append((mode, item, md5))
+                        else:
+                            bucket.append((item, md5))
+                    unique_total = len(unique_entries)
                     use_processes = (
-                        workers > 1 and changed_total >= FEATURE_PROCESS_POOL_MIN_ITEMS
+                        workers > 1 and unique_total >= FEATURE_PROCESS_POOL_MIN_ITEMS
                     )
                     executor_cm = (
                         ProcessPoolExecutor(max_workers=workers)
                         if use_processes else nullcontext(pool)
                     )
+                    map_kwargs: dict[str, int] = {}
+                    if use_processes:
+                        chunk_size = max(1, unique_total // (workers * 8))
+                        if chunk_size > 1:
+                            map_kwargs["chunksize"] = chunk_size
+                    unique_video_count = sum(
+                        1 for mode, _, _ in unique_entries if mode == "video"
+                    )
+                    frame_workers = (
+                        max(1, min(5, workers // unique_video_count))
+                        if unique_video_count else 1
+                    )
                     with executor_cm as compute_pool:
                         stream = compute_pool.map(
                             _compute_feature_task,
-                            [mode for mode, _, _ in changed_all],
-                            [item["original_path"] for _, item, _ in changed_all],
-                            [tools for _ in changed_all],
+                            [mode for mode, _, _ in unique_entries],
+                            [item["original_path"] for _, item, _ in unique_entries],
+                            [tools for _ in unique_entries],
+                            [frame_workers if mode == "video" else 1
+                             for mode, _, _ in unique_entries],
+                            **map_kwargs,
                         )
-                        for done_index, ((mode, item, md5), (path, feat, err)) in enumerate(
-                                zip(changed_all, stream), start=1):
-                            full = item["original_path"]
-                            try:
-                                if err is not None or feat is None:
+                        completed = 0
+                        for (mode, item, md5), (path, feat, err) in zip(unique_entries, stream):
+                            group = groups[(mode, md5, int(item["source_size"]))]
+                            if err is not None or feat is None:
+                                for target_item, _ in group:
                                     summary.failed += 1
-                                    summary.errors.append(f"{full}: {err}")
-                                    continue
-                                try:
-                                    st = os.stat(full)
-                                    if mode == "image":
-                                        row = {
-                                            "full_path": full, "content_md5": md5, "size": st.st_size,
-                                            "mtime_ns": st.st_mtime_ns, "media_type": "image",
-                                            "state": "active", "feature_state": "ok",
-                                            "feature_origin": "computed", "feature_source_db": None,
-                                            "lineage_id": None, "needs_reconciliation": 0,
-                                            "low_information": int(feat["low_information"]),
-                                            "width": feat["width"], "height": feat["height"],
-                                            "phash": feat["phash"], "duration_ms": None,
-                                            "keyframe_count": None, "algo_version": PHASH_ALGO,
-                                            "updated_at": utcnow(),
-                                        }
-                                        store.add_snapshot(row)
-                                    else:
-                                        row = {
-                                            "full_path": full, "content_md5": md5, "size": st.st_size,
-                                            "mtime_ns": st.st_mtime_ns, "media_type": "video",
-                                            "state": "active", "feature_state": "ok",
-                                            "feature_origin": "computed", "feature_source_db": None,
-                                            "lineage_id": None, "needs_reconciliation": 0,
-                                            "low_information": int(feat["low_information"]),
-                                            "width": feat["width"], "height": feat["height"],
-                                            "phash": None, "duration_ms": feat["duration_ms"],
-                                            "keyframe_count": feat["keyframe_count"],
-                                            "algo_version": KEYFRAME_ALGO, "updated_at": utcnow(),
-                                        }
-                                        fid = store.add_snapshot(row)
-                                        store.set_keyframes(fid, feat["frames"])
-                                    summary.computed += 1
-                                except Exception as exc:
-                                    summary.failed += 1
-                                    summary.errors.append(f"{full}: {exc}")
-                            finally:
-                                percent = 30.0 + (70.0 * done_index / changed_total
-                                                  if changed_total else 70.0)
-                                emit("compute", done_index, changed_total, percent, full)
+                                    summary.errors.append(
+                                        f"{target_item['original_path']}: {err}"
+                                    )
+                            else:
+                                for target_item, target_md5 in group:
+                                    full = target_item["original_path"]
+                                    try:
+                                        st = os.stat(full)
+                                        if mode == "image":
+                                            row = {
+                                                "full_path": full, "content_md5": target_md5,
+                                                "size": st.st_size,
+                                                "mtime_ns": st.st_mtime_ns, "media_type": "image",
+                                                "state": "active", "feature_state": "ok",
+                                                "feature_origin": "computed", "feature_source_db": None,
+                                                "lineage_id": None, "needs_reconciliation": 0,
+                                                "low_information": int(feat["low_information"]),
+                                                "width": feat["width"], "height": feat["height"],
+                                                "phash": feat["phash"], "duration_ms": None,
+                                                "keyframe_count": None, "algo_version": PHASH_ALGO,
+                                                "updated_at": utcnow(),
+                                            }
+                                            store.add_snapshot(row)
+                                        else:
+                                            row = {
+                                                "full_path": full, "content_md5": target_md5,
+                                                "size": st.st_size,
+                                                "mtime_ns": st.st_mtime_ns, "media_type": "video",
+                                                "state": "active", "feature_state": "ok",
+                                                "feature_origin": "computed", "feature_source_db": None,
+                                                "lineage_id": None, "needs_reconciliation": 0,
+                                                "low_information": int(feat["low_information"]),
+                                                "width": feat["width"], "height": feat["height"],
+                                                "phash": None, "duration_ms": feat["duration_ms"],
+                                                "keyframe_count": feat["keyframe_count"],
+                                                "algo_version": KEYFRAME_ALGO, "updated_at": utcnow(),
+                                            }
+                                            fid = store.add_snapshot(row)
+                                            store.set_keyframes(fid, feat["frames"])
+                                        summary.computed += 1
+                                    except Exception as exc:
+                                        summary.failed += 1
+                                        summary.errors.append(f"{full}: {exc}")
+                            completed += len(group)
+                            percent = 30.0 + (70.0 * completed / changed_total
+                                              if changed_total else 70.0)
+                            emit("compute", completed, changed_total, percent, path)
             # Mark active rows of scoped media types whose file no longer exists as missing.
             all_rows = store.get_active_rows()
             for r in all_rows:
@@ -687,6 +805,179 @@ def _same_lineage(a: dict, b: dict) -> bool:
     return bool(a.get("lineage_id")) and a.get("lineage_id") == b.get("lineage_id")
 
 
+_HAMMING_MASKS_CACHE: dict[tuple[int, int], tuple[int, ...]] = {}
+
+
+def _hamming_mask_count(bits: int, radius: int) -> int:
+    if radius < 0:
+        return 0
+    if radius >= bits:
+        return 1 << bits
+    return sum(math.comb(bits, i) for i in range(radius + 1))
+
+
+def _hamming_masks(bits: int, radius: int) -> tuple[int, ...]:
+    key = (bits, radius)
+    cached = _HAMMING_MASKS_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if radius < 0:
+        masks: tuple[int, ...] = ()
+    elif radius >= bits:
+        masks = tuple(range(1 << bits))
+    else:
+        values = [0]
+        for count in range(1, radius + 1):
+            for combo in combinations(range(bits), count):
+                value = 0
+                for bit in combo:
+                    value |= 1 << bit
+                values.append(value)
+        masks = tuple(values)
+    _HAMMING_MASKS_CACHE[key] = masks
+    return masks
+
+
+def _choose_hamming_index_config(n: int, threshold: int) -> tuple[list[int], int] | None:
+    """Pick chunk sizes and per-chunk radius for pigeonhole pHash lookup."""
+    best: tuple[float, list[int], int] | None = None
+    for chunk_count in (3, 4, 5, 6, 7, 8):
+        base, extra = divmod(64, chunk_count)
+        sizes = [base + 1] * extra + [base] * (chunk_count - extra)
+        radius = threshold // chunk_count
+        lookups = 0
+        hits = 0.0
+        feasible = True
+        for bits in sizes:
+            count = _hamming_mask_count(bits, radius)
+            if count > 50_000:
+                feasible = False
+                break
+            lookups += count
+            hits += count * n / float(1 << bits)
+        if not feasible:
+            continue
+        # Dict lookups are cheap; candidate bucket hits are considerably costlier.
+        cost = lookups + 8.0 * hits
+        if best is None or cost < best[0]:
+            best = (cost, sizes, radius)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _append_image_pair(report: dict, files: dict[int, dict], ra: dict, rb: dict,
+                       distance: int, ardiff: float) -> None:
+    report["imageSimilar"].append({
+        "a": files[ra["id"]], "b": files[rb["id"]], "hammingDistance": distance,
+        "aspectRatioDifference": round(ardiff, 5),
+        "algorithmVersion": report["phashAlgorithmVersion"], "confidence": "candidate",
+    })
+
+
+def _image_similar_pairs(cand: list[tuple[dict, int]], files: dict[int, dict],
+                         report: dict, options: DuplicateOptions) -> None:
+    n = len(cand)
+    if n < 2:
+        return
+    ar_tol = options.max_aspect_ratio_difference
+    threshold = options.hamming_threshold
+    phs = [ph for _, ph in cand]
+    ars = [row["width"] / row["height"] for row, _ in cand]
+    lineages = [row.get("lineage_id") for row, _ in cand]
+
+    # Same-lineage pairs are excluded from candidate matching, but still counted
+    # for every aspect-compatible pair (independent of pHash distance).
+    lineage_ars: dict[str, list[float]] = {}
+    for idx, lid in enumerate(lineages):
+        if lid:
+            lineage_ars.setdefault(lid, []).append(ars[idx])
+    excluded_same_lineage = 0
+    for values in lineage_ars.values():
+        if len(values) < 2:
+            continue
+        values.sort()
+        j = 1
+        for i in range(len(values)):
+            if j < i + 1:
+                j = i + 1
+            ai = values[i]
+            while j < len(values):
+                aj = values[j]
+                if abs(ai - aj) / max(ai, aj) <= ar_tol:
+                    j += 1
+                else:
+                    break
+            excluded_same_lineage += j - (i + 1)
+    report["excludedSameLineagePairs"] += excluded_same_lineage
+
+    if threshold < 0:
+        return
+
+    config = _choose_hamming_index_config(n, threshold) if n >= 128 else None
+    if config is None:
+        for i in range(n):
+            ra, pa = cand[i]
+            ai = ars[i]
+            li = lineages[i]
+            for j in range(i + 1, n):
+                rb, pb = cand[j]
+                aj = ars[j]
+                ardiff = abs(ai - aj) / max(ai, aj)
+                if ardiff > ar_tol:
+                    continue
+                if li and li == lineages[j]:
+                    continue
+                distance = hamming(pa, pb)
+                if distance > threshold:
+                    continue
+                _append_image_pair(report, files, ra, rb, distance, ardiff)
+        return
+
+    sizes, radius = config
+    chunks: list[tuple[int, int, int, tuple[int, ...]]] = []
+    shift = 0
+    for bits in sizes:
+        mask = (1 << bits) - 1
+        chunks.append((shift, bits, mask, _hamming_masks(bits, radius)))
+        shift += bits
+    buckets: list[dict[int, list[int]]] = [{} for _ in chunks]
+    for idx in range(n):
+        ph = phs[idx]
+        ar = ars[idx]
+        lineage = lineages[idx]
+        for ci, (chunk_shift, _bits, chunk_mask, masks) in enumerate(chunks):
+            value = (ph >> chunk_shift) & chunk_mask
+            bucket = buckets[ci]
+            for delta in masks:
+                others = bucket.get(value ^ delta)
+                if not others:
+                    continue
+                for other in others:
+                    other_ar = ars[other]
+                    ardiff = abs(other_ar - ar) / max(other_ar, ar)
+                    if ardiff > ar_tol:
+                        continue
+                    if lineage and lineage == lineages[other]:
+                        continue
+                    xor = phs[other] ^ ph
+                    first_chunk = -1
+                    for check_idx, (cs, _cb, cm, _cmasks) in enumerate(chunks):
+                        if ((xor >> cs) & cm).bit_count() <= radius:
+                            first_chunk = check_idx
+                            break
+                    if first_chunk != ci:
+                        continue
+                    distance = xor.bit_count()
+                    if distance > threshold:
+                        continue
+                    _append_image_pair(report, files, cand[other][0], cand[idx][0],
+                                       distance, ardiff)
+        for ci, (chunk_shift, _bits, chunk_mask, _masks) in enumerate(chunks):
+            value = (ph >> chunk_shift) & chunk_mask
+            buckets[ci].setdefault(value, []).append(idx)
+
+
 def analyze_duplicates(root: str, options: DuplicateOptions | None = None) -> dict:
     o = options or DuplicateOptions()
     root = os.path.abspath(root)
@@ -697,8 +988,10 @@ def analyze_duplicates(root: str, options: DuplicateOptions | None = None) -> di
         if not store.is_initialized():
             raise FeatureStoreError("file-fp.db 不是 MediaSlim 特征库，拒绝读取或覆盖。")
         meta = store.meta()
-        cov = store.coverage()
-        rows = store.get_active_rows()
+        all_rows = store.get_active_rows()
+        rows = [r for r in all_rows if os.path.isfile(r["full_path"])]
+        excluded_missing = len(all_rows) - len(rows)
+        extracted_ok = sum(1 for r in rows if r["feature_state"] == "ok")
         files = {r["id"]: _file_info(r) for r in rows}
         report = {
             "rootPath": root, "databasePath": db,
@@ -706,10 +999,11 @@ def analyze_duplicates(root: str, options: DuplicateOptions | None = None) -> di
             "indexState": meta.get("index_state", ""),
             "lastCompleteAt": meta.get("last_complete_at", ""),
             "lastScanAt": meta.get("last_scan_at", ""),
-            "activeRows": cov["active_rows"], "extractedOk": cov["extracted_ok"],
-            "missingFeatures": cov["missing_features"],
-            "needsReconciliation": cov["needs_reconciliation"],
+            "activeRows": len(rows), "extractedOk": extracted_ok,
+            "missingFeatures": len(rows) - extracted_ok,
+            "needsReconciliation": sum(1 for r in rows if r.get("needs_reconciliation")),
             "excludedSameLineagePairs": 0, "excludedLowInformation": 0,
+            "excludedMissingFiles": excluded_missing,
             "phashAlgorithmVersion": meta.get("phash_algo_version", ""),
             "keyframeAlgorithmVersion": meta.get("keyframe_algo_version", ""),
             "thresholds": o.as_dict(),
@@ -759,45 +1053,39 @@ def analyze_duplicates(root: str, options: DuplicateOptions | None = None) -> di
                     continue
                 cand.append((r, ph))
             cand.sort(key=lambda x: x[0]["id"])
-            for i in range(len(cand)):
-                ra, pa = cand[i]
-                ara = ra["width"] / ra["height"]
-                for j in range(i + 1, len(cand)):
-                    rb, pb = cand[j]
-                    arb = rb["width"] / rb["height"]
-                    ardiff = abs(ara - arb) / max(ara, arb)
-                    if ardiff > o.max_aspect_ratio_difference:
-                        continue
-                    if _same_lineage(ra, rb):
-                        report["excludedSameLineagePairs"] += 1
-                        continue
-                    d = hamming(pa, pb)
-                    if d > o.hamming_threshold:
-                        continue
-                    report["imageSimilar"].append({
-                        "a": files[ra["id"]], "b": files[rb["id"]], "hammingDistance": d,
-                        "aspectRatioDifference": round(ardiff, 5),
-                        "algorithmVersion": report["phashAlgorithmVersion"], "confidence": "candidate",
-                    })
-            report["imageSimilar"].sort(key=lambda p: (p["hammingDistance"], p["a"]["fileId"]))
+            _image_similar_pairs(cand, files, report, o)
+            report["imageSimilar"].sort(
+                key=lambda p: (p["hammingDistance"], p["a"]["fileId"], p["b"]["fileId"])
+            )
 
         if o.include_video_similar:
+            keyframes_by_id = store.all_keyframes()
             vc = []
             for r in eligible:
                 if r["media_type"] != "video" or r["feature_state"] != "ok":
                     continue
                 if r.get("keyframe_count", 0) <= 0 or not (r.get("duration_ms") or 0) > 0:
                     continue
-                frames = [k for k in store.get_keyframes(r["id"]) if not k["low_information"]]
+                frames = [
+                    phash_int(k["phash"]) or 0
+                    for k in keyframes_by_id.get(r["id"], ())
+                    if not k["low_information"]
+                ]
                 if not frames:
                     continue
-                vc.append((r, frames))
-            vc.sort(key=lambda x: x[0]["id"])
+                duration = float(r["duration_ms"])
+                aspect = (
+                    r["width"] / r["height"]
+                    if r.get("width") and r.get("height") else None
+                )
+                vc.append((r, frames, duration, aspect))
+            vc.sort(key=lambda x: (x[2], x[0]["id"]))
+
             def greedy(fa, fb):
                 pairs = []
                 for i, a in enumerate(fa):
                     for j, b in enumerate(fb):
-                        d = hamming(phash_int(a["phash"]) or 0, phash_int(b["phash"]) or 0)
+                        d = hamming(a, b)
                         if d <= o.hamming_threshold:
                             pairs.append((d, i, j))
                 pairs.sort()
@@ -807,16 +1095,15 @@ def analyze_duplicates(root: str, options: DuplicateOptions | None = None) -> di
                         continue
                     used_a.add(i); used_b.add(j); n += 1
                 return n
+
             for i in range(len(vc)):
-                ra, fa = vc[i]
+                ra, fa, da, ara = vc[i]
                 for j in range(i + 1, len(vc)):
-                    rb, fb = vc[j]
-                    da, dbv = ra["duration_ms"], rb["duration_ms"]
+                    rb, fb, dbv, arb = vc[j]
                     dd = abs(da - dbv) / max(da, dbv)
                     if dd > o.video_duration_tolerance:
-                        continue
-                    if ra.get("width") and ra.get("height") and rb.get("width") and rb.get("height"):
-                        ara = ra["width"] / ra["height"]; arb = rb["width"] / rb["height"]
+                        break
+                    if ara is not None and arb is not None:
                         if abs(ara - arb) / max(ara, arb) > o.max_aspect_ratio_difference:
                             continue
                     if _same_lineage(ra, rb):
@@ -825,15 +1112,18 @@ def analyze_duplicates(root: str, options: DuplicateOptions | None = None) -> di
                     matched = greedy(fa, fb)
                     if matched < o.min_video_frame_matches:
                         continue
+                    left, right = (ra, rb) if ra["id"] < rb["id"] else (rb, ra)
                     report["videoSimilar"].append({
-                        "a": files[ra["id"]], "b": files[rb["id"]],
+                        "a": files[left["id"]], "b": files[right["id"]],
                         "matchedKeyframes": matched,
                         "comparedFrames": max(len(fa), len(fb)),
                         "durationDifferenceRatio": round(dd, 5),
                         "algorithmVersion": report["keyframeAlgorithmVersion"],
                         "confidence": "candidate",
                     })
-            report["videoSimilar"].sort(key=lambda p: (-p["matchedKeyframes"], p["a"]["fileId"]))
+            report["videoSimilar"].sort(
+                key=lambda p: (-p["matchedKeyframes"], p["a"]["fileId"], p["b"]["fileId"])
+            )
         return report
 
 

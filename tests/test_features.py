@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 
 import pytest
 
@@ -21,9 +22,17 @@ def _store(root):
     return st
 
 
+def _touch(root, name):
+    path = os.path.join(str(root), name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    open(path, "wb").close()
+    return path
+
+
 def _add_image(store, root, name, md5, size, phash, width=1000, height=800,
                lineage=None, needs_reconciliation=False, low_information=False,
                feature_state="ok", algo=PHASH_ALGO):
+    _touch(root, name)
     return store.add_snapshot({
         "full_path": os.path.join(str(root), name), "content_md5": md5, "size": size,
         "mtime_ns": 1, "media_type": "image", "state": "active",
@@ -37,6 +46,7 @@ def _add_image(store, root, name, md5, size, phash, width=1000, height=800,
 
 def _add_video(store, root, name, md5, size, duration_ms, frames, width=1280, height=720,
                lineage=None):
+    _touch(root, name)
     fid = store.add_snapshot({
         "full_path": os.path.join(str(root), name), "content_md5": md5, "size": size,
         "mtime_ns": 1, "media_type": "video", "state": "active",
@@ -276,3 +286,198 @@ def test_extract_features_concurrency_validation_and_parallel(tmp_path):
         extract_features(fs, tools, str(source), "image", concurrency=17)
     summary = extract_features(fs, tools, str(source), "image", concurrency=4)
     assert summary.files_seen == 4 and summary.computed == 4 and summary.failed == 0
+
+
+def test_extract_features_only_hashes_changed_and_new_files(tmp_path, monkeypatch):
+    from PIL import Image
+    import mediaslim.features as feature_mod
+    source = tmp_path / "imgs"
+    source.mkdir()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(source / "a.jpg", "JPEG")
+    Image.new("RGB", (64, 64), (40, 50, 60)).save(source / "b.jpg", "JPEG")
+    Image.new("RGB", (64, 64), (70, 80, 90)).save(source / "c.jpg", "JPEG")
+    fs = create_filesystem()
+    first = extract_features(fs, ToolSet(), str(source), "image")
+    assert first.files_seen == 3 and first.computed == 3 and first.failed == 0
+
+    # User manually deletes b, replaces c with new content, adds d; a is unchanged.
+    (source / "b.jpg").unlink()
+    Image.new("RGB", (96, 48), (5, 6, 7)).save(source / "c.jpg", "JPEG")
+    Image.new("RGB", (64, 64), (100, 110, 120)).save(source / "d.jpg", "JPEG")
+
+    hashed = []
+    real_md5 = feature_mod.md5_file
+
+    def tracking_md5(path):
+        hashed.append(os.path.basename(path))
+        return real_md5(path)
+
+    monkeypatch.setattr(feature_mod, "md5_file", tracking_md5)
+    second = extract_features(fs, ToolSet(), str(source), "image")
+    assert second.files_seen == 3
+    assert second.unchanged == 1
+    assert second.computed == 2
+    assert second.missing == 1
+    assert sorted(hashed) == ["c.jpg", "d.jpg"]
+    with FingerprintStore(db_path_for_root(str(source)), read_only=True) as st:
+        active = {os.path.basename(r["full_path"]): r for r in st.get_active_rows()}
+        assert set(active) == {"a.jpg", "c.jpg", "d.jpg"}
+        missing = st._conn.execute(
+            "SELECT full_path FROM catalog WHERE state='missing'"
+        ).fetchall()
+        assert [os.path.basename(r[0]) for r in missing] == ["b.jpg"]
+
+
+def test_duplicate_analysis_ignores_files_deleted_from_disk_without_modifying_db(tmp_path):
+    with _store(tmp_path) as st:
+        _add_image(st, tmp_path, "keep1.jpg", "same", 500, 0x0000000000000001)
+        _add_image(st, tmp_path, "keep2.jpg", "same", 500, 0xFFFFFFFF00000000)
+        _add_image(st, tmp_path, "gone.jpg", "same", 500, 3)
+        _add_image(st, tmp_path, "sim-keep.jpg", "s1", 600, 0xAAAAAAAAAAAAAAAA)
+        _add_image(st, tmp_path, "sim-gone.jpg", "s2", 601, 0xAAAAAAAAAAAAAAAA ^ 1)
+        gone_a = os.path.join(str(tmp_path), "gone.jpg")
+        gone_sim = os.path.join(str(tmp_path), "sim-gone.jpg")
+        ids = [r["id"] for r in st.get_active_rows() if r["full_path"] in (gone_a, gone_sim)]
+    os.remove(gone_a)
+    os.remove(gone_sim)
+
+    report = analyze_duplicates(str(tmp_path))
+    assert len(report["exactGroups"]) == 1
+    assert sorted(f["fullPath"] for f in report["exactGroups"][0]["files"]) == sorted(
+        [str(tmp_path / "keep1.jpg"), str(tmp_path / "keep2.jpg")]
+    )
+    assert report["imageSimilar"] == []
+    assert all(f["fullPath"] not in (gone_a, gone_sim) for f in report["files"])
+    assert report["excludedMissingFiles"] == 2
+    # Read-only analysis must not mark rows missing or otherwise mutate the DB.
+    with FingerprintStore(db_path_for_root(str(tmp_path)), read_only=True) as st:
+        states = {r["id"]: r["state"] for r in st.get_active_rows()}
+        assert all(fid in states and states[fid] == "active" for fid in ids)
+
+
+def test_optimized_image_similarity_index_matches_naive_pairwise(tmp_path):
+    import random
+    rng = random.Random(7)
+    rows = []
+    dims = [(1200, 800), (1600, 1000), (900, 700), (1000, 800)]
+    with _store(tmp_path) as st:
+        for i in range(140):
+            w, h = rng.choice(dims)
+            ph = rng.choice([
+                0xAAAAAAAAAAAAAAAA, 0x5555555555555555, 0x0F0F0F0F0F0F0F0F,
+            ]) ^ rng.getrandbits(12)
+            lineage = f"line-{rng.randrange(8)}" if rng.random() < 0.2 else None
+            fid = _add_image(st, tmp_path, f"img{i}.jpg", f"m{i}", 100 + i, ph,
+                             width=w, height=h, lineage=lineage)
+            rows.append((fid, ph, w / h, lineage))
+    tolerance = 0.05
+    expected = []
+    excluded_same_lineage = 0
+    for i in range(len(rows)):
+        ia, pa, ara, la = rows[i]
+        for j in range(i + 1, len(rows)):
+            ib, pb, arb, lb = rows[j]
+            ardiff = abs(ara - arb) / max(ara, arb)
+            if ardiff > tolerance:
+                continue
+            if la and la == lb:
+                excluded_same_lineage += 1
+                continue
+            d = (pa ^ pb).bit_count()
+            if d <= 8:
+                expected.append((ia, ib, d, round(ardiff, 5)))
+    expected.sort(key=lambda x: (x[2], x[0], x[1]))
+    report = analyze_duplicates(str(tmp_path), DuplicateOptions(hamming_threshold=8))
+    got = [(p["a"]["fileId"], p["b"]["fileId"], p["hammingDistance"],
+            p["aspectRatioDifference"]) for p in report["imageSimilar"]]
+    assert got == expected
+    assert report["excludedSameLineagePairs"] == excluded_same_lineage
+
+
+def test_extract_features_computes_identical_content_once_per_batch(tmp_path, monkeypatch):
+    from PIL import Image
+    import mediaslim.features as feature_mod
+    source = tmp_path / "imgs"
+    source.mkdir()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(source / "a.jpg", "JPEG")
+    shutil.copyfile(source / "a.jpg", source / "b.jpg")
+    Image.new("RGB", (64, 64), (90, 80, 70)).save(source / "c.jpg", "JPEG")
+
+    calls = []
+    real_compute = feature_mod.compute_image_features
+
+    def tracking_compute(path):
+        calls.append(os.path.basename(path))
+        return real_compute(path)
+
+    monkeypatch.setattr(feature_mod, "compute_image_features", tracking_compute)
+    summary = extract_features(create_filesystem(), ToolSet(), str(source), "image")
+    assert summary.files_seen == 3 and summary.computed == 3 and summary.failed == 0
+    assert len(calls) == 2
+    with FingerprintStore(db_path_for_root(str(source)), read_only=True) as st:
+        rows = {os.path.basename(r["full_path"]): r for r in st.get_active_rows()}
+        assert rows["a.jpg"]["phash"] == rows["b.jpg"]["phash"]
+        assert rows["a.jpg"]["phash"] != rows["c.jpg"]["phash"]
+
+
+def test_extract_features_reuses_existing_same_store_features_for_new_copy(
+    tmp_path, monkeypatch,
+):
+    from PIL import Image
+    import mediaslim.features as feature_mod
+    source = tmp_path / "imgs"
+    source.mkdir()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(source / "a.jpg", "JPEG")
+    fs = create_filesystem()
+    first = extract_features(fs, ToolSet(), str(source), "image")
+    assert first.computed == 1 and first.reused == 0
+    shutil.copyfile(source / "a.jpg", source / "b.jpg")
+
+    def fail_compute(path):
+        raise AssertionError("identical existing content must be reused, not recomputed")
+
+    monkeypatch.setattr(feature_mod, "compute_image_features", fail_compute)
+    second = extract_features(fs, ToolSet(), str(source), "image")
+    assert second.files_seen == 2
+    assert second.unchanged == 1 and second.reused == 1 and second.computed == 0
+    assert second.failed == 0
+    with FingerprintStore(db_path_for_root(str(source)), read_only=True) as st:
+        rows = {os.path.basename(r["full_path"]): r for r in st.get_active_rows()}
+        assert rows["b.jpg"]["feature_origin"] == "reused"
+        assert rows["b.jpg"]["feature_source_db"] == db_path_for_root(str(source))
+
+
+def test_video_feature_extraction_uses_lightweight_probe_and_parallel_frames(tmp_path):
+    tools = discover_tools()
+    if not (tools.ffmpeg and tools.ffprobe):
+        pytest.skip("ffmpeg/ffprobe not available")
+    from mediaslim import mediaprobe
+    from mediaslim.features import (
+        _frame_gray_binary, compute_video_features, is_low_information, phash_64,
+        phash_hex,
+    )
+    clip = tmp_path / "clip.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10", "-t", "1",
+         "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(clip)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("ffmpeg cannot create test video: " + (r.stderr or "")[:200])
+    full = mediaprobe.probe_video(tools, str(clip))
+    basic = mediaprobe.probe_video_basic(tools, str(clip))
+    fv = full.primary_video
+    bv = basic.primary_video
+    assert basic.duration_seconds == full.duration_seconds
+    assert (bv.width, bv.height, bv.rotation) == (fv.width, fv.height, fv.rotation)
+
+    feat = compute_video_features(tools, str(clip), frame_workers=5)
+    assert feat["keyframe_count"] == 5 and feat["duration_ms"] == 1000
+    fracs = (0.1, 0.3, 0.5, 0.7, 0.9)
+    expected = []
+    for frac in fracs:
+        gray = _frame_gray_binary(tools, str(clip), full.duration_seconds * frac)
+        assert gray is not None
+        expected.append((phash_hex(phash_64(gray)), is_low_information(gray)))
+    assert [(f["phash"], bool(f["low_information"])) for f in feat["frames"]] == expected
