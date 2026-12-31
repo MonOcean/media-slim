@@ -5,6 +5,7 @@ import base64
 import dataclasses
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -85,11 +86,16 @@ class Runtime:
             cleanup_sample_cache(self.paths)
         except Exception:
             pass
+        self.recovery_job_ids: list[str] = []
         try:
             from ..recovery import recover_incomplete
             self.recovery_messages = recover_incomplete(self.store, self.fs)
         except Exception as exc:
             self.recovery_messages = [f"崩溃恢复检查失败：{exc}"]
+        for message in self.recovery_messages:
+            for job_id in re.findall(r"任务\s+([0-9A-Za-z_-]+)", str(message)):
+                if job_id not in self.recovery_job_ids:
+                    self.recovery_job_ids.append(job_id)
 
     # ---------- job serialization ----------
     def job_dict(self, job: dict) -> dict:
@@ -652,6 +658,13 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
         r = rt()
         jobs = [r.job_summary(j) for j in r.store.list_jobs(30)]
         running = next((j for j in jobs if j["status"] in ("RUNNING", "CLEANING")), None)
+        recovered = None
+        if running is None:
+            for job_id in r.recovery_job_ids:
+                candidate = next((j for j in jobs if j["id"] == job_id), None)
+                if candidate and candidate["status"] in ("PAUSED", "READY"):
+                    recovered = candidate
+                    break
         return jsonify({
             "version": __version__,
             "display_version": display_version(),
@@ -660,8 +673,9 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             "data_dir": r.paths.root,
             "fallback_notice": r.paths.notice,
             "jobs": jobs,
-            "active_job_id": running["id"] if running else None,
+            "active_job_id": running["id"] if running else (recovered["id"] if recovered else None),
             "recovery_messages": r.recovery_messages,
+            "recovery_job_ids": r.recovery_job_ids,
         })
 
     @app.get("/api/tools")

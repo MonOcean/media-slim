@@ -39,6 +39,7 @@
     preflightError: "",
     lastJobsRefresh: 0,
     hardwareCapability: null,
+    recoveryMessages: [],
   };
 
   let initialPreflightHTML = "";
@@ -63,6 +64,32 @@
   }
 
   function isActive(status) { return ACTIVE.has(status); }
+
+  function recoveryNoticeKey(messages) {
+    const text = (messages || []).join("\n");
+    let hash = 0;
+    for (let i = 0; i < text.length; i++) hash = ((hash << 5) - hash + text.charCodeAt(i)) | 0;
+    return text.length + ":" + hash;
+  }
+
+  function renderRecoveryNotice() {
+    const box = $("#recoveryNotice"), text = $("#recoveryNoticeText");
+    if (!box || !text) return;
+    const messages = S.recoveryMessages || [];
+    if (!messages.length) { box.hidden = true; return; }
+    let dismissed = "";
+    try { dismissed = localStorage.getItem("mediaslim.recovery.dismissed") || ""; } catch (_) { /* ignore */ }
+    if (dismissed === recoveryNoticeKey(messages)) { box.hidden = true; return; }
+    text.textContent = "上次运行中断后的安全恢复：\n" + messages.join("\n");
+    box.hidden = false;
+  }
+
+  function dismissRecoveryNotice() {
+    const messages = S.recoveryMessages || [];
+    try { localStorage.setItem("mediaslim.recovery.dismissed", recoveryNoticeKey(messages)); } catch (_) { /* ignore */ }
+    const box = $("#recoveryNotice");
+    if (box) box.hidden = true;
+  }
 
   function toast(message) {
     const el = $("#toast");
@@ -234,6 +261,8 @@
     $$(".nav-btn").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
     $("#showAllBtn").addEventListener("click", () => switchView("history"));
     $("#newTaskFromActive").addEventListener("click", () => switchView("new"));
+    const recoveryClose = $("#recoveryNoticeClose");
+    if (recoveryClose) recoveryClose.addEventListener("click", dismissRecoveryNotice);
     $("#refreshHistory").addEventListener("click", async () => { await refreshJobs(); if (S.view === "history") renderHistory(); });
     $("#prepareBtn").addEventListener("click", () => prepare());
     $("#sampleBtn").addEventListener("click", () => startSample());
@@ -1214,6 +1243,7 @@
   function renderActive() {
     const body = $("#activeBody");
     const dot = $("#activeDot");
+    renderRecoveryNotice();
     if (!S.detail) {
       body.innerHTML = '<div class="empty-state">没有当前任务</div>';
       dot.hidden = true;
@@ -1712,6 +1742,7 @@
       if (!$("#dupRoot").value.trim()) $("#dupRoot").value = $("#rootPath").value.trim();
     }
     if (view === "active") {
+      renderRecoveryNotice();
       if (S.activeJobId) {
         if (!S.detail || S.detail.job.id !== S.activeJobId) selectJob(S.activeJobId);
         else renderActive();
@@ -1763,11 +1794,9 @@
       applyHardwareCapability(r.hardware || null);
       S.jobs = r.jobs || [];
       $("#dataDirFooter").textContent = r.data_dir ? "数据目录 · " + r.data_dir : "";
+      S.recoveryMessages = Array.isArray(r.recovery_messages) ? r.recovery_messages : [];
       const notices = [];
       if (r.fallback_notice) notices.push(r.fallback_notice);
-      if (r.recovery_messages && r.recovery_messages.length) {
-        notices.push("上次运行中断后的安全恢复：\n" + r.recovery_messages.join("\n"));
-      }
       if (notices.length) {
         const n = $("#notice");
         n.hidden = false;

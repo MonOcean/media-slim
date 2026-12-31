@@ -736,3 +736,20 @@ def test_operational_log_is_written_for_conversion_cleanup(tmp_path):
     assert "清理阶段开始" in text
     assert "F8 清理开始" in text
     assert "任务结束" in text
+
+
+def test_bootstrap_selects_recovered_job_and_exposes_recovery_ids(tmp_path):
+    from mediaslim.store import JobStore
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    src = tmp_path / "src"
+    src.mkdir()
+    store = JobStore(paths.jobs_db)
+    job = store.create_job(str(src), "image", "keep", "general", 82, True, False, 1)
+    store.update_job(job["id"], status="RUNNING", started_at="2027-01-01T00:00:00Z")
+    client = create_app(paths).test_client()
+    body = client.get("/api/bootstrap").get_json()
+    assert job["id"] in body["recovery_job_ids"]
+    assert any(job["id"] in m for m in body["recovery_messages"])
+    assert body["active_job_id"] == job["id"]
+    assert store.get_job(job["id"])["status"] == "PAUSED"
