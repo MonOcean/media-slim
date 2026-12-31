@@ -28,7 +28,7 @@ from .core.models import (
 from .core.quality import (
     DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, PRESET_BASELINES, SpaceEstimator,
     compute_effective_image, compute_effective_video, evaluate_image, evaluate_video,
-    image_lossless_skip_reason, is_lossless_preset, low_gain_threshold,
+    is_lossless_preset, low_gain_threshold,
     meets_low_gain_threshold, preset_baseline, resolve_x265_preset, video_lossless_skip_reason,
 )
 from .core.state_machine import determine_terminal
@@ -452,36 +452,34 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
             if info.animated:
                 _skip_item(store, item, ErrorCodes.ANIMATED_UNSUPPORTED, "动态图片不参与当前图片转换")
                 return False
-            if is_lossless_preset(job["preset"]):
-                if item["kind"] == "JPEG":
-                    reason = image_lossless_skip_reason(item["kind"], info.jpeg_quality)
-                    if reason:
-                        _skip_item(
-                            store, item, reason,
-                            f"无损预设：原档已合理压缩（JPEG 估算 quality={info.jpeg_quality}，质量充足），"
-                            "继续转换收益较小，跳过并保留原档",
-                        )
-                        return False
-                elif info.mode not in LOSSLESS_IMAGE_MODES:
-                    _skip_item(
-                        store, item, ErrorCodes.LOSSLESS_UNSUPPORTED,
-                        f"无损预设不支持源像素模式 {info.mode}，跳过并保留源文件",
-                    )
-                    return False
+            if (is_lossless_preset(job["preset"])
+                    and item["kind"] != "JPEG"
+                    and info.mode not in LOSSLESS_IMAGE_MODES):
+                _skip_item(
+                    store, item, ErrorCodes.LOSSLESS_UNSUPPORTED,
+                    f"无损预设不支持源像素模式 {info.mode}，跳过并保留源文件",
+                )
+                return False
             signals = ImageQualitySignals(
                 file_size_bytes=int(item["source_size"]), width=info.width, height=info.height,
                 is_lossy=(item["kind"] == "JPEG"), format=info.format or item["kind"],
             )
             assessment = evaluate_image(signals)
             adaptive_on = bool(job["adaptive"])
-            source_jpeg_quality = (
-                info.jpeg_quality
-                if adaptive_on and is_lossless_preset(job["preset"]) and item["kind"] == "JPEG"
-                else None
+            lossless_jpeg_adaptive = (
+                adaptive_on and is_lossless_preset(job["preset"]) and item["kind"] == "JPEG"
             )
+            source_detail_p75: float | None = None
+            if lossless_jpeg_adaptive:
+                try:
+                    source_detail_p75 = mediaprobe.image_detail_score(item["original_path"])
+                except (mediaprobe.ProbeError, OSError, ValueError):
+                    source_detail_p75 = float("nan")
+            source_jpeg_quality = info.jpeg_quality if lossless_jpeg_adaptive else None
             effective = compute_effective_image(
                 int(job["baseline"]), assessment.tier, adaptive_on,
                 source_jpeg_quality=source_jpeg_quality,
+                source_detail_p75=source_detail_p75,
             )
             estimate_context = {
                 "kind": item["kind"],

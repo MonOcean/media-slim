@@ -22,7 +22,7 @@ from .app_paths import AppPaths
 from .core.models import BitrateSource, ImageQualitySignals, MediaMode, VideoProbe
 from .core.quality import (
     DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, compute_effective_image, compute_effective_video,
-    evaluate_image, evaluate_video, image_lossless_skip_reason, is_lossless_preset,
+    evaluate_image, evaluate_video, is_lossless_preset,
     video_lossless_skip_reason,
 )
 from .engine import (
@@ -240,26 +240,29 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
             continue
         if info.animated:
             continue
-        if is_lossless_preset(preset):
-            if candidate["kind"] == "JPEG":
-                if image_lossless_skip_reason(candidate["kind"], info.jpeg_quality):
-                    continue
-            elif info.mode not in LOSSLESS_IMAGE_MODES:
-                continue
+        if (is_lossless_preset(preset) and candidate["kind"] != "JPEG"
+                and info.mode not in LOSSLESS_IMAGE_MODES):
+            continue
         width, height, pillow_fmt = info.width, info.height, info.format
         signals = ImageQualitySignals(
             file_size_bytes=int(candidate["source_size"]), width=width, height=height,
             is_lossy=(candidate["kind"] == "JPEG"), format=pillow_fmt or candidate["kind"],
         )
         assessment = evaluate_image(signals)
-        source_jpeg_quality = (
-            info.jpeg_quality
-            if adaptive and is_lossless_preset(preset) and candidate["kind"] == "JPEG"
-            else None
+        lossless_jpeg_adaptive = (
+            adaptive and is_lossless_preset(preset) and candidate["kind"] == "JPEG"
         )
+        source_detail_p75: float | None = None
+        if lossless_jpeg_adaptive:
+            try:
+                source_detail_p75 = mediaprobe.image_detail_score(original)
+            except (mediaprobe.ProbeError, OSError, ValueError):
+                source_detail_p75 = float("nan")
+        source_jpeg_quality = info.jpeg_quality if lossless_jpeg_adaptive else None
         effective_obj = compute_effective_image(
             baseline, assessment.tier, bool(adaptive),
             source_jpeg_quality=source_jpeg_quality,
+            source_detail_p75=source_detail_p75,
         )
         effective = int(effective_obj.effective)
         unsupported: list[str] = []

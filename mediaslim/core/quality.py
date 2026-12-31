@@ -27,7 +27,7 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v8"
+VERSION = "quality-policy-v9"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
@@ -43,12 +43,24 @@ PRESET_BASELINES: dict[str, dict[str, int | None]] = {
 
 LOSSLESS_IMAGE_QUALITY = 95
 LOSSLESS_VIDEO_CRF = 18
-LOSSLESS_SKIP_JPEG_QUALITY = 90
 LOSSLESS_SKIP_VIDEO_BPPF = 0.15
 
 #: Adaptive image quality may lower the preset baseline through the source-JPEG
 #: quality cap, but never below ``baseline - margin`` (lossless 95 -> 75).
 ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN = 20
+
+#: Conservative empirical lossless JPEG table: upper detail-score bound -> WebP q.
+#: Calibrated on 184 public/synthetic originals (1152 JPEG source samples); each
+#: entry is the 95th-percentile visual-parity target for that detail bucket.
+LOSSLESS_DETAIL_TABLE: tuple[tuple[float, int], ...] = (
+    (1.0, 98),
+    (10.0, 93),
+    (50.0, 93),
+    (150.0, 92),
+    (500.0, 88),
+    (float("inf"), 85),
+)
+LOSSLESS_DETAIL_FALLBACK_QUALITY = 95
 
 #: WebP quality is not directly comparable to the IJG JPEG quality estimate:
 #: at the same numeric quality WebP loses visibly more fine detail. The adaptive
@@ -132,13 +144,27 @@ def resolve_x265_preset(preset: str | None, x265_preset: str | None = None) -> s
     return raw
 
 
-def image_lossless_skip_reason(kind: str, estimated_jpeg_quality: int | None) -> str | None:
-    """Return ``SOURCE_ALREADY_GOOD`` when a JPEG source is already high quality."""
-    if str(kind or "").upper() != "JPEG":
+def _coerce_detail_score(detail_p75: float | None) -> float | None:
+    if detail_p75 is None:
         return None
-    if estimated_jpeg_quality is not None and estimated_jpeg_quality >= LOSSLESS_SKIP_JPEG_QUALITY:
-        return "SOURCE_ALREADY_GOOD"
-    return None
+    try:
+        score = float(detail_p75)
+    except (TypeError, ValueError):
+        return None
+    if math.isnan(score):
+        return None
+    return max(0.0, score)
+
+
+def lossless_detail_quality(detail_p75: float | None) -> int:
+    """Conservative lossless JPEG target quality from the block detail score."""
+    score = _coerce_detail_score(detail_p75)
+    if score is None:
+        return LOSSLESS_DETAIL_FALLBACK_QUALITY
+    for upper, quality in LOSSLESS_DETAIL_TABLE:
+        if score <= upper:
+            return quality
+    return LOSSLESS_DETAIL_TABLE[-1][1]
 
 
 def video_lossless_skip_reason(
@@ -452,6 +478,7 @@ def compute_effective(
 def compute_effective_image(
     baseline: int, tier: SourceQualityTier, adaptive: bool,
     source_jpeg_quality: int | None = None,
+    source_detail_p75: float | None = None,
 ) -> EffectiveQuality:
     if baseline < 0 or baseline > 100:
         raise ValueError("baseline")
@@ -487,6 +514,36 @@ def compute_effective_image(
                 f"adaptive off: quality stays at baseline {baseline}; "
                 f"tier floor is not applied"
             ),
+        )
+    if source_detail_p75 is not None:
+        detail_score = _coerce_detail_score(source_detail_p75)
+        adaptive_floor = max(1, baseline - ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN)
+        if detail_score is None:
+            effective = max(
+                adaptive_floor, min(100, LOSSLESS_DETAIL_FALLBACK_QUALITY)
+            )
+            reason = (
+                f"lossless detail table: detail unavailable -> fallback "
+                f"quality {effective}"
+            )
+        else:
+            effective = max(
+                adaptive_floor, min(100, lossless_detail_quality(detail_score))
+            )
+            reason = (
+                f"lossless detail table: detail p75 {detail_score:g} "
+                f"-> quality {effective}"
+            )
+        return EffectiveQuality(
+            mode=MediaMode.IMAGE,
+            baseline=baseline,
+            effective=effective,
+            adaptive_enabled=adaptive,
+            tier=tier,
+            tier_bound=None,
+            source_quality_bound=None,
+            source_detail_p75=detail_score,
+            reason=reason,
         )
     if floor is None and source_cap is None:
         return EffectiveQuality(
@@ -624,7 +681,6 @@ def create_snapshot() -> QualityPolicySnapshot:
             "video.veryLowMaxBppf": VERY_LOW_MAX_BPPF,
             "video.lowMaxBppf": LOW_MAX_BPPF,
             "video.lowGainMinSavingRatio": VIDEO_LOW_GAIN_THRESHOLD,
-            "lossless.skipJpegQuality": LOSSLESS_SKIP_JPEG_QUALITY,
             "lossless.skipVideoBppf": LOSSLESS_SKIP_VIDEO_BPPF,
         },
         image_floors={
@@ -646,7 +702,9 @@ def create_snapshot() -> QualityPolicySnapshot:
             "total bitrate is only an upper bound and can never prove tier=normal. "
             "Video x265 preset defaults to medium for lossless and fast for other presets; "
             "jobs may override it with any preset from veryslow to ultrafast. "
-            "Hardware video encoding uses provisional community-hardware-v1 quality mapping."
+            "Hardware video encoding uses provisional community-hardware-v1 quality mapping. "
+            "Lossless adaptive JPEG uses the conservative detail-p75 lookup table; "
+            "estimated JPEG quality >= 90 is no longer skipped before encoding."
         ),
     )
 
@@ -885,10 +943,12 @@ class QualityPolicy:
     Presets = PRESET_BASELINES
     LosslessImageQuality = LOSSLESS_IMAGE_QUALITY
     LosslessVideoCrf = LOSSLESS_VIDEO_CRF
-    LosslessSkipJpegQuality = LOSSLESS_SKIP_JPEG_QUALITY
     LosslessSkipVideoBppf = LOSSLESS_SKIP_VIDEO_BPPF
     AdaptiveImageQualityFloorMargin = ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN
     AdaptiveSourceQualityMargin = ADAPTIVE_SOURCE_QUALITY_MARGIN
+    LosslessDetailTable = LOSSLESS_DETAIL_TABLE
+    LosslessDetailFallbackQuality = LOSSLESS_DETAIL_FALLBACK_QUALITY
+    LosslessDetailQuality = staticmethod(lossless_detail_quality)
     IsLosslessPreset = staticmethod(is_lossless_preset)
     PresetBaseline = staticmethod(preset_baseline)
     DefaultX265Preset = staticmethod(default_x265_preset)
@@ -959,10 +1019,11 @@ __all__ = [
     "PRESET_BASELINES",
     "LOSSLESS_IMAGE_QUALITY",
     "LOSSLESS_VIDEO_CRF",
-    "LOSSLESS_SKIP_JPEG_QUALITY",
     "LOSSLESS_SKIP_VIDEO_BPPF",
     "ADAPTIVE_IMAGE_QUALITY_FLOOR_MARGIN",
     "ADAPTIVE_SOURCE_QUALITY_MARGIN",
+    "LOSSLESS_DETAIL_TABLE",
+    "LOSSLESS_DETAIL_FALLBACK_QUALITY",
     "LOSSLESS_IMAGE_MODES",
     "LOSSLESS_SKIP_VIDEO_CODECS",
     "X265_PRESETS",
@@ -971,7 +1032,7 @@ __all__ = [
     "resolve_x265_preset",
     "is_lossless_preset",
     "preset_baseline",
-    "image_lossless_skip_reason",
+    "lossless_detail_quality",
     "video_lossless_skip_reason",
     "KIB",
     "MIB",

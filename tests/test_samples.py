@@ -126,14 +126,14 @@ def test_new_sample_cleans_previous_cache(tmp_path):
 def test_lossless_sample_skips_non_sampleable_silently_and_picks_next(tmp_path):
     tools = _tools_or_skip()
     source = tmp_path / "src"; source.mkdir()
-    _make_jpeg(tools, source / "high.jpg")
     from PIL import Image
+    Image.new("I;16", (64, 64), 1000).save(source / "deep.png", "PNG")
     Image.new("RGB", (640, 480), (20, 60, 120)).save(source / "low.jpg", "JPEG", quality=70)
     paths = AppPaths(str(tmp_path / "data")); paths.ensure()
     result = create_sample(paths, create_filesystem(), tools, str(source), "image",
                            "lossless", None, True)
     assert [it.relative_path for it in result.items] == ["low.jpg"]
-    assert not any("跳过" in w or "high.jpg" in w for w in result.warnings)
+    assert not any("跳过" in w or "deep.png" in w for w in result.warnings)
 
 def test_video_sample_hardware_falls_back_to_software_for_unsupported_source(tmp_path, monkeypatch):
     import mediaslim.sample as sample_mod

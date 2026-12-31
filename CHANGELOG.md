@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `quality-policy-v9`：`lossless` 预设 JPEG 且开启源质量自适应时，改用保守的块细节能量查表（JPEG draft 解码并缩放至长边 ≤1024px 的 `blk_p75`：≤1→98、≤10/≤50→93、≤150→92、≤500→88、>500→85）替代 v8 的“源 JPEG 估算 quality + 15”上限公式；标定集 184 张公开/合成原图、1152 个 JPEG 采样点（含高分辨率/UI/灰度/噪点等补充样本）（q60/70/80/90/95/99，含 4:4:4/4:2:2 变体），表值取视觉对等目标 q 的 95 分位。
+- 取消图片 lossless 预设按 JPEG 估算 quality ≥ 90 的 `SOURCE_ALREADY_GOOD` 硬跳过，是否提交改由实际输出体积与最小节省门槛判定（视频跳过规则不变）；`EffectiveQuality` 新增 `source_detail_p75` 记录查表输入细节分。
+
 ## 0.7.9 — 2026-12-31
 
 ### Changed

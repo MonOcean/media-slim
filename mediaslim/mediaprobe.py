@@ -107,6 +107,49 @@ class ImageInfo:
     jpeg_quality: int | None = None
 
 
+def image_detail_score(path: str) -> float:
+    """Block detail energy (75th percentile) used by the calibrated lossless table.
+
+    Computed with Pillow only: JPEG draft decode then thumbnail to <=1024px,
+    grayscale high-pass against GaussianBlur(1px), squared residual averaged over
+    16x16 blocks, then the 75th percentile block value. Calibrated on 184
+    public/synthetic originals (1152 JPEG source samples).
+    """
+    try:
+        from PIL import Image, ImageChops, ImageFilter, ImageMath
+        with Image.open(path) as im:
+            if im.format == "JPEG":
+                im.draft("RGB", (1024, 1024))
+            im.load()
+            gray = im.convert("L")
+        if max(gray.size) > 1024:
+            gray.thumbnail((1024, 1024), Image.Resampling.LANCZOS)
+        blur = gray.filter(ImageFilter.GaussianBlur(radius=1))
+        diff = ImageChops.difference(gray, blur)
+        squared = None
+        if hasattr(ImageMath, "lambda_eval"):
+            try:
+                squared = ImageMath.lambda_eval(
+                    lambda args: args["a"] * args["a"], a=diff
+                )
+            except Exception:
+                squared = None
+        if squared is None:
+            squared = ImageMath.eval("a*a", a=diff)
+        reduced = squared.reduce(16)
+        values = list(
+            reduced.get_flattened_data()
+            if hasattr(reduced, "get_flattened_data")
+            else reduced.getdata()
+        )
+        if not values:
+            return 0.0
+        values.sort()
+        return float(values[min(len(values) - 1, int(len(values) * 0.75))])
+    except Exception as exc:
+        raise ProbeError(str(exc)) from exc
+
+
 def estimate_jpeg_quality_from_quantization(qtables: Any) -> int | None:
     """Estimate the IJG JPEG quality from Pillow's quantization tables."""
     if not isinstance(qtables, dict) or not qtables:

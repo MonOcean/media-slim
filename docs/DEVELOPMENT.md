@@ -88,4 +88,4 @@ Python 任务库：`jobs-python.db`。报告：`reports/<job>/manifest.{json,csv
 - Windows 真机长路径、SMB 断线、文件占用、托盘/通知未验收；当前没有托盘或系统通知。
 - 视频硬件编码未启用；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等安全跳过。
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；仍未与转换 lineage 回填联动。
-- `quality-policy-v8` 阈值尚未用大量真实相机样本校准。
+- `quality-policy-v9` 阈值尚未用大量真实相机样本校准。

@@ -1,4 +1,4 @@
-"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v8)."""
+"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v9)."""
 
 import pytest
 
@@ -36,7 +36,7 @@ from mediaslim.core.quality import (
     display_dimensions,
     evaluate_image,
     evaluate_video,
-    image_lossless_skip_reason,
+    lossless_detail_quality,
     is_lossless_preset,
     low_gain_threshold,
     meets_low_gain_threshold,
@@ -211,6 +211,55 @@ def test_image_adaptive_caps_target_quality_to_source_jpeg_quality():
     )
 
 
+def test_lossless_detail_table_maps_detail_p75_to_conservative_quality():
+    assert lossless_detail_quality(None) == 95
+    assert lossless_detail_quality(0) == 98
+    assert lossless_detail_quality(1.0) == 98
+    assert lossless_detail_quality(1.01) == 93
+    assert lossless_detail_quality(10.0) == 93
+    assert lossless_detail_quality(50.0) == 93
+    assert lossless_detail_quality(50.01) == 92
+    assert lossless_detail_quality(150.0) == 92
+    assert lossless_detail_quality(150.01) == 88
+    assert lossless_detail_quality(500.0) == 88
+    assert lossless_detail_quality(500.01) == 85
+    assert lossless_detail_quality(100000) == 85
+    assert lossless_detail_quality(float("inf")) == 85
+    assert lossless_detail_quality(float("nan")) == 95
+
+    table = compute_effective_image(
+        95, SourceQualityTier.VERY_LOW, True, source_detail_p75=0.0
+    )
+    assert table.effective == 98
+    assert table.source_detail_p75 == 0.0
+    assert table.tier_bound is None and table.source_quality_bound is None
+    assert "lossless detail table" in table.reason
+
+    # The calibrated table supersedes heuristic tier floors and source caps.
+    mid = compute_effective_image(
+        95, SourceQualityTier.VERY_LOW, True,
+        source_jpeg_quality=80, source_detail_p75=2.0,
+    )
+    assert mid.effective == 93
+    low = compute_effective_image(
+        95, SourceQualityTier.LOW, True, source_jpeg_quality=99, source_detail_p75=777.0
+    )
+    assert low.effective == 85
+    assert low.source_quality_bound is None
+    # Unavailable detail score falls back to the named 95 fallback, not q98.
+    unavailable = compute_effective_image(
+        95, SourceQualityTier.NORMAL, True, source_detail_p75=float("nan")
+    )
+    assert unavailable.effective == 95
+    assert unavailable.source_detail_p75 is None
+    assert "fallback" in unavailable.reason
+    # Adaptive off still keeps the baseline and ignores the detail table.
+    off = compute_effective_image(
+        95, SourceQualityTier.NORMAL, False, source_detail_p75=777.0
+    )
+    assert off.effective == 95 and off.source_detail_p75 is None
+
+
 def test_video_pixels_use_display_dimensions_and_low_tier_cap():
     normal = Vid(1920, 1080, 30, 20_000_000, BitrateSource.STREAM)
     assert normal.tier == SourceQualityTier.NORMAL
@@ -353,7 +402,7 @@ def test_low_gain_defaults_to_ten_percent_and_can_be_overridden():
 
 def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     snap = create_snapshot()
-    assert snap.version == "quality-policy-v8"
+    assert snap.version == "quality-policy-v9"
     assert snap.image_floors["very_low"] == 93
     assert snap.image_floors["low"] == 90
     assert snap.video_caps["very_low"] == 18
@@ -362,12 +411,12 @@ def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     assert snap.thresholds["video.lowMaxPixelsExclusive"] == 2_073_600
     assert snap.thresholds["image.veryLowMaxJpegBytesExclusive"] == 0.5 * 1024 * 1024
     assert snap.thresholds["video.lowMaxBppf"] == 0.06
-    assert snap.thresholds["lossless.skipJpegQuality"] == 90
+    assert "lossless.skipJpegQuality" not in snap.thresholds
     assert snap.thresholds["lossless.skipVideoBppf"] == 0.15
     assert snap.presets["lossless"] == {"image": 95, "video": 18}
     assert snap.presets["general"] == {"image": 82, "video": 24}
     assert snap.presets["low_quality"] == {"image": 75, "video": 27}
-    assert len(snap.thresholds) == 14
+    assert len(snap.thresholds) == 13
     assert "strict less-than" in snap.notes
     assert "can never prove tier=normal" in snap.notes
     # The snapshot is a fresh copy: callers cannot mutate policy state.
@@ -376,27 +425,29 @@ def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
 
 
 def test_quality_policy_constant_surface_and_csharp_aliases():
-    assert QualityPolicy.Version == "quality-policy-v8"
+    assert QualityPolicy.Version == "quality-policy-v9"
     assert QualityPolicy.DefaultImageQuality == 82
     assert QualityPolicy.DefaultVideoCrf == 24
     assert QualityPolicy.VeryLowImageQualityFloor == 93
     assert QualityPolicy.VeryLowVideoCrfCap == 18
     assert QualityPolicy.AdaptiveImageQualityFloorMargin == 20
     assert QualityPolicy.AdaptiveSourceQualityMargin == 15
+    assert QualityPolicy.LosslessDetailFallbackQuality == 95
+    assert QualityPolicy.LosslessDetailQuality(0.5) == 98
     a = QualityPolicy.EvaluateImage(
         ImageQualitySignals(file_size_bytes=100_000, width=1600, height=1200, is_lossy=True)
     )
     assert a.tier == SourceQualityTier.VERY_LOW
     assert QualityPolicy.TierName(SourceQualityTier.VERY_LOW) == "very_low"
     assert QualityPolicy.LowGainThreshold(MediaMode.VIDEO) == 0.10
-    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v8"
+    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v9"
     # snake_case functions also exist as class attributes.
     assert QualityPolicy.evaluate_image is evaluate_image
     # Default policy version is stamped on assessments and effective params.
-    assert a.policy_version == "quality-policy-v8"
+    assert a.policy_version == "quality-policy-v9"
     assert (
         compute_effective(MediaMode.IMAGE, 82, SourceQualityTier.LOW, True).policy_version
-        == "quality-policy-v8"
+        == "quality-policy-v9"
     )
 
 
@@ -508,9 +559,6 @@ def test_v2_preset_table_and_helpers():
     assert preset_baseline(MediaMode.IMAGE, "lossless") == 95
     assert preset_baseline("video", "low_quality") == 27
     assert preset_baseline(MediaMode.IMAGE, "custom") is None
-    assert image_lossless_skip_reason("JPEG", 90) == "SOURCE_ALREADY_GOOD"
-    assert image_lossless_skip_reason("JPEG", 89) is None
-    assert image_lossless_skip_reason("PNG", 100) is None
     assert video_lossless_skip_reason("hevc", "yuv420p10le", 10, 0.01, True) == "ALREADY_EFFICIENT"
     assert video_lossless_skip_reason("av1", "yuv420p", 8, 0.01, True) == "ALREADY_EFFICIENT"
     assert video_lossless_skip_reason("vp9", "yuv420p", 8, 0.01, True) == "ALREADY_EFFICIENT"
