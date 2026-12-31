@@ -2,7 +2,7 @@
 
 面向使用者的说明见 [README](../README.md)。安全不变量见 [AGENTS](../AGENTS.md) 与 [ARCHITECTURE](ARCHITECTURE.md)。
 
-当前实现：**MediaSlim 0.7.8**（Python 3.11+）。测试在仓库根目录 `tests/`，包在 `mediaslim/`。
+当前实现：**MediaSlim 0.7.9**（Python 3.11+）。测试在仓库根目录 `tests/`，包在 `mediaslim/`。
 
 ## 代码地图
 
