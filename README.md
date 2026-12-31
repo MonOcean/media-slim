@@ -12,63 +12,6 @@
 
 > **警告：不推荐使用视频重编码。** 视频重编码通常会消耗大量计算时间（长视频可能数小时），但往往没有显著的存储空间减少；请优先处理图片，或在确认源视频有明显压缩空间时再使用。
 
-## 界面截图
-
-### 新建任务与预检
-
-![新建任务与预检](docs/images/ui-preflight.png)
-
-### 试样对比
-
-![试样对比](docs/images/ui-sample.png)
-
-试样使用快速预览参数，显示体积与正式转换结果可能略有差异。
-
-### 重复分析
-
-![重复分析](docs/images/ui-duplicates.png)
-
-## 压缩效果示例
-
-以下使用仓库内置的 `tests/sample_media/` 合成示例图，按默认 `lossless`（视觉无损）预设并开启源质量自适应实际转换得到（macOS arm64 / libwebp 1.2.4 测量，不同版本输出可能略有差异）：
-
-| 原图 | 格式 | 原体积 | 转换后 | 输出体积 | 节省 |
-|---|---|---:|---|---:|---:|
-| `demo-detail.jpg` | JPEG → WebP | 292,613 B（285.8 KB） | `demo-detail.webp` | 153,726 B（150.1 KB） | **47.5%** |
-| `demo-soft.jpg` | JPEG → WebP | 141,515 B（138.2 KB） | `demo-soft.webp` | 74,792 B（73.0 KB） | **47.1%** |
-| `demo-graphic.png` | PNG → 无损 WebP | 5,049 B（4.9 KB） | `demo-graphic.webp` | 694 B（0.7 KB） | **86.3%** |
-
-每张对比图左列为**压缩前原图**、右列为**压缩后 WebP**；上排为整图，下排为中心区域 1:1 局部细节：
-
-### demo-detail.jpg
-
-![demo-detail.jpg 压缩前后对比](docs/images/before-after-demo-detail.jpg)
-
-### demo-soft.jpg
-
-![demo-soft.jpg 压缩前后对比](docs/images/before-after-demo-soft.jpg)
-
-### demo-graphic.png
-
-![demo-graphic.png 压缩前后对比](docs/images/before-after-demo-graphic.jpg)
-
-JPEG 使用视觉无损 + 源质量自适应（如 quality 95 → 82），PNG 使用无损 WebP 并逐像素校验；示例为合成图，实际节省比例取决于图片内容与源压缩程度。复现：
-
-```bash
-mkdir -p /tmp/ms-demo-src
-cp tests/sample_media/demo-detail.jpg tests/sample_media/demo-soft.jpg tests/sample_media/demo-graphic.png /tmp/ms-demo-src/
-python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
-  --mode image --cleanup keep --preset lossless --adaptive
-```
-
-Windows PowerShell：
-
-```powershell
-New-Item -ItemType Directory -Force "$env:TEMP\ms-demo-src" | Out-Null
-Copy-Item tests\sample_media\demo-detail.jpg, tests\sample_media\demo-soft.jpg, tests\sample_media\demo-graphic.png "$env:TEMP\ms-demo-src"
-python -m mediaslim --data-dir "$env:TEMP\ms-demo-data" convert "$env:TEMP\ms-demo-src" --mode image --cleanup keep --preset lossless --adaptive
-```
-
 ## 愿景：视觉无损，少占空间
 
 为收藏图片/视频的人省硬盘：在**人眼不易察觉画质损失**的前提下尽量减小体积，而不是一味追求最小体积。
@@ -92,6 +35,33 @@ python -m mediaslim --data-dir "$env:TEMP\ms-demo-data" convert "$env:TEMP\ms-de
 - 同质量通常比 H.264 省约 30–50% 码率，10-bit / HDR 支持成熟。
 - 手机、电视、显卡硬解和本地播放器普及度高；x265 免费开源、参数可控。
 - 压缩率不如 AV1 / VVC，但兼容性和工具链更稳定，输出 MP4/hvc1 通用性更好（也优于 VP9 的本地播放兼容性）。
+
+## 界面截图
+
+![新建任务与预检](docs/images/ui-preflight.png)
+
+## 压缩效果示例
+
+以下使用仓库内置的 `tests/sample_media/` 合成示例图，按默认 `lossless`（视觉无损）预设并开启源质量自适应实际转换得到（macOS arm64 / libwebp 1.2.4 测量，不同版本输出可能略有差异）：
+
+| 原图 | 格式 | 原体积 | 转换后 | 输出体积 | 节省 |
+|---|---|---:|---|---:|---:|
+| `demo-detail.jpg` | JPEG → WebP | 292,613 B（285.8 KB） | `demo-detail.webp` | 153,726 B（150.1 KB） | **47.5%** |
+| `demo-soft.jpg` | JPEG → WebP | 141,515 B（138.2 KB） | `demo-soft.webp` | 74,792 B（73.0 KB） | **47.1%** |
+| `demo-graphic.png` | PNG → 无损 WebP | 5,049 B（4.9 KB） | `demo-graphic.webp` | 694 B（0.7 KB） | **86.3%** |
+
+下方为 `demo-detail.jpg` 的左右对比（左：压缩前原图，右：压缩后 WebP；上排整图，下排中心区域 1:1 局部细节）：
+
+![demo-detail.jpg 压缩前后对比](docs/images/before-after-demo-detail.jpg)
+
+JPEG 使用视觉无损 + 源质量自适应（如 quality 95 → 82），PNG 使用无损 WebP 并逐像素校验；示例为合成图，实际节省比例取决于图片内容与源压缩程度。复现（Windows 将 `/tmp/ms-demo-*` 换为临时目录并使用 `python`）：
+
+```bash
+mkdir -p /tmp/ms-demo-src
+cp tests/sample_media/demo-detail.jpg tests/sample_media/demo-soft.jpg tests/sample_media/demo-graphic.png /tmp/ms-demo-src/
+python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
+  --mode image --cleanup keep --preset lossless --adaptive
+```
 
 ## 已知劣势
 

@@ -12,63 +12,6 @@ Supports Windows (x64) and macOS (Apple Silicon).
 
 > **Warning: video re-encoding is generally not recommended.** It typically consumes a large amount of compute time (hours for long videos) while often producing no significant storage reduction. Prefer image processing, or only use it when the source video clearly has room to shrink.
 
-## Screenshots
-
-### New task and preflight
-
-![New task and preflight](docs/images/ui-preflight.png)
-
-### Sample comparison
-
-![Sample comparison](docs/images/ui-sample.png)
-
-Sample previews use fast preview settings, so the displayed sizes may differ slightly from the final conversion.
-
-### Duplicate analysis
-
-![Duplicate analysis](docs/images/ui-duplicates.png)
-
-## Compression examples
-
-Measured on the synthetic images shipped in `tests/sample_media/` with the default `lossless` (visually lossless) preset and source-quality adaptation enabled (measured on macOS arm64 with libwebp 1.2.4; other versions may differ slightly):
-
-| Source | Format | Source size | Output | Output size | Saving |
-|---|---|---:|---|---:|---:|
-| `demo-detail.jpg` | JPEG → WebP | 292,613 B (285.8 KB) | `demo-detail.webp` | 153,726 B (150.1 KB) | **47.5%** |
-| `demo-soft.jpg` | JPEG → WebP | 141,515 B (138.2 KB) | `demo-soft.webp` | 74,792 B (73.0 KB) | **47.1%** |
-| `demo-graphic.png` | PNG → lossless WebP | 5,049 B (4.9 KB) | `demo-graphic.webp` | 694 B (0.7 KB) | **86.3%** |
-
-Each comparison image shows the **source image on the left** and the **MediaSlim WebP output on the right**; the top row is the full image and the bottom row is a 1:1 centre-area detail crop:
-
-### demo-detail.jpg
-
-![demo-detail.jpg before/after comparison](docs/images/before-after-demo-detail-en.jpg)
-
-### demo-soft.jpg
-
-![demo-soft.jpg before/after comparison](docs/images/before-after-demo-soft-en.jpg)
-
-### demo-graphic.png
-
-![demo-graphic.png before/after comparison](docs/images/before-after-demo-graphic-en.jpg)
-
-JPEG uses visually lossless quality with source-quality adaptation (e.g. quality 95 → 82); PNG uses lossless WebP with byte-for-byte pixel verification. These are synthetic samples; actual savings depend on image content and existing compression. Reproduce:
-
-```bash
-mkdir -p /tmp/ms-demo-src
-cp tests/sample_media/demo-detail.jpg tests/sample_media/demo-soft.jpg tests/sample_media/demo-graphic.png /tmp/ms-demo-src/
-python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
-  --mode image --cleanup keep --preset lossless --adaptive
-```
-
-Windows PowerShell:
-
-```powershell
-New-Item -ItemType Directory -Force "$env:TEMP\ms-demo-src" | Out-Null
-Copy-Item tests\sample_media\demo-detail.jpg, tests\sample_media\demo-soft.jpg, tests\sample_media\demo-graphic.png "$env:TEMP\ms-demo-src"
-python -m mediaslim --data-dir "$env:TEMP\ms-demo-data" convert "$env:TEMP\ms-demo-src" --mode image --cleanup keep --preset lossless --adaptive
-```
-
 ## Vision: visually lossless, smaller storage
 
 Help people save disk space for image/video collections: reduce size as much as possible **without losses the human eye is likely to notice**, not chase the smallest file at any cost.
@@ -92,6 +35,33 @@ Help people save disk space for image/video collections: reduce size as much as 
 - Typically saves about 30–50% bitrate vs H.264 at similar quality, with mature 10-bit / HDR support.
 - Wide hardware decoding support on phones, TVs, GPUs, and local players; x265 is free, open source, and tunable.
 - Compression is lower than AV1 / VVC, but compatibility and tooling are more stable; MP4/hvc1 plays more widely than VP9 in local files.
+
+## Screenshots
+
+![New task and preflight](docs/images/ui-preflight.png)
+
+## Compression examples
+
+Measured on the synthetic images shipped in `tests/sample_media/` with the default `lossless` (visually lossless) preset and source-quality adaptation enabled (measured on macOS arm64 with libwebp 1.2.4; other versions may differ slightly):
+
+| Source | Format | Source size | Output | Output size | Saving |
+|---|---|---:|---|---:|---:|
+| `demo-detail.jpg` | JPEG → WebP | 292,613 B (285.8 KB) | `demo-detail.webp` | 153,726 B (150.1 KB) | **47.5%** |
+| `demo-soft.jpg` | JPEG → WebP | 141,515 B (138.2 KB) | `demo-soft.webp` | 74,792 B (73.0 KB) | **47.1%** |
+| `demo-graphic.png` | PNG → lossless WebP | 5,049 B (4.9 KB) | `demo-graphic.webp` | 694 B (0.7 KB) | **86.3%** |
+
+The comparison below shows `demo-detail.jpg` (left: source, right: MediaSlim WebP; top row: full image, bottom row: 1:1 centre-area detail):
+
+![demo-detail.jpg before/after comparison](docs/images/before-after-demo-detail.jpg)
+
+JPEG uses visually lossless quality with source-quality adaptation (e.g. quality 95 → 82); PNG uses lossless WebP with byte-for-byte pixel verification. These are synthetic samples; actual savings depend on image content and existing compression. Reproduce (on Windows use a temp directory and `python` instead of `/tmp` and `python3`):
+
+```bash
+mkdir -p /tmp/ms-demo-src
+cp tests/sample_media/demo-detail.jpg tests/sample_media/demo-soft.jpg tests/sample_media/demo-graphic.png /tmp/ms-demo-src/
+python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
+  --mode image --cleanup keep --preset lossless --adaptive
+```
 
 ## Known drawbacks
 
