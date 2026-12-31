@@ -6,35 +6,21 @@
 
 [简体中文](README.md) | English
 
-**Local image / video compression tool.** Pick a directory, convert images to WebP and videos to HEVC MP4, verify every file, and clean up sources with the selected cleanup policy only after conversion and verification succeed. Everything runs locally: no account, no uploads.
+**Local image / video compression and duplicate-content analysis tool.** Supports Windows (x64) and macOS (Apple Silicon). Everything runs locally: no account, no uploads.
 
-Supports Windows (x64) and macOS (Apple Silicon).
+## Vision
+
+**Preserve quality, reduce storage.**
+
+## Features
+
+- Convert JPG/PNG and other images to WebP with adaptive parameters, reducing storage while staying visually lossless;
+- Deduplicate resources using locality-sensitive hashing;
+- Convert videos to HEVC (H.265) MP4 while preserving HDR / 10-bit colour metadata and audio streams;
+- Verify every converted file's output, pixels, and metadata, and only apply the selected source cleanup policy to verified files;
+- Sample comparison, task pause / resume / cancel, job history, and safe recovery after interruption.
 
 > **Warning: video re-encoding is generally not recommended.** It typically consumes a large amount of compute time (hours for long videos) while often producing no significant storage reduction. Prefer image processing, or only use it when the source video clearly has room to shrink.
-
-## Vision: visually lossless, smaller storage
-
-Help people save disk space for image/video collections: reduce size as much as possible **without losses the human eye is likely to notice**, not chase the smallest file at any cost.
-
-- The default `lossless` preset uses WebP quality 95 / method 6 and HEVC CRF 18 / x265 medium.
-- Sources already reasonably compressed with sufficient quality (JPEG estimated quality ≥ 90, HEVC/AV1/VP9, high-bitrate bppf ≥ 0.15) offer little gain, so they are skipped and kept.
-- PNG/BMP/TIFF are encoded to lossless WebP and verified byte-for-byte against decoded source pixels.
-- Videos keep HDR / 10-bit colour metadata and audio streams (copied and verified for profile/bitrate).
-- “Visually lossless” is not mathematical losslessness: the default minimum saving is 10% (configurable); files below it are skipped; true data-lossless options such as JPEG XL recompression are not built in.
-
-## Why WebP and H.265
-
-### Images: WebP
-
-- Typically 25–35% smaller than JPEG at similar quality and much smaller than PNG, covering photos, transparency, and screenshots in one format.
-- Broad browser, mobile, and desktop support; libwebp is free and open source with mature tooling.
-- Compression is not as extreme as AVIF/JPEG XL, but compatibility and encoding speed are more balanced for “compress and use immediately”.
-
-### Video: H.265 / HEVC
-
-- Typically saves about 30–50% bitrate vs H.264 at similar quality, with mature 10-bit / HDR support.
-- Wide hardware decoding support on phones, TVs, GPUs, and local players; x265 is free, open source, and tunable.
-- Compression is lower than AV1 / VVC, but compatibility and tooling are more stable; MP4/hvc1 plays more widely than VP9 in local files.
 
 ## Screenshots
 
@@ -42,19 +28,19 @@ Help people save disk space for image/video collections: reduce size as much as 
 
 ## Compression examples
 
-Measured on the synthetic images shipped in `tests/sample_media/` with the default `lossless` (visually lossless) preset and source-quality adaptation enabled (measured on macOS arm64 with libwebp 1.2.4; other versions may differ slightly):
+Measured on the synthetic images shipped in `tests/sample_media/` with the default `lossless` (visually lossless) preset and source-quality adaptation enabled (measured on macOS arm64 with libwebp 1.2.4 / quality-policy-v9; other versions may differ slightly):
 
 | Source | Format | Source size | Output | Output size | Saving |
 |---|---|---:|---|---:|---:|
-| `demo-detail.jpg` | JPEG → WebP | 292,613 B (285.8 KB) | `demo-detail.webp` | 153,726 B (150.1 KB) | **47.5%** |
-| `demo-soft.jpg` | JPEG → WebP | 141,515 B (138.2 KB) | `demo-soft.webp` | 74,792 B (73.0 KB) | **47.1%** |
+| `demo-detail.jpg` | JPEG → WebP | 292,613 B (285.8 KB) | `demo-detail.webp` | 200,672 B (196.0 KB) | **31.4%** |
+| `demo-soft.jpg` | JPEG → WebP | 141,515 B (138.2 KB) | `demo-soft.webp` | 123,682 B (120.8 KB) | **12.6%** |
 | `demo-graphic.png` | PNG → lossless WebP | 5,049 B (4.9 KB) | `demo-graphic.webp` | 694 B (0.7 KB) | **86.3%** |
 
 The comparison below shows `demo-detail.jpg` (left: source, right: MediaSlim WebP; top row: full image, bottom row: 1:1 centre-area detail):
 
 ![demo-detail.jpg before/after comparison](docs/images/before-after-demo-detail.jpg)
 
-JPEG uses visually lossless quality with source-quality adaptation (e.g. quality 95 → 82); PNG uses lossless WebP with byte-for-byte pixel verification. These are synthetic samples; actual savings depend on image content and existing compression. Reproduce (on Windows use a temp directory and `python` instead of `/tmp` and `python3`):
+PNG uses lossless WebP with byte-for-byte pixel verification; these are synthetic samples and actual savings depend on image content, resolution, and existing compression. Reproduce:
 
 ```bash
 mkdir -p /tmp/ms-demo-src
@@ -63,24 +49,90 @@ python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
   --mode image --cleanup keep --preset lossless --adaptive
 ```
 
-## Known drawbacks
+## UI
 
-### WebP
+The local UI has four pages:
+
+| Page | Purpose |
+|---|---|
+| New job | Pick directory, image/video mode, cleanup policy, quality preset; scan and preflight |
+| Current job | Progress, converted / skipped / failed, bytes actually freed, per-file state; pause / resume / cancel |
+| History | Reopen past jobs; run multiple ready/paused jobs in parallel |
+| Duplicate analysis | Extract fingerprints; read-only exact/similar candidates in a directory tree; cross-directory matches are grouped as similar directories, and clicking a folder name opens the system file manager |
+
+The main flow has three steps: **choose directory → scan and preflight → start conversion**. Preflight shows candidates, estimated space, blocking reasons, and the selected cleanup policy. It only creates and immediately removes a probe file in the source root; it never converts or deletes media.
+
+The new-job page offers **sample comparison**: up to the 5 largest images, or the 1 largest video with a resolution-adaptive clip of roughly 2–10 seconds; for very large folders sampling uses a bounded scan (about 4000 entries / 2 seconds) instead of traversing the whole directory; samples use fast preview settings. Outputs live only in the app data directory `samples/`; source files are untouched and no formal output is occupied. Drag the blue divider to compare, click an image for fullscreen zoom, adjust preset, quality/CRF, and source-quality adaptation, then apply to the job form.
+
+Preflight summarizes WebP-incompatible metadata fields (file counts, field counts, collapsible details): dropping those fields and continuing is allowed by default; unchecking skips those files individually while others proceed.
+
+## Safety and cleanup
+
+> **Read before starting**: the default policy **permanently deletes source files** after conversion and verification succeeds; deleted files do not go to the system trash and cannot be undone. You can instead choose “move originals to trash after conversion” (a sibling `directory-trash` folder; still irreversible once emptied) or “convert only, keep source files”. For a first run, choose “keep source files” or make a backup.
+>
+> **Antivirus notice**: batch cleanup after conversion (deleting or moving originals to trash) may be misclassified as ransomware behaviour by some antivirus/endpoint security products, which can block the process or terminate it during the cleanup phase. If this happens, add the MediaSlim program directory, the `MediaSlimData` directory, and the source directory being cleaned to the antivirus trust/allow list, or use the “convert only, keep source files” policy first. Cleanup is logged to `MediaSlimData/logs/mediaslim.log`; if interrupted, the last log entry identifies the file in progress.
+
+- Only files whose conversion, metadata verification, and commit all succeed enter the cleanup flow; failed, skipped, low-gain, metadata-mismatched, or target-exists files keep their originals.
+- **Final outputs are never cleanup targets.**
+- Same-name videos (e.g. `clip.mp4`) first rename the source to `clip.orig.mp4`; the new output takes `clip.mp4`, and cleanup only handles the `.orig` backup.
+- The default policy deletes source files directly, not via the system trash, and MediaSlim cannot undo it; the `trash` policy moves originals into a sibling `directory-trash` folder (disk space is not freed immediately and the tool never empties it automatically).
+- If some files fail, other successful files may still be cleaned; the job ends as `PARTIAL` and makes clear that failed originals were kept.
+- Batch deletion/move-to-trash may be misclassified by antivirus software; if cleanup is terminated, add the program, data, and source directories to the trust/allow list and check `MediaSlimData/logs/mediaslim.log` to locate the interrupted file.
+
+Four cleanup policies:
+
+| Policy | Behaviour |
+|---|---|
+| Delete after conversion (default) | After all conversions finish, verify and clean up successful items one by one (delete) |
+| Delete on commit | Each file enters cleanup immediately after verification and commit succeed (delete) |
+| Move to trash after conversion | Successful originals move to sibling `directory-trash`, preserving relative paths; conflicts never overwrite and keep the original; disk space is not freed immediately |
+| Convert only, keep sources | No source files are deleted |
+
+## Quality presets
+
+| Preset | Image quality / cwebp | Video CRF / x265 preset |
+|---|---:|---:|
+| `lossless` (visually lossless, default) | 95 / `-m 6` | 18 / medium |
+| `general` | 82 / `-m 4` | 24 / fast |
+| `low_quality` | 75 / `-m 4` | 27 / fast |
+| `custom` | 0–100 / `-m 4` | 0–51 / fast |
+
+“Lossless” means visually lossless: video sources that are already HEVC/AV1/VP9 or have sufficient bitrate (bppf ≥ 0.15) offer little gain and are skipped; JPEG uses a conservative content-detail quality table with the minimum-saving threshold deciding whether to commit; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning.
+
+Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18); `lossless`-preset JPEGs use a conservative content-detail lookup table to preserve fine detail while saving space; adaptive off keeps baseline 95. It can be disabled. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
+
+Advanced options also support hardware encoding (Windows NVIDIA RTX 30 series and later / macOS Apple M1 and later), limited to 8-bit H.264/HEVC 4:2:0 SDR sources; unsupported sources are skipped and kept.
+
+## QA
+
+### Why WebP and H.265?
+
+**Images: WebP**
+
+- Typically 25–35% smaller than JPEG at similar quality and much smaller than PNG, covering photos, transparency, and screenshots in one format.
+- Broad browser, mobile, and desktop support; libwebp is free and open source with mature tooling.
+- Compression is not as extreme as AVIF/JPEG XL, but compatibility and encoding speed are more balanced for “compress and use immediately”.
+
+**Video: H.265 / HEVC**
+
+- Typically saves about 30–50% bitrate vs. H.264 at similar quality, with mature 10-bit / HDR support.
+- Wide hardware decoding support on phones, TVs, GPUs, and local players; x265 is free, open source, and tunable.
+- Compression is lower than AV1 / VVC, but compatibility and tooling are more stable; MP4/hvc1 plays more widely than VP9 in local files.
+
+### What are the known drawbacks?
+
+**WebP**
 
 - Limited metadata support: IPTC, Photoshop IRB, and some comment fields cannot be preserved; files are skipped unless explicitly allowed.
 - Lossy WebP always uses 4:2:0 chroma subsampling, so text edges and high-contrast lines can soften; at high quality its size advantage over JPEG shrinks.
 - Some professional editors, print workflows, legacy software, and old devices still prefer JPEG/PNG.
 
-### H.265 / HEVC
+**H.265 / HEVC**
 
 - Complex patent licensing; some systems/browsers/players need hardware decoding or an extra HEVC extension (e.g. HEVC Video Extensions on Windows).
 - Software encoding is slow (especially x265 medium / CRF 18); hardware encoding quality and HDR metadata support vary by GPU/driver.
 - Transcoding is lossy again: already good sources see little gain and are skipped.
 - Less compatible than H.264; older devices or some web players may not play it directly.
-
-> **Read before starting**: the default policy **permanently deletes source files** after conversion and verification succeeds; deleted files do not go to the system trash and cannot be undone. You can instead choose “move originals to trash after conversion” (a sibling `directory-trash` folder; still irreversible once emptied) or “convert only, keep source files”. For a first run, choose “keep source files” or make a backup.
->
-> **Antivirus notice**: batch cleanup after conversion (deleting or moving originals to trash) may be misclassified as ransomware behaviour by some antivirus/endpoint security products, which can block the process or terminate it during the cleanup phase. If this happens, add the MediaSlim program directory, the `MediaSlimData` directory, and the source directory being cleaned to the antivirus trust/allow list, or use the “convert only, keep source files” policy first. Cleanup is logged to `MediaSlimData/logs/mediaslim.log`; if interrupted, the last log entry identifies the file in progress.
 
 ## Download
 
@@ -110,56 +162,6 @@ External tool requirements:
 - `ExifTool` (`exiftool.exe` on Windows; on Unix a Perl script plus `perl`)
 
 Tool lookup order: `MEDIASLIM_TOOL_DIR` → `tools/` next to the executable → `PATH`; individual overrides are also available via `MEDIASLIM_FFMPEG`, `MEDIASLIM_FFPROBE`, `MEDIASLIM_CWEBP`, `MEDIASLIM_EXIFTOOL`, `MEDIASLIM_PERL`. Preflight runs real self-tests for cwebp metadata round-tripping and ffmpeg HDR10 10-bit HEVC encode/decode.
-
-## UI
-
-The local UI has four pages:
-
-| Page | Purpose |
-|---|---|
-| New job | Pick directory, image/video mode, cleanup policy, quality preset; scan and preflight |
-| Current job | Progress, converted / skipped / failed, bytes actually freed, per-file state; pause / resume / cancel |
-| History | Reopen past jobs; run multiple ready/paused jobs in parallel |
-| Duplicate analysis | Extract fingerprints; read-only exact/similar candidates in a directory tree; cross-directory matches are grouped as similar directories, and clicking a folder name opens the system file manager |
-
-The main flow has three steps: **choose directory → scan and preflight → start conversion**. Preflight shows candidates, estimated space, blocking reasons, and the selected cleanup policy. It only creates and immediately removes a probe file in the source root; it never converts or deletes media.
-
-The new-job page offers **sample comparison**: up to the 5 largest images, or the 1 largest video with a resolution-adaptive clip of roughly 2–10 seconds; for very large folders sampling uses a bounded scan (about 4000 entries / 2 seconds) instead of traversing the whole directory; samples use fast preview settings. Outputs live only in the app data directory `samples/`; source files are untouched and no formal output is occupied. Drag the blue divider to compare, click an image for fullscreen zoom, adjust preset, quality/CRF, and source-quality adaptation, then apply to the job form.
-
-Preflight summarizes WebP-incompatible metadata fields (file counts, field counts, collapsible details): dropping those fields and continuing is allowed by default; unchecking skips those files individually while others proceed.
-
-## Safety and cleanup
-
-- Only files whose conversion, metadata verification, and commit all succeed enter the cleanup flow; failed, skipped, low-gain, metadata-mismatched, or target-exists files keep their originals.
-- **Final outputs are never cleanup targets.**
-- Same-name videos (e.g. `clip.mp4`) first rename the source to `clip.orig.mp4`; the new output takes `clip.mp4`, and cleanup only handles the `.orig` backup.
-- The default policy deletes source files directly, not via the system trash, and MediaSlim cannot undo it; the `trash` policy moves originals into a sibling `directory-trash` folder (disk space is not freed immediately and the tool never empties it automatically).
-- If some files fail, other successful files may still be cleaned; the job ends as `PARTIAL` and makes clear that failed originals were kept.
-- Batch deletion/move-to-trash may be misclassified by antivirus software; if cleanup is terminated, add the program, data, and source directories to the trust/allow list and check `MediaSlimData/logs/mediaslim.log` to locate the interrupted file.
-
-Four cleanup policies:
-
-| Policy | Behaviour |
-|---|---|
-| Delete after conversion (default) | After all conversions finish, verify and clean up successful items one by one (delete) |
-| Delete on commit | Each file enters cleanup immediately after verification and commit succeed (delete) |
-| Move to trash after conversion | Successful originals move to sibling `directory-trash`, preserving relative paths; conflicts never overwrite and keep the original; disk space is not freed immediately |
-| Convert only, keep sources | No source files are deleted |
-
-## Quality presets
-
-| Preset | Image quality / cwebp | Video CRF / x265 preset |
-|---|---:|---|
-| `lossless` (visually lossless, default) | 95 / `-m 6` | 18 / medium |
-| `general` | 82 / `-m 4` | 24 / fast |
-| `low_quality` | 75 / `-m 4` | 27 / fast |
-| `custom` | 0–100 / `-m 4` | 0–51 / fast |
-
-“Lossless” means visually lossless: video sources that are already HEVC/AV1/VP9 or have sufficient bitrate (bppf ≥ 0.15) offer little gain and are skipped; JPEG is no longer hard-skipped by estimated quality and instead uses a conservative content-detail lookup table, with the minimum-saving threshold deciding whether to commit; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning.
-
-Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18); `lossless`-preset JPEGs use a conservative lookup table keyed by block detail energy from a JPEG draft decode bounded to ≤1024px (visual-parity targets: ≤1→98, ≤10/≤50→93, ≤150→92, ≤500→88, higher→85; calibrated on 1152 samples from 184 public/synthetic originals) to preserve fine detail while saving space; adaptive off keeps baseline 95. It can be disabled. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
-
-Advanced options also support hardware encoding (Windows NVIDIA RTX 30 series and later / macOS Apple M1 and later), limited to 8-bit H.264/HEVC 4:2:0 SDR sources; unsupported sources are skipped and kept.
 
 ## CLI and data
 
