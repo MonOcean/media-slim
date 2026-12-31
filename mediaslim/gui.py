@@ -9,6 +9,7 @@ import time
 
 from . import display_version
 from .app_paths import resolve_data_paths
+from .oplog import configure_logging, get_logger
 from .tools import terminate_active_processes
 from .web.server import create_app, find_free_port
 
@@ -73,9 +74,10 @@ class _Api:
         return str(result)
 
 
-def _shutdown_and_exit() -> None:
+def _shutdown_and_exit(reason: str = "") -> None:
     """Force the desktop process to exit and release tool/file locks immediately."""
     try:
+        get_logger().info("桌面进程退出 reason=%s", reason or "unknown")
         terminate_active_processes()
     finally:
         os._exit(0)
@@ -104,6 +106,9 @@ def main() -> int:
         return 1
     try:
         paths = resolve_data_paths()
+        configure_logging(paths.logs)
+        get_logger().info("MediaSlim 桌面客户端启动 version=%s data_dir=%s",
+                          display_version(), paths.root)
         port_text = os.environ.get("MEDIASLIM_UI_PORT", "")
         port = int(port_text) if port_text.isdigit() else find_free_port(8765)
         _start_server(paths, port)
@@ -124,6 +129,7 @@ def main() -> int:
             if closed["called"]:
                 return
             closed["called"] = True
+            get_logger().info("窗口关闭请求，准备退出桌面进程")
             _shutdown_and_exit()
 
         _bind_close_hook(window, _on_close)
@@ -136,6 +142,7 @@ def main() -> int:
             _on_close()
         return 0
     except Exception as exc:
+        get_logger().exception("MediaSlim 启动失败: %s", exc)
         try:
             terminate_active_processes()
         except Exception:

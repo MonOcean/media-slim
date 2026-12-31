@@ -277,6 +277,7 @@
     });
     $("#dupExtract").addEventListener("click", () => extractDupFeatures());
     $("#dupAnalyze").addEventListener("click", () => analyzeDup());
+    $("#dupCancel").addEventListener("click", async () => cancelDupTask());
     $("#runReadyJobs").addEventListener("click", () => runReadyJobs());
 
     // Delegated job row clicks + action buttons.
@@ -1293,12 +1294,37 @@
     return root;
   }
 
+  let dupActiveTask = { id: null, kind: null };
+
+  function setDupCancelVisible(visible) {
+    const cancelBtn = $("#dupCancel");
+    if (!cancelBtn) return;
+    cancelBtn.hidden = !visible;
+    cancelBtn.disabled = false;
+  }
+
+  async function cancelDupTask() {
+    const task = dupActiveTask;
+    if (!task.id) return;
+    const cancelBtn = $("#dupCancel");
+    if (cancelBtn) cancelBtn.disabled = true;
+    $("#dupStatus").textContent = "正在取消…";
+    try {
+      const base = task.kind === "extract" ? "/api/features/extract/cancel/" : "/api/duplicates/cancel/";
+      await postJSON(base + encodeURIComponent(task.id), {});
+    } catch (err) {
+      toast(err.message);
+      if (cancelBtn) cancelBtn.disabled = false;
+    }
+  }
+
   async function extractDupFeatures() {
     const root = await resolveDupRoot();
     if (!root) return;
     const btn = $("#dupExtract");
     if (btn.disabled) return;
     btn.disabled = true; const old = btn.textContent; btn.textContent = "提取中…";
+    setDupCancelVisible(true);
     const box = $("#dupProgress"), fill = $("#dupProgressFill");
     const percentEl = $("#dupProgressPercent"), textEl = $("#dupProgressText");
     const phaseLabels = {
@@ -1320,6 +1346,7 @@
         root_path: root, mode: "both", concurrency, async: true,
       });
       const taskId = started.taskId;
+      dupActiveTask = { id: taskId, kind: "extract" };
       let state = started;
       while (true) {
         state = await fetchJSON("/api/features/extract/status/" + encodeURIComponent(taskId));
@@ -1330,8 +1357,13 @@
         const current = state.currentPath ? String(state.currentPath).split(/[\\/]/).pop() : "";
         setProgress(pct, phase + count + (current ? " · " + current : ""));
         $("#dupStatus").textContent = "特征提取中 " + Math.round(pct) + "% · " + phase + count;
-        if (state.status === "completed" || state.status === "failed") break;
+        if (state.status === "completed" || state.status === "failed" || state.status === "cancelled") break;
         await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      if (state.status === "cancelled") {
+        $("#dupStatus").textContent = "特征提取已取消，特征库保持不变";
+        if (box) box.hidden = true;
+        return;
       }
       if (state.status === "failed") throw new Error(state.error || "特征提取失败");
       const r = state.result || {};
@@ -1344,7 +1376,11 @@
       $("#dupStatus").textContent = err.message;
       if (box) box.hidden = true;
       toast(err.message);
-    } finally { btn.disabled = false; btn.textContent = old; }
+    } finally {
+      dupActiveTask = { id: null, kind: null };
+      setDupCancelVisible(false);
+      btn.disabled = false; btn.textContent = old;
+    }
   }
 
   async function analyzeDup() {
@@ -1353,17 +1389,37 @@
     const btn = $("#dupAnalyze");
     if (btn.disabled) return;
     btn.disabled = true; const old = btn.textContent; btn.textContent = "分析中…";
+    setDupCancelVisible(true);
     $("#dupStatus").textContent = "正在只读分析已有特征库…";
     try {
       const th = Number($("#dupThreshold").value || 8);
-      const r = await fetchJSON("/api/duplicates?root_path=" + encodeURIComponent(root) + "&threshold=" + encodeURIComponent(th));
+      const started = await postJSON("/api/duplicates/start", { root_path: root, threshold: th });
+      const taskId = started.taskId;
+      dupActiveTask = { id: taskId, kind: "analyze" };
+      let state = started;
+      while (true) {
+        state = await fetchJSON("/api/duplicates/status/" + encodeURIComponent(taskId));
+        if (state.status === "completed" || state.status === "failed" || state.status === "cancelled") break;
+        $("#dupStatus").textContent = state.cancelRequested ? "正在取消重复分析…" : "正在只读分析已有特征库…";
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+      if (state.status === "cancelled") {
+        $("#dupStatus").textContent = "重复分析已取消";
+        return;
+      }
+      if (state.status === "failed") throw new Error(state.error || "重复分析失败");
+      const r = state.result || {};
       const ignoredMissing = r.excludedMissingFiles ? "，已忽略不存在 " + r.excludedMissingFiles + " 条" : "";
       $("#dupStatus").textContent = "特征库 " + (r.activeRows || 0) + " 条，已提取 " + (r.extractedOk || 0) + "，缺失 " + (r.missingFeatures || 0) + ignoredMissing;
       renderDuplicateReport(r);
     } catch (err) {
       $("#dupStatus").textContent = err.message;
       $("#duplicatesBody").innerHTML = dupEmpty(err.message + "。如果还没有特征库，请先点“提取 / 更新特征”。");
-    } finally { btn.disabled = false; btn.textContent = old; }
+    } finally {
+      dupActiveTask = { id: null, kind: null };
+      setDupCancelVisible(false);
+      btn.disabled = false; btn.textContent = old;
+    }
   }
 
   function _normPath(value) {

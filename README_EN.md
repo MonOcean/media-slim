@@ -79,6 +79,8 @@ python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
 - Less compatible than H.264; older devices or some web players may not play it directly.
 
 > **Read before starting**: the default policy **permanently deletes source files** after conversion and verification succeeds; deleted files do not go to the system trash and cannot be undone. You can instead choose “move originals to trash after conversion” (a sibling `directory-trash` folder; still irreversible once emptied) or “convert only, keep source files”. For a first run, choose “keep source files” or make a backup.
+>
+> **Antivirus notice**: batch cleanup after conversion (deleting or moving originals to trash) may be misclassified as ransomware behaviour by some antivirus/endpoint security products, which can block the process or terminate it during the cleanup phase. If this happens, add the MediaSlim program directory, the `MediaSlimData` directory, and the source directory being cleaned to the antivirus trust/allow list, or use the “convert only, keep source files” policy first. Cleanup is logged to `MediaSlimData/logs/mediaslim.log`; if interrupted, the last log entry identifies the file in progress.
 
 ## Download
 
@@ -133,6 +135,7 @@ Preflight summarizes WebP-incompatible metadata fields (file counts, field count
 - Same-name videos (e.g. `clip.mp4`) first rename the source to `clip.orig.mp4`; the new output takes `clip.mp4`, and cleanup only handles the `.orig` backup.
 - The default policy deletes source files directly, not via the system trash, and MediaSlim cannot undo it; the `trash` policy moves originals into a sibling `directory-trash` folder (disk space is not freed immediately and the tool never empties it automatically).
 - If some files fail, other successful files may still be cleaned; the job ends as `PARTIAL` and makes clear that failed originals were kept.
+- Batch deletion/move-to-trash may be misclassified by antivirus software; if cleanup is terminated, add the program, data, and source directories to the trust/allow list and check `MediaSlimData/logs/mediaslim.log` to locate the interrupted file.
 
 Four cleanup policies:
 

@@ -8,6 +8,7 @@ import sys
 
 from . import __version__, display_version, hardware
 from .app_paths import resolve_data_paths
+from .oplog import configure_logging
 from .engine import create_and_prepare, retry_cleanup, run_job, run_jobs, set_metadata_policy
 from .platforms import create_filesystem
 from .store import JobStore
@@ -261,12 +262,16 @@ def cmd_recover(args) -> int:
 
 def cmd_extract(args) -> int:
     paths = resolve_data_paths(args.data_dir)
+    configure_logging(paths.logs)
     fs = create_filesystem()
     tools = discover_tools()
     from .features import extract_features
     try:
-        summary = extract_features(fs, tools, args.root, args.mode,
-                                    concurrency=getattr(args, "concurrency", 8))
+        summary = extract_features(
+            fs, tools, args.root, args.mode,
+            concurrency=getattr(args, "concurrency", 8),
+            lock_db_path=paths.jobs_db,
+        )
     except Exception as exc:
         print(f"特征提取失败：{exc}", file=sys.stderr)
         return 1
@@ -282,10 +287,12 @@ def cmd_extract(args) -> int:
 
 def cmd_duplicates(args) -> int:
     from .features import DuplicateOptions, analyze_duplicates, write_duplicate_report
+    paths = resolve_data_paths(args.data_dir)
+    configure_logging(paths.logs)
     try:
         opts = DuplicateOptions(hamming_threshold=args.threshold,
                                 video_duration_tolerance=args.duration_tolerance)
-        report = analyze_duplicates(args.root, opts)
+        report = analyze_duplicates(args.root, opts, lock_db_path=paths.jobs_db)
         if args.out:
             write_duplicate_report(report, args.out)
     except Exception as exc:
@@ -445,7 +452,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     try:
         if getattr(args, "command", None) not in (None, "version", "scan", "duplicates"):
-            resolve_data_paths(getattr(args, "data_dir", None))
+            paths = resolve_data_paths(getattr(args, "data_dir", None))
+            configure_logging(paths.logs)
         return int(args.func(args))
     except KeyboardInterrupt:
         print("已中断", file=sys.stderr)

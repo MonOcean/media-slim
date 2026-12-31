@@ -350,6 +350,36 @@ def test_second_worker_on_same_job_is_rejected_then_can_run_after_release(tmp_pa
     assert out["status"] == "COMPLETED"
 
 
+def test_run_job_conflicts_with_root_lock_and_recovers(tmp_path):
+    from mediaslim.filelock import RootLockError, acquire_root_lock
+    tools = _tools_or_skip()
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_jpeg(tools, str(source / "photo.jpg"))
+    store, _ = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(source), mode="image", cleanup="keep",
+                             preset="general", adaptive=True, extract=False, concurrency=1)
+    child = source / "child" / "nested"
+    child.mkdir(parents=True)
+    lock = acquire_root_lock(store.db_path, str(child))
+    try:
+        with pytest.raises(RootLockError):
+            run_job(store, fs, tools, job["id"])
+        assert store.get_job(job["id"])["status"] == "READY"
+        assert (source / "photo.jpg").exists()
+    finally:
+        lock.release()
+    lock = acquire_root_lock(store.db_path, str(source))
+    try:
+        with pytest.raises(RootLockError):
+            run_job(store, fs, tools, job["id"])
+    finally:
+        lock.release()
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+
+
 def test_run_jobs_runs_two_independent_jobs(tmp_path):
     tools = _tools_or_skip()
     store, _ = _store(tmp_path)

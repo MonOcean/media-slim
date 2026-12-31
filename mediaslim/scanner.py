@@ -12,6 +12,10 @@ from .core.models import CleanupMode, MediaKind, MediaMode
 from .ports import Entry, Filesystem
 
 
+class ScanCancelled(RuntimeError):
+    pass
+
+
 @dataclass
 class ScanResult:
     items: list[dict] = field(default_factory=list)
@@ -97,7 +101,8 @@ def scan_tree(fs: Filesystem, root: str, mode: str | MediaMode, *,
               include_webp: bool = False,
               progress_callback: Callable[[int, str], None] | None = None,
               max_entries: int | None = None,
-              time_budget: float | None = None) -> ScanResult:
+              time_budget: float | None = None,
+              cancel_check: Callable[[], bool] | None = None) -> ScanResult:
     """Walk a source root and return candidate file item dicts.
 
     Hidden/system files, symlinks/reparse points, application temp files, fingerprint
@@ -132,10 +137,15 @@ def scan_tree(fs: Filesystem, root: str, mode: str | MediaMode, *,
     def timed_out() -> bool:
         return deadline is not None and time.monotonic() >= deadline
 
+    def check_cancel() -> None:
+        if cancel_check is not None and cancel_check():
+            raise ScanCancelled("用户已取消")
+
     raw_entries: list[Entry] = []
     stack = [root]
     emit(root, 0, force=True)
     while stack and not res.truncated:
+        check_cancel()
         directory = stack.pop()
         if timed_out():
             res.truncated = True
@@ -144,6 +154,7 @@ def scan_tree(fs: Filesystem, root: str, mode: str | MediaMode, *,
         try:
             iterator = fs.iter_children(directory)
             for entry in iterator:
+                check_cancel()
                 if ((max_entries is not None and res.scanned_entries >= int(max_entries))
                         or timed_out()):
                     res.truncated = True
@@ -205,6 +216,7 @@ def scan_tree(fs: Filesystem, root: str, mode: str | MediaMode, *,
     if raw_entries:
         def sniff_one(entry: Entry):
             try:
+                check_cancel()
                 return entry, sniff_media(fs, entry.path, entry.name), None
             except Exception as exc:
                 return entry, None, exc
@@ -267,8 +279,16 @@ def scan_tree(fs: Filesystem, root: str, mode: str | MediaMode, *,
                 sniff_timed_out = True
                 for future in futures:
                     future.cancel()
+        except ScanCancelled:
+            for future in futures:
+                future.cancel()
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
         finally:
-            pool.shutdown(wait=not sniff_timed_out, cancel_futures=sniff_timed_out)
+            try:
+                pool.shutdown(wait=not sniff_timed_out, cancel_futures=sniff_timed_out)
+            except Exception:
+                pass
     res.items.sort(key=lambda item: item["relative_path"])
     emit(root, res.scanned_entries, force=True)
     return res

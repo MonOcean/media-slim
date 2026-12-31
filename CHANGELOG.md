@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- PNG/TIFF 等源经 cwebp 编码丢失 EXIF/XMP 时，使用 ExifTool 将源元数据写入临时 WebP 并校验图像数据块摘要不变后再按原基线复核，修复 `METADATA_MISMATCH missing=[IFD0/ExifIFD...]`。
+- 新增 `MediaSlimData/logs/mediaslim.log` 运行日志（滚动文件 + faulthandler 崩溃栈 + 未捕获异常钩子），记录任务开始/结束、清理阶段及每个 F8 清理文件，便于崩溃/杀毒软件中断后定位。
+- 重复分析/特征提取支持异步任务取消（API 与界面取消按钮），并引入根目录级互斥锁协调压缩、特征提取与重复分析，按路径重叠（父子/子孙目录，如 A 与 A/B、A/B/C）阻断并发冲突；特征提取取消时回滚本次事务。
+
 ## 0.7.10 — 2027-01-01
 
 ### Changed

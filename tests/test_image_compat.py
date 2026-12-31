@@ -280,3 +280,45 @@ def test_truncated_jpeg_fails_safely_and_keeps_source(tmp_path):
     assert source.exists()
     assert not (root / "broken.webp").exists()
     assert not list(root.glob(".mediaslim.*"))
+
+
+def test_png_exif_xmp_metadata_preserved_after_cwebp_drop(tmp_path):
+    tools = _tools_or_skip()
+    root = tmp_path / "src"
+    root.mkdir()
+    photo = root / "photo.png"
+    from PIL import Image
+    Image.effect_noise((640, 480), 50).convert("RGB").save(photo, "PNG")
+    subprocess.run(
+        [*tools.exiftool_cmd(), "-overwrite_original",
+         "-Orientation#=6", "-XResolution=300", "-YResolution=300",
+         "-ResolutionUnit=2", "-ExifImageWidth=640", "-ExifImageHeight=480",
+         "-DateTimeOriginal=2020:01:02 03:04:05", "-ColorSpace=sRGB",
+         "-XMP-dc:Creator=Alice", str(photo)],
+        check=True, stdout=subprocess.DEVNULL,
+    )
+    source_meta = read_image_metadata_json(tools, str(photo))
+    source_json = json.loads(source_meta)[0]
+    assert "IFD0:Orientation" in source_json
+    assert "ExifIFD:DateTimeOriginal" in source_json
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, tools, str(root), mode="image", cleanup="keep",
+        preset="general", adaptive=True, extract=False, concurrency=1,
+        min_saving_ratio=0.0,
+    )
+    pre = json.loads(job["preflight_json"])
+    assert pre["passed"], pre["reasons"]
+    out = run_job(store, fs, tools, job["id"])
+    assert out["status"] == "COMPLETED"
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "COMMITTED", item["error_message"]
+    output = root / "photo.webp"
+    assert output.exists()
+    out_meta = read_image_metadata_json(tools, str(output))
+    out_json = json.loads(out_meta)[0]
+    assert out_json.get("IFD0:Orientation") == 6
+    assert out_json.get("ExifIFD:DateTimeOriginal") == "2020:01:02 03:04:05"
+    assert out_json.get("XMP-dc:Creator") == "Alice"
+    assert compare_images(source_meta, out_meta).passed

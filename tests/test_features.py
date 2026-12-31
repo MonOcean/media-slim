@@ -481,3 +481,94 @@ def test_video_feature_extraction_uses_lightweight_probe_and_parallel_frames(tmp
         assert gray is not None
         expected.append((phash_hex(phash_64(gray)), is_low_information(gray)))
     assert [(f["phash"], bool(f["low_information"])) for f in feat["frames"]] == expected
+
+
+def test_extract_features_cancel_rolls_back_and_raises(tmp_path):
+    import threading
+    from PIL import Image
+    from mediaslim.features import FeatureOperationCancelled
+    source = tmp_path / "imgs"
+    source.mkdir()
+    for i in range(4):
+        Image.new("RGB", (64, 64), (i * 20, 40, 80)).save(source / f"p{i}.jpg", "JPEG")
+    fs = create_filesystem()
+    with pytest.raises(FeatureOperationCancelled):
+        extract_features(fs, ToolSet(), str(source), "image",
+                         cancel_check=lambda: True)
+    assert not os.path.exists(db_path_for_root(str(source)))
+
+    first = extract_features(fs, ToolSet(), str(source), "image")
+    assert first.computed == 4
+    # Change all files so compute starts, then cancel; prior DB rows must remain intact.
+    for i, p in enumerate(sorted(source.glob("*.jpg"))):
+        Image.new("RGB", (64, 64), (250 - i * 15, 20, 90)).save(p, "JPEG")
+    import mediaslim.features as feature_mod
+    cancel = threading.Event()
+    original_compute = feature_mod._compute_feature_task
+
+    def cancelling_compute(mode, path, tools, frame_workers=1):
+        cancel.set()
+        return original_compute(mode, path, tools, frame_workers)
+
+    original_batch = feature_mod._compute_feature_batch
+
+    def cancelling_batch(tasks):
+        cancel.set()
+        return original_batch(tasks)
+
+    feature_mod._compute_feature_batch = cancelling_batch
+    try:
+        with pytest.raises(FeatureOperationCancelled):
+            extract_features(fs, ToolSet(), str(source), "image",
+                             concurrency=2, cancel_check=cancel.is_set)
+    finally:
+        feature_mod._compute_feature_batch = original_batch
+    with FingerprintStore(db_path_for_root(str(source)), read_only=True) as st:
+        rows = st.get_active_rows()
+        assert len(rows) == 4 and all(r["feature_state"] == "ok" for r in rows)
+
+
+def test_feature_and_duplicate_root_lock_conflict(tmp_path):
+    from mediaslim.filelock import RootLockError, acquire_root_lock
+    from PIL import Image
+    source = tmp_path / "imgs"
+    child = source / "sub" / "deeper"
+    child.mkdir(parents=True)
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(source / "a.jpg", "JPEG")
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(child / "b.jpg", "JPEG")
+    fs = create_filesystem()
+    extract_features(fs, ToolSet(), str(source), "image")
+    extract_features(fs, ToolSet(), str(child), "image")
+    lock_db = str(tmp_path / "jobs.db")
+    lock = acquire_root_lock(lock_db, str(source))
+    try:
+        for target in (source, child):
+            with pytest.raises(RootLockError):
+                extract_features(fs, ToolSet(), str(target), "image", lock_db_path=lock_db)
+            with pytest.raises(RootLockError):
+                analyze_duplicates(str(target), lock_db_path=lock_db)
+        sibling = tmp_path / "sibling"
+        sibling.mkdir()
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(sibling / "c.jpg", "JPEG")
+        sibling_lock = acquire_root_lock(lock_db, str(sibling))
+        sibling_lock.release()
+    finally:
+        lock.release()
+    # A child lock also blocks an ancestor root, and release frees it.
+    child_lock = acquire_root_lock(lock_db, str(child))
+    try:
+        with pytest.raises(RootLockError):
+            extract_features(fs, ToolSet(), str(source), "image", lock_db_path=lock_db)
+    finally:
+        child_lock.release()
+    unlocked = acquire_root_lock(lock_db, str(source))
+    unlocked.release()
+
+
+def test_analyze_duplicates_cancel_check(tmp_path):
+    from mediaslim.features import FeatureOperationCancelled
+    with _store(tmp_path) as st:
+        _add_image(st, tmp_path, "a.jpg", "same", 100, 1)
+        _add_image(st, tmp_path, "b.jpg", "same", 100, 2)
+    with pytest.raises(FeatureOperationCancelled):
+        analyze_duplicates(str(tmp_path), cancel_check=lambda: True)

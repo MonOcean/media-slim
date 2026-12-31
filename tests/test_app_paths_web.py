@@ -582,3 +582,157 @@ def test_open_folder_endpoint_launches_file_manager(tmp_path, monkeypatch):
     bad = client.post("/api/open-folder", json={"path": str(tmp_path / "missing")})
     assert bad.status_code == 400
     assert client.post("/api/open-folder", json={"path": ""}).status_code == 400
+
+
+def test_web_duplicate_analysis_async_completes_and_cancels(tmp_path, monkeypatch):
+    import time
+    from PIL import Image
+    import mediaslim.features as features_mod
+    src = tmp_path / "src"
+    src.mkdir()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(src / "a.jpg", "JPEG")
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(src / "b.jpg", "JPEG")
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    client = create_app(paths).test_client()
+    r = client.post("/api/features/extract", json={"root_path": str(src), "mode": "image", "concurrency": 2})
+    assert r.status_code == 200, r.get_data(as_text=True)
+
+    started = client.post("/api/duplicates/start", json={"root_path": str(src), "threshold": 8})
+    assert started.status_code == 202
+    task_id = started.get_json()["taskId"]
+    deadline = time.monotonic() + 10
+    state = {}
+    while time.monotonic() < deadline:
+        state = client.get(f"/api/duplicates/status/{task_id}").get_json()
+        if state["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(0.03)
+    assert state["status"] == "completed", state
+    assert len(state["result"]["exactGroups"]) == 1
+
+    # Cancellation path with a controllable slow implementation.
+    original = features_mod.analyze_duplicates
+    entered = {"flag": False}
+
+    def slow_analyze(root, options=None, cancel_check=None, lock_db_path=None):
+        entered["flag"] = True
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if cancel_check is not None and cancel_check():
+                raise features_mod.FeatureOperationCancelled("用户已取消")
+            time.sleep(0.02)
+        return original(root, options, cancel_check=cancel_check, lock_db_path=lock_db_path)
+
+    monkeypatch.setattr(features_mod, "analyze_duplicates", slow_analyze)
+    started2 = client.post("/api/duplicates/start", json={"root_path": str(src), "threshold": 8})
+    assert started2.status_code == 202
+    task2 = started2.get_json()["taskId"]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not entered["flag"]:
+        time.sleep(0.02)
+    assert entered["flag"]
+    cancelled = client.post(f"/api/duplicates/cancel/{task2}")
+    assert cancelled.status_code == 200
+    deadline = time.monotonic() + 5
+    state2 = {}
+    while time.monotonic() < deadline:
+        state2 = client.get(f"/api/duplicates/status/{task2}").get_json()
+        if state2["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(0.03)
+    assert state2["status"] == "cancelled", state2
+
+
+def test_web_feature_extract_cancel(tmp_path, monkeypatch):
+    import time
+    from PIL import Image
+    import mediaslim.features as features_mod
+    src = tmp_path / "src"
+    src.mkdir()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(src / "a.jpg", "JPEG")
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    client = create_app(paths).test_client()
+    entered = {"flag": False}
+
+    def slow_extract(*args, **kwargs):
+        entered["flag"] = True
+        cancel_check = kwargs.get("cancel_check")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if cancel_check is not None and cancel_check():
+                raise features_mod.FeatureOperationCancelled("用户已取消")
+            time.sleep(0.02)
+        raise AssertionError("not cancelled")
+
+    monkeypatch.setattr(features_mod, "extract_features", slow_extract)
+    started = client.post("/api/features/extract", json={
+        "root_path": str(src), "mode": "image", "concurrency": 1, "async": True,
+    })
+    assert started.status_code == 202
+    task_id = started.get_json()["taskId"]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not entered["flag"]:
+        time.sleep(0.02)
+    assert entered["flag"]
+    assert client.post(f"/api/features/extract/cancel/{task_id}").status_code == 200
+    state = {}
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        state = client.get(f"/api/features/extract/status/{task_id}").get_json()
+        if state["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(0.03)
+    assert state["status"] == "cancelled", state
+
+
+def test_web_root_conflict_returns_409(tmp_path):
+    import mediaslim.features as features_mod
+    from PIL import Image
+    from mediaslim.filelock import acquire_root_lock
+    src = tmp_path / "src"
+    src.mkdir()
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(src / "a.jpg", "JPEG")
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    lock = acquire_root_lock(paths.jobs_db, str(src))
+    try:
+        client = create_app(paths).test_client()
+        r = client.post("/api/features/extract", json={"root_path": str(src), "mode": "image"})
+        assert r.status_code == 409
+        r2 = client.get("/api/duplicates", query_string={"root_path": str(src)})
+        assert r2.status_code == 409
+    finally:
+        lock.release()
+
+
+def test_operational_log_is_written_for_conversion_cleanup(tmp_path):
+    from mediaslim.oplog import configure_logging
+    from mediaslim.engine import create_and_prepare, run_job
+    from mediaslim.platforms import create_filesystem
+    from mediaslim.store import JobStore
+    tools = None
+    from mediaslim.tools import discover_tools
+    tools = discover_tools()
+    if not tools.is_complete:
+        pytest.skip("external tools not available")
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    configure_logging(paths.logs)
+    src = tmp_path / "src"
+    src.mkdir()
+    from PIL import Image
+    Image.new("RGB", (320, 240), (10, 20, 30)).save(src / "a.jpg", "JPEG")
+    store = JobStore(paths.jobs_db)
+    fs = create_filesystem()
+    job = create_and_prepare(store, fs, tools, str(src), mode="image", cleanup="after",
+                             preset="general", adaptive=True, extract=False, concurrency=1,
+                             min_saving_ratio=0.0)
+    run_job(store, fs, tools, job["id"])
+    log_path = os.path.join(paths.logs, "mediaslim.log")
+    text = open(log_path, encoding="utf-8").read()
+    assert "任务开始" in text
+    assert "清理阶段开始" in text
+    assert "F8 清理开始" in text
+    assert "任务结束" in text

@@ -22,7 +22,8 @@ from ..core.models import FileState, JobStatus
 from ..core.state_machine import file_state_label, job_status_label
 from ..engine import (create_and_prepare, run_job, run_jobs, normalize_mode, normalize_cleanup,
                       baseline_for, set_metadata_policy)
-from ..filelock import JobLockError
+from ..filelock import JobLockError, RootLockError
+from ..oplog import configure_logging, get_logger
 from ..platforms import create_filesystem
 from ..store import JobStore, utcnow
 from ..tools import ToolSet, discover_tools
@@ -67,6 +68,7 @@ def _extract_summary_payload(summary: Any) -> dict:
 class Runtime:
     def __init__(self, paths: AppPaths):
         self.paths = paths
+        self.logger = configure_logging(paths.logs)
         self.store = JobStore(paths.jobs_db)
         self.fs = create_filesystem()
         self.tools: ToolSet = discover_tools()
@@ -75,6 +77,8 @@ class Runtime:
         self.batch_threads: list[threading.Thread] = []
         self.extract_tasks: dict[str, dict] = {}
         self.prepare_tasks: dict[str, dict] = {}
+        self.duplicate_tasks: dict[str, dict] = {}
+        self.cancel_events: dict[str, threading.Event] = {}
         self.recovery_messages: list[str] = []
         try:
             from ..sample import cleanup_sample_cache
@@ -212,6 +216,7 @@ class Runtime:
                     task.update(status="completed", phase="done", percent=100.0,
                                 result=result, finishedAt=utcnow())
             except Exception as exc:
+                self.logger.exception("预检任务失败 task=%s", task_id)
                 with self.lock:
                     task.update(status="failed", error=str(exc), finishedAt=utcnow())
 
@@ -226,9 +231,10 @@ class Runtime:
             return dict(task) if task is not None else None
 
     def start_extract_features(self, root: str, scope: str, concurrency: int) -> str:
-        from ..features import extract_features
+        from ..features import FeatureOperationCancelled, extract_features
 
         task_id = uuid.uuid4().hex
+        cancel_event = threading.Event()
         task: dict[str, Any] = {
             "taskId": task_id,
             "status": "running",
@@ -239,11 +245,13 @@ class Runtime:
             "currentPath": "",
             "error": None,
             "result": None,
+            "cancelRequested": False,
             "startedAt": utcnow(),
             "finishedAt": None,
         }
         with self.lock:
             self.extract_tasks[task_id] = task
+            self.cancel_events[task_id] = cancel_event
             finished = [
                 tid for tid, item in self.extract_tasks.items()
                 if item.get("status") != "running"
@@ -264,14 +272,24 @@ class Runtime:
                 summary = extract_features(
                     self.fs, self.tools, root, scope,
                     concurrency=concurrency, progress_callback=on_progress,
+                    cancel_check=cancel_event.is_set,
+                    lock_db_path=self.store.db_path,
                 )
                 payload = _extract_summary_payload(summary)
                 with self.lock:
                     task.update(status="completed", phase="done", percent=100.0,
                                 result=payload, finishedAt=utcnow())
+            except FeatureOperationCancelled:
+                with self.lock:
+                    task.update(status="cancelled", phase="cancelled",
+                                error=None, finishedAt=utcnow())
             except Exception as exc:
+                self.logger.exception("特征提取失败 task=%s root=%s", task_id, root)
                 with self.lock:
                     task.update(status="failed", error=str(exc), finishedAt=utcnow())
+            finally:
+                with self.lock:
+                    self.cancel_events.pop(task_id, None)
 
         threading.Thread(
             target=worker, daemon=True, name=f"mediaslim-extract-{task_id[:8]}"
@@ -283,14 +301,97 @@ class Runtime:
             task = self.extract_tasks.get(task_id)
             return dict(task) if task is not None else None
 
+    def cancel_extract(self, task_id: str) -> dict | None:
+        with self.lock:
+            task = self.extract_tasks.get(task_id)
+            if task is None:
+                return None
+            event = self.cancel_events.get(task_id)
+            if event is not None and task.get("status") == "running":
+                event.set()
+                task["cancelRequested"] = True
+            return dict(task)
+
+    def start_duplicate_analysis(self, root: str, threshold: int) -> str:
+        from ..features import (
+            DuplicateOptions, FeatureOperationCancelled, analyze_duplicates,
+        )
+
+        task_id = uuid.uuid4().hex
+        cancel_event = threading.Event()
+        task: dict[str, Any] = {
+            "taskId": task_id,
+            "status": "running",
+            "phase": "analyze",
+            "error": None,
+            "result": None,
+            "cancelRequested": False,
+            "startedAt": utcnow(),
+            "finishedAt": None,
+        }
+        with self.lock:
+            self.duplicate_tasks[task_id] = task
+            self.cancel_events[task_id] = cancel_event
+            finished = [
+                tid for tid, item in self.duplicate_tasks.items()
+                if item.get("status") != "running"
+            ]
+            for tid in finished[:-10]:
+                self.duplicate_tasks.pop(tid, None)
+
+        def worker() -> None:
+            try:
+                report = analyze_duplicates(
+                    root, DuplicateOptions(hamming_threshold=threshold),
+                    cancel_check=cancel_event.is_set,
+                    lock_db_path=self.store.db_path,
+                )
+                with self.lock:
+                    task.update(status="completed", phase="done", result=report,
+                                finishedAt=utcnow())
+            except FeatureOperationCancelled:
+                with self.lock:
+                    task.update(status="cancelled", phase="cancelled",
+                                error=None, finishedAt=utcnow())
+            except Exception as exc:
+                self.logger.exception("重复分析失败 task=%s root=%s", task_id, root)
+                with self.lock:
+                    task.update(status="failed", error=str(exc), finishedAt=utcnow())
+            finally:
+                with self.lock:
+                    self.cancel_events.pop(task_id, None)
+
+        threading.Thread(
+            target=worker, daemon=True, name=f"mediaslim-duplicates-{task_id[:8]}"
+        ).start()
+        return task_id
+
+    def duplicate_status(self, task_id: str) -> dict | None:
+        with self.lock:
+            task = self.duplicate_tasks.get(task_id)
+            return dict(task) if task is not None else None
+
+    def cancel_duplicate_analysis(self, task_id: str) -> dict | None:
+        with self.lock:
+            task = self.duplicate_tasks.get(task_id)
+            if task is None:
+                return None
+            event = self.cancel_events.get(task_id)
+            if event is not None and task.get("status") == "running":
+                event.set()
+                task["cancelRequested"] = True
+            return dict(task)
+
     def _worker(self, job_id: str) -> None:
         try:
             run_job(self.store, self.fs, self.tools, job_id)
         except JobLockError as exc:
-            # Another process already owns this job. Do not mark the job failed; return it
-            # to READY so the UI can show the lock message.
+            # Another process/operation already owns this job/root; keep READY with a
+            # clear message instead of reporting a false failure.
+            self.logger.info("任务未启动（锁冲突） job=%s: %s", job_id, exc)
             self.store.update_job(job_id, status="READY", error_message=str(exc))
         except Exception as exc:  # keep a failure visible in history instead of an unhandled thread
+            self.logger.exception("任务 worker 异常 job=%s", job_id)
             self.store.update_job(job_id, status="FAILED", finished_at=utcnow(),
                                   error_message=f"运行失败：{exc}")
         finally:
@@ -365,6 +466,7 @@ class Runtime:
                                 error_message=f"批量运行失败：{res['error']}",
                             )
                 except Exception as exc:
+                    self.logger.exception("批量运行异常: %s", exc)
                     for jid in valid:
                         j = self.store.get_job(jid)
                         if j and j["status"] in ("RUNNING", "CLEANING"):
@@ -716,14 +818,26 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
                 task_id = rt().start_extract_features(root, scope, concurrency)
                 return jsonify({"taskId": task_id, "status": "running", "percent": 0.0}), 202
             from ..features import extract_features
-            summary = extract_features(rt().fs, rt().tools, root, scope, concurrency=concurrency)
+            summary = extract_features(
+                rt().fs, rt().tools, root, scope, concurrency=concurrency,
+                lock_db_path=rt().store.db_path,
+            )
             return jsonify(_extract_summary_payload(summary))
+        except RootLockError as exc:
+            return jsonify({"error": str(exc)}), 409
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
 
     @app.get("/api/features/extract/status/<task_id>")
     def api_features_extract_status(task_id: str):
         task = rt().extract_status(task_id)
+        if task is None:
+            return jsonify({"error": "特征提取任务不存在"}), 404
+        return jsonify(task)
+
+    @app.post("/api/features/extract/cancel/<task_id>")
+    def api_features_extract_cancel(task_id: str):
+        task = rt().cancel_extract(task_id)
         if task is None:
             return jsonify({"error": "特征提取任务不存在"}), 404
         return jsonify(task)
@@ -794,12 +908,50 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
         try:
             threshold = int(request.args.get("threshold", "8"))
             from ..features import DuplicateOptions, analyze_duplicates
-            report = analyze_duplicates(root, DuplicateOptions(hamming_threshold=threshold))
+            report = analyze_duplicates(
+                root, DuplicateOptions(hamming_threshold=threshold),
+                lock_db_path=rt().store.db_path,
+            )
             return jsonify(report)
         except FileNotFoundError as exc:
             return jsonify({"error": str(exc), "needs_extract": True}), 400
+        except RootLockError as exc:
+            return jsonify({"error": str(exc)}), 409
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
+
+    @app.post("/api/duplicates/start")
+    def api_duplicates_start():
+        body = request.get_json(silent=True) or {}
+        root = str(body.get("root_path") or "").strip()
+        if not root:
+            return jsonify({"error": "请先选择目录"}), 400
+        try:
+            threshold = int(body.get("threshold", 8))
+            if not 0 <= threshold <= 64:
+                raise ValueError("pHash 阈值必须在 0–64 之间")
+        except (TypeError, ValueError) as exc:
+            return jsonify({"error": str(exc)}), 400
+        r = rt()
+        try:
+            task_id = r.start_duplicate_analysis(root, threshold)
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+        return jsonify({"taskId": task_id, "status": "running"}), 202
+
+    @app.get("/api/duplicates/status/<task_id>")
+    def api_duplicates_status(task_id: str):
+        task = rt().duplicate_status(task_id)
+        if task is None:
+            return jsonify({"error": "重复分析任务不存在"}), 404
+        return jsonify(task)
+
+    @app.post("/api/duplicates/cancel/<task_id>")
+    def api_duplicates_cancel(task_id: str):
+        task = rt().cancel_duplicate_analysis(task_id)
+        if task is None:
+            return jsonify({"error": "重复分析任务不存在"}), 404
+        return jsonify(task)
 
     return app
 
@@ -827,6 +979,8 @@ def serve(paths: AppPaths | None = None, *, open_browser: bool = True, port: int
     """Run the local UI (blocking)."""
     if paths is None:
         paths = _runtime_paths()
+    logger = configure_logging(paths.logs)
+    logger.info("启动本地界面服务 data_dir=%s", paths.root)
     app = create_app(paths)
     port = port or find_free_port(8765)
     url = f"http://127.0.0.1:{port}/"

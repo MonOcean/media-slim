@@ -32,7 +32,8 @@ from .core.quality import (
     meets_low_gain_threshold, preset_baseline, resolve_x265_preset, video_lossless_skip_reason,
 )
 from .core.state_machine import determine_terminal
-from .filelock import JobLockError, acquire_job_lock
+from .filelock import JobLockError, acquire_job_lock, acquire_root_lock
+from .oplog import get_logger
 from .probe import probe_root, result_to_dict
 from .scanner import scan_tree
 from .store import JobStore, utcnow
@@ -41,6 +42,7 @@ from .tools import (
 )
 
 
+LOGGER = get_logger()
 ALLOWED_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
 #: Generous ceiling for long videos on slow CPUs; old 1h cap aborted legitimate encodes.
 VIDEO_ENCODE_TIMEOUT_SECONDS = 24 * 60 * 60
@@ -1057,6 +1059,8 @@ def _cleanup_file(store: JobStore, fs, job: dict, item: dict) -> None:
                               error_message=None)
             store.clear_journal(item["id"])
     except Exception as exc:
+        LOGGER.warning("清理失败 job=%s item=%s path=%s: %s",
+                       job.get("id"), item.get("id"), item.get("original_path"), exc)
         action = "移入回收站失败" if trash_mode else "删除源文件失败"
         store.update_item(item["id"], state=FileState.CLEANUP_FAILED.value,
                           error_code=ErrorCodes.CLEANUP_FAILED,
@@ -1251,6 +1255,70 @@ def _bmp_to_png_temp(original: str, temp_png: str) -> str | None:
     return None
 
 
+def _webp_image_payload_digest(path: str) -> str:
+    """Hash all non-metadata WebP chunks so metadata edits cannot touch pixels."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        header = f.read(12)
+        if len(header) < 12 or header[:4] != b"RIFF" or header[8:12] != b"WEBP":
+            raise ValueError("不是有效的 WebP 文件")
+        metadata_chunks = {b"VP8X", b"EXIF", b"XMP ", b"XMP\0", b"ICCP"}
+        while True:
+            chunk_header = f.read(8)
+            if not chunk_header:
+                break
+            if len(chunk_header) < 8:
+                raise ValueError("WebP chunk 头损坏")
+            fourcc = chunk_header[:4]
+            size = int.from_bytes(chunk_header[4:8], "little")
+            padded = size + (size & 1)
+            if fourcc in metadata_chunks:
+                f.seek(padded, 1)
+                continue
+            digest.update(fourcc)
+            digest.update(size.to_bytes(8, "little"))
+            remaining = size
+            while remaining > 0:
+                block = f.read(min(1024 * 1024, remaining))
+                if not block:
+                    raise ValueError("WebP chunk 数据截断")
+                digest.update(block)
+                remaining -= len(block)
+            if size & 1:
+                f.seek(1, 1)
+    return digest.hexdigest()
+
+
+def _repair_output_webp_metadata(tools: ToolSet, original: str, output_path: str,
+                                 base_meta: str, ignored_fields: list[str],
+                                 exif_pool: exiftool.ExifToolPool | None) -> bool:
+    """Copy source metadata into a cwebp output that dropped PNG/TIFF EXIF/XMP."""
+    if not tools.exiftool:
+        return False
+    try:
+        before_digest = _webp_image_payload_digest(output_path)
+        cleared = run_tool(tools.exiftool_cmd() + [
+            "-overwrite_original", "-all=", "--", output_path,
+        ], 120)
+        if cleared.returncode != 0:
+            return False
+        copied = run_tool(tools.exiftool_cmd() + [
+            "-overwrite_original", "-tagsFromFile", original,
+            "-all:all", "-unsafe", "-icc_profile", "--", output_path,
+        ], 120)
+        if copied.returncode != 0:
+            return False
+        if _webp_image_payload_digest(output_path) != before_digest:
+            return False
+        repaired_meta = _read_metadata(tools, output_path, exif_pool)
+        return compare_images(
+            base_meta, repaired_meta, ignored_fields=ignored_fields
+        ).passed
+    except Exception as exc:
+        LOGGER.warning("元数据写入 WebP 修复失败 (%s): %s", original, exc)
+        return False
+
+
 def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, temp: str,
                    exif_pool: exiftool.ExifToolPool | None = None,
                    base_meta: str | None = None,
@@ -1344,6 +1412,12 @@ def _convert_image(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
                         cmp = compare_images(base_meta, out_meta, ignored_fields=ignored_fields)
             finally:
                 _delete_temp(fs, retry_source)
+        if (not cmp.passed and cmp.missing_fields
+                and _repair_output_webp_metadata(
+                    tools, original, temp, base_meta, ignored_fields, exif_pool
+                )):
+            out_meta, probe_result, out_digest, out_entry = read_output()
+            cmp = compare_images(base_meta, out_meta, ignored_fields=ignored_fields)
         if not cmp.passed:
             _fail_item(store, item, ErrorCodes.METADATA_MISMATCH,
                        "元数据校验失败：" + cmp.summary[:300])
@@ -1602,22 +1676,52 @@ def _cleanup_phase(store: JobStore, fs, tools: ToolSet, job: dict) -> None:
         return
     store.update_job(job["id"], status="CLEANING")
     job_id = job["id"]
+    LOGGER.info("清理阶段开始 job=%s cleanup=%s pending=%d", job_id, job["cleanup"], len(todo))
 
     def cleanup_one(it: dict) -> None:
-        current = store.get_job(job_id) or {}
-        if current.get("cancel_requested") or current.get("pause_requested"):
-            return
-        _cleanup_file(store, fs, job, it)
+        try:
+            current = store.get_job(job_id) or {}
+            if current.get("cancel_requested") or current.get("pause_requested"):
+                return
+            LOGGER.info("F8 清理开始 job=%s item=%s target=%s", job_id, it.get("id"),
+                        it.get("cleanup_target_path"))
+            _cleanup_file(store, fs, job, it)
+            LOGGER.info("F8 清理结束 job=%s item=%s", job_id, it.get("id"))
+        except Exception as exc:
+            LOGGER.exception("清理线程异常 job=%s item=%s path=%s: %s",
+                             job_id, it.get("id"), it.get("original_path"), exc)
+            raise
 
     # Cleanup is dominated by filesystem checks; a small pool is plenty.
-    with ThreadPoolExecutor(max_workers=min(4, max(1, int(job["concurrency"])))) as pool:
-        list(pool.map(cleanup_one, todo))
+    try:
+        with ThreadPoolExecutor(max_workers=min(4, max(1, int(job["concurrency"])))) as pool:
+            list(pool.map(cleanup_one, todo))
+    except Exception as exc:
+        LOGGER.exception("清理阶段异常中止 job=%s: %s", job_id, exc)
+        raise
+    LOGGER.info("清理阶段结束 job=%s", job_id)
 
 
 def run_job(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
-    """Run a job under a cross-process exclusive job lock."""
+    """Run a job under cross-process job + root-directory locks."""
     with acquire_job_lock(store.db_path, job_id):
-        return _run_job_locked(store, fs, tools, job_id)
+        job = _current_job(store, job_id)
+        if job["status"] in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
+            return job
+        root_lock = acquire_root_lock(store.db_path, job["root_path"])
+        try:
+            LOGGER.info("任务开始 job=%s root=%s mode=%s cleanup=%s preset=%s concurrency=%s",
+                        job_id, job["root_path"], job["mode"], job["cleanup"],
+                        job["preset"], job["concurrency"])
+            try:
+                result = _run_job_locked(store, fs, tools, job_id)
+                LOGGER.info("任务结束 job=%s status=%s", job_id, result.get("status"))
+                return result
+            except Exception:
+                LOGGER.exception("任务运行异常 job=%s", job_id)
+                raise
+        finally:
+            root_lock.release()
 
 
 def _run_job_locked(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
@@ -1675,6 +1779,7 @@ def _run_job_locked(store: JobStore, fs, tools: ToolSet, job_id: str) -> dict:
             if stop_reason is None:
                 _cleanup_phase(store, fs, tools, job)
     except Exception as exc:
+        LOGGER.exception("任务执行阶段异常 job=%s: %s", job_id, exc)
         store.update_job(job_id, error_message=f"运行失败：{exc}")
     finally:
         if exif_pool is not None:
@@ -1710,6 +1815,7 @@ def _write_report_safely(store: JobStore, job_id: str) -> None:
         from .report import write_report
         write_report(store, job_id)
     except Exception as exc:  # report must never turn a safe result into an unsafe failure
+        LOGGER.exception("报告生成失败 job=%s: %s", job_id, exc)
         job = store.get_job(job_id)
         prior = (job or {}).get("error_message") or ""
         store.update_job(job_id, error_message=(prior + "；报告生成失败：" + str(exc)).strip("；")[:1000])
