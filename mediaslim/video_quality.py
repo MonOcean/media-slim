@@ -486,14 +486,32 @@ def _metrics_from_values(
         window = DEFAULT_WINDOW_SECONDS
     if not math.isfinite(window) or window <= 0:
         window = DEFAULT_WINDOW_SECONDS
-    if pooled_mean is not None and math.isfinite(pooled_mean):
+    frame_min = min(vals)
+    frame_max = max(vals)
+    # 逐帧分数是权威数据：pooled mean/harmonic 必须落在帧分数范围内。部分
+    # libvmaf/ffmpeg 组合会输出与逐帧数据矛盾的 pooled 值（例如帧分 97-100
+    # 而 pooled mean ≈ 2），此时忽略异常的 pooled 值并回退到逐帧计算。
+    tol = max(1e-3, 1e-6 * max(1.0, abs(frame_min), abs(frame_max)))
+
+    def _pooled_consistent(value: float) -> bool:
+        return frame_min - tol <= value <= frame_max + tol
+
+    if (
+        pooled_mean is not None
+        and math.isfinite(pooled_mean)
+        and _pooled_consistent(float(pooled_mean))
+    ):
         mean_value = float(pooled_mean)
     else:
         mean_value = sum(vals) / len(vals)
     window_frames = _window_frame_count(fps_value, window, len(vals))
     min_window, min_start = min_sliding_window(vals, window_frames)
     harmonic = None
-    if harmonic_mean is not None and math.isfinite(harmonic_mean):
+    if (
+        harmonic_mean is not None
+        and math.isfinite(harmonic_mean)
+        and _pooled_consistent(float(harmonic_mean))
+    ):
         harmonic = float(harmonic_mean)
     return PreviewMetrics(
         metric=metric,

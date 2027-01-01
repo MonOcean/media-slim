@@ -565,6 +565,100 @@ def test_feature_and_duplicate_root_lock_conflict(tmp_path):
     unlocked.release()
 
 
+def test_root_lock_entry_layout_separates_content_and_lock_byte(tmp_path):
+    from pathlib import Path
+    from mediaslim import filelock
+    from mediaslim.filelock import RootLockError, acquire_root_lock, root_lock_path
+
+    assert filelock.ROOT_LOCK_OFFSET >= filelock.ROOT_LOCK_CONTENT_BYTES
+    assert filelock.ROOT_LOCK_SIZE == filelock.ROOT_LOCK_OFFSET + 1
+    lock_db = str(tmp_path / "jobs.db")
+    source = tmp_path / "src"
+    source.mkdir()
+    child = source / "child"
+    child.mkdir()
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+
+    lock = acquire_root_lock(lock_db, str(source))
+    entry_path = Path(root_lock_path(lock_db, str(source)))
+    try:
+        raw = entry_path.read_bytes()
+        assert len(raw) == filelock.ROOT_LOCK_SIZE
+        content = raw[: filelock.ROOT_LOCK_CONTENT_BYTES].split(b"\x00", 1)[0]
+        expected = filelock._canonical_root(str(source)).encode("utf-8")
+        assert content == expected
+        # 锁字节位于内容区之外，内容区尾部为固定长度零填充。
+        assert raw[filelock.ROOT_LOCK_OFFSET:] == b"\x00"
+        assert raw[len(expected) : filelock.ROOT_LOCK_CONTENT_BYTES] == (
+            b"\x00" * (filelock.ROOT_LOCK_CONTENT_BYTES - len(expected))
+        )
+        with pytest.raises(RootLockError):
+            acquire_root_lock(lock_db, str(child))
+        with acquire_root_lock(lock_db, str(sibling)) as sibling_lock:
+            assert sibling_lock.root == filelock._canonical_root(str(sibling))
+    finally:
+        lock.release()
+    assert not entry_path.exists()
+    # 释放后可重新获取。
+    reacquired = acquire_root_lock(lock_db, str(source))
+    try:
+        assert entry_path.exists()
+    finally:
+        reacquired.release()
+
+
+def test_root_lock_cleans_stale_entries(tmp_path):
+    from pathlib import Path
+    from mediaslim import filelock
+    from mediaslim.filelock import RootLockError, acquire_root_lock, root_lock_path
+
+    lock_db = str(tmp_path / "jobs.db")
+    locks_dir = Path(lock_db).parent / "locks"
+    locks_dir.mkdir(parents=True)
+    stale_root = tmp_path / "stale"
+    stale_root.mkdir()
+    stale_path = Path(root_lock_path(lock_db, str(stale_root)))
+    payload = filelock._canonical_root(str(stale_root)).encode("utf-8")
+    stale_path.write_bytes(
+        payload + b"\x00" * (filelock.ROOT_LOCK_SIZE - len(payload))
+    )
+    legacy_stale = locks_dir / "root-legacy-stale.lock"
+    legacy_stale.write_bytes(b"/old/legacy/root")
+
+    other = tmp_path / "other"
+    other.mkdir()
+    with acquire_root_lock(lock_db, str(other)):
+        assert not stale_path.exists()
+        assert not legacy_stale.exists()
+        with pytest.raises(RootLockError):
+            acquire_root_lock(lock_db, str(other))
+
+
+def test_root_lock_fails_closed_when_active_entry_content_unreadable(tmp_path, monkeypatch):
+    from mediaslim import filelock
+    from mediaslim.filelock import RootLockError, acquire_root_lock
+
+    lock_db = str(tmp_path / "jobs.db")
+    source = tmp_path / "src"
+    source.mkdir()
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    lock = acquire_root_lock(lock_db, str(source))
+    try:
+        def _fail(_fd):
+            raise OSError("simulated read failure")
+
+        monkeypatch.setattr(filelock, "_read_root_content", _fail)
+        with pytest.raises(RootLockError):
+            acquire_root_lock(lock_db, str(sibling))
+        monkeypatch.setattr(filelock, "_read_root_content", lambda _fd: b"")
+        with pytest.raises(RootLockError):
+            acquire_root_lock(lock_db, str(sibling))
+    finally:
+        lock.release()
+
+
 def test_analyze_duplicates_cancel_check(tmp_path):
     from mediaslim.features import FeatureOperationCancelled
     with _store(tmp_path) as st:

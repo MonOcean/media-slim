@@ -272,6 +272,47 @@ def test_parse_vmaf_json_compatibility_variants():
     assert vq.parse_vmaf_json(wrapped, fps=1.0).mean == pytest.approx(96.0)
 
 
+def test_parse_vmaf_json_ignores_pooled_values_contradicting_frame_scores():
+    # 回归：部分 ffmpeg/libvmaf 版本会产出与逐帧分数矛盾的 pooled 值（帧分
+    # 97-100 而 pooled mean/harmonic ≈ 2.0）。逐帧分数是权威数据，异常 pooled
+    # 值必须被忽略，否则选择器会误判 quality_threshold_unmet 并回退。
+    scores = [99.9] * 50
+    scores[24] = 97.428381
+    scores[-1] = 100.0
+    payload = {
+        "frames": [
+            {"frameNum": i, "metrics": {"vmaf": score}}
+            for i, score in enumerate(scores)
+        ],
+        "pooled_metrics": {
+            "vmaf": {"mean": 2.048323, "harmonic_mean": 1.961362}
+        },
+    }
+    metrics = vq.parse_vmaf_json(payload, fps=25.0, window_seconds=1.0)
+    assert metrics.frames == 50
+    assert metrics.mean == pytest.approx(sum(scores) / len(scores))
+    assert metrics.mean >= 99.0
+    assert metrics.harmonic_mean is None
+    assert metrics.min_window >= 99.0
+    assert metrics.min_frame == pytest.approx(97.428381)
+    assert metrics.max_frame == pytest.approx(100.0)
+    assert metrics.min_window_start_frame == 0
+
+
+def test_parse_vmaf_json_keeps_consistent_pooled_values_and_checks_pooled_out_of_range():
+    scores = [90.0, 96.0, 94.0, 95.0, 92.0, 98.0]
+    payload = {
+        "frames": [
+            {"frameNum": i, "metrics": {"vmaf": score}}
+            for i, score in enumerate(scores)
+        ],
+        "pooled_metrics": {"vmaf": {"mean": 120.0, "harmonic_mean": -5.0}},
+    }
+    metrics = vq.parse_vmaf_json(payload, fps=3.0, window_seconds=1.0)
+    assert metrics.mean == pytest.approx(sum(scores) / len(scores))
+    assert metrics.harmonic_mean is None
+
+
 def test_parse_vmaf_json_malformed_raises_value_error():
     with pytest.raises(ValueError):
         vq.parse_vmaf_json("{bad json")
@@ -1278,7 +1319,7 @@ def test_real_reference_vs_source_timestamp_normalization_has_no_framefail(tmp_p
         assert metrics.min_window >= 0.998, metrics
 
 
-def test_real_selection_accepts_relative_source_path(tmp_path):
+def test_real_selection_accepts_relative_source_path(tmp_path, monkeypatch):
     tools = _tools_or_skip()
     _require_encoder(tools, "libx264")
     _require_encoder(tools, "libx265")
@@ -1290,7 +1331,10 @@ def test_real_selection_accepts_relative_source_path(tmp_path):
     _make_synthetic_source(
         tools, str(source), width=640, height=360, duration=2.0, rate=25,
     )
-    relative = os.path.relpath(str(source), os.getcwd())
+    # 在 tmp_path 内工作并使用相对文件名，避免 Windows 上 tmp_path 与 cwd
+    # 位于不同盘符时 os.path.relpath 抛 ValueError（跨盘符无法求相对路径）。
+    monkeypatch.chdir(tmp_path)
+    relative = source.name
     assert not os.path.isabs(relative)
     probe = mediaprobe.probe_video(tools, str(source))
     decision = vq.select_video_target(
