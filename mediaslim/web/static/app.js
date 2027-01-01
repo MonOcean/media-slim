@@ -1027,6 +1027,9 @@
         html += '<div class="sample-item-head"><b>' + esc(item.relative_path) + '</b>' +
           '<span>' + esc(fmtBytes(item.source_size)) + " → " + esc(fmtBytes(item.output_size)) +
           "（节省 " + saving.toFixed(1) + "%） · " + qualityText + '</span></div>';
+        if (item.kind === "video" && item.selection_reason) {
+          html += '<div class="hint sample-note">' + esc(item.selection_reason) + '</div>';
+        }
         if (item.kind === "image") {
           html += '<div class="compare-wrap" data-title="' + esc(item.relative_path) + '" title="点击全屏放大">';
           html += '<img class="compare-base" src="' + esc(baseUrl + encodeURIComponent(item.original_preview)) + '" alt="原图">';

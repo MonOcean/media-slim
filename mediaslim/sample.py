@@ -17,17 +17,18 @@ import time
 import uuid
 from dataclasses import dataclass, field
 
-from . import hardware, mediaprobe
+from . import hardware, mediaprobe, video_quality
 from .app_paths import AppPaths
-from .core.models import BitrateSource, ImageQualitySignals, MediaMode, VideoProbe
+from .core.models import BitrateSource, ErrorCodes, ImageQualitySignals, MediaMode, VideoProbe
 from .core.quality import (
-    DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, compute_effective_image, compute_effective_video,
-    evaluate_image, evaluate_video, is_lossless_preset,
-    video_lossless_skip_reason,
+    DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, VIDEO_ADAPTIVE_PRESETS, compute_effective_image,
+    compute_effective_video, evaluate_image, evaluate_video, is_lossless_preset,
+    low_gain_threshold, video_lossless_skip_reason,
 )
 from .engine import (
-    _image_encode_args, _unsupported_video_reason, _verify_lossless_webp_pixels,
-    _video_encode_args, _video_metadata_unsupported_reason, baseline_for,
+    _VIDEO_PREVIEW_SEMAPHORE, _image_encode_args, _make_video_fallback_decision,
+    _unsupported_video_reason, _verify_lossless_webp_pixels, _video_encode_args,
+    _video_metadata_unsupported_reason, _video_selection_params, baseline_for,
     normalize_mode, validate_options,
 )
 from .scanner import scan_tree
@@ -52,6 +53,23 @@ class SampleItem:
     segment_end: float = 0.0
     unsupported_metadata: list[str] = field(default_factory=list)
     frames: list[dict[str, str]] = field(default_factory=list)
+    # v10 视频源质量自适应试编码选择信息（图片与非自适应视频保持默认空值）。
+    selection_reason: str = ""
+    selection_target_mode: str = ""
+    selection_backend: str = ""
+    selection_mode: str = ""
+    selection_value: int | None = None
+    selection_canonical_crf: int | None = None
+    selection_metric: str = ""
+    selection_metric_mean: float | None = None
+    selection_metric_min_window: float | None = None
+    selection_mean_threshold: float | None = None
+    selection_min_window_threshold: float | None = None
+    selection_predicted_output_bytes: int | None = None
+    selection_predicted_saving_ratio: float | None = None
+    selection_estimate_note: str = ""
+    selection_fallback: bool = False
+    selection_fallback_reason: str = ""
 
 
 @dataclass
@@ -81,6 +99,9 @@ SAMPLE_SCAN_TIME_BUDGET_SECONDS = 2.0
 SAMPLE_IMAGE_ATTEMPT_LIMIT = 200
 SAMPLE_VIDEO_PROBE_LIMIT = 20
 SAMPLE_VIDEO_PIXEL_FRAME_BUDGET = 1280 * 720 * 30 * 10
+#: 试样源质量自适应预览的较小时间预算（避免试样等待过久；正式预检使用默认预算）。
+SAMPLE_VIDEO_PREVIEW_PER_CANDIDATE_TIMEOUT = 25.0
+SAMPLE_VIDEO_PREVIEW_TOTAL_BUDGET = 75.0
 _BROWSER_IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
 
 
@@ -433,7 +454,6 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
     signals = mediaprobe.video_quality_signals(chosen_probe)
     assessment = evaluate_video(signals)
     effective_obj = compute_effective_video(baseline, assessment.tier, bool(adaptive))
-    effective = int(effective_obj.effective)
     use_hardware = (
         video_encoder == hardware.VIDEO_ENCODER_HARDWARE
         and hardware_capability is not None
@@ -453,22 +473,135 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
             use_hardware = False
         elif not use_hardware:
             raise ValueError("硬件编解码转换后端尚未启用")
+    nvenc_tune: str | None = None
     if use_hardware:
         assert hardware_capability is not None
         nvenc_tune = (
             hardware.nvenc_tune(tools)
             if hardware_capability.backend == "nvenc" else None
         )
-        args = _video_encode_args(
-            tools, original_clip, converted_clip, clip_probe, effective, preset,
-            progress=True, hardware_decode=hardware_capability.hwaccel,
-            hardware_backend=hardware_capability.backend, nvenc_tune=nvenc_tune,
-        )
         hardware_info = {
             "video_encoder": "hardware",
             "hardware_backend": hardware_capability.backend or "",
             "hardware_gpu": hardware_capability.gpu_name or "",
         }
+
+    # v10 视频试样参数：adaptive off / low_quality / custom 保持基线；
+    # lossless / general 开启自适应时对同一试样片段运行与正式预检一致的
+    # select_video_target（试样使用较小预览预算与快速 x265 preset）。
+    preset_key = str(preset or "").strip().lower()
+    selected_native_mode: str | None = None
+    selected_native_value: int | None = None
+    selection_fields: dict = {}
+    if bool(adaptive) and preset_key in VIDEO_ADAPTIVE_PRESETS:
+        clip_size = os.path.getsize(original_clip)
+        min_saving = low_gain_threshold(MediaMode.VIDEO)
+        if use_hardware:
+            assert hardware_capability is not None
+            backend = hardware_capability.backend or video_quality.BACKEND_X265
+            hwaccel = hardware_capability.hwaccel
+            x265_preset_for_preview = ""
+        else:
+            backend = video_quality.BACKEND_X265
+            hwaccel = None
+            x265_preset_for_preview = "ultrafast"
+        try:
+            with _VIDEO_PREVIEW_SEMAPHORE:
+                decision = video_quality.select_video_target(
+                    tools, original_clip, clip_probe,
+                    target_mode=preset_key,
+                    backend=backend,
+                    x265_preset=x265_preset_for_preview or None,
+                    nvenc_tune=nvenc_tune if use_hardware else None,
+                    hwaccel=hwaccel,
+                    min_saving_ratio=min_saving,
+                    cancel_check=None,
+                    allow_fallback=True,
+                    per_candidate_timeout=SAMPLE_VIDEO_PREVIEW_PER_CANDIDATE_TIMEOUT,
+                    total_budget=SAMPLE_VIDEO_PREVIEW_TOTAL_BUDGET,
+                    source_size_bytes=clip_size,
+                )
+        except video_quality.VideoQualityCancelled as exc:
+            decision = _make_video_fallback_decision(
+                preset_key, backend, "cancelled", str(exc),
+                min_saving_ratio=min_saving, cancelled=True,
+                x265_preset=x265_preset_for_preview,
+                nvenc_tune=nvenc_tune if use_hardware else None,
+            )
+        except Exception as exc:
+            decision = _make_video_fallback_decision(
+                preset_key, backend, "selector_error",
+                f"视频试样源质量自适应选择异常：{type(exc).__name__}: {exc}",
+                min_saving_ratio=min_saving,
+                x265_preset=x265_preset_for_preview,
+                nvenc_tune=nvenc_tune if use_hardware else None,
+            )
+        effective_params = _video_selection_params(decision, target_mode=preset_key)
+        selection_fields = {
+            "selection_reason": decision.reason or decision.failed_reason or "",
+            "selection_target_mode": decision.target_mode or preset_key,
+            "selection_backend": decision.backend or "",
+            "selection_mode": decision.mode or "",
+            "selection_value": decision.value,
+            "selection_canonical_crf": decision.canonical_crf,
+            "selection_metric": effective_params.get("video_metric") or "",
+            "selection_metric_mean": effective_params.get("video_metric_mean"),
+            "selection_metric_min_window": effective_params.get("video_metric_min_window"),
+            "selection_mean_threshold": decision.mean_threshold,
+            "selection_min_window_threshold": decision.min_window_threshold,
+            "selection_predicted_output_bytes": effective_params.get(
+                "video_predicted_output_bytes"
+            ),
+            "selection_predicted_saving_ratio": effective_params.get(
+                "video_predicted_saving_ratio"
+            ),
+            "selection_estimate_note": effective_params.get("video_estimate_note") or "",
+            "selection_fallback": bool(decision.fallback),
+            "selection_fallback_reason": decision.fallback_reason or "",
+        }
+        if decision.fallback:
+            fallback_text = decision.failed_reason or decision.reason or "未知原因"
+            selection_fields["selection_reason"] = (
+                f"试编码回退（{decision.fallback_reason or 'preview_failed'}）：{fallback_text}"
+            )
+            effective_obj = dataclasses.replace(
+                effective_obj,
+                reason=(
+                    f"源质量自适应试编码回退（{decision.fallback_reason or 'preview_failed'}）："
+                    f"{fallback_text}；使用基线 CRF {baseline}"
+                ),
+                **effective_params,
+            )
+            warnings.append(
+                f"视频试样源质量自适应试编码回退（{decision.fallback_reason or 'preview_failed'}），"
+                f"已使用基线 CRF {baseline}：{fallback_text}"
+            )
+        else:
+            effective_obj = dataclasses.replace(
+                effective_obj,
+                effective=int(decision.canonical_crf),
+                reason=f"源质量自适应试编码：{decision.reason}",
+                **effective_params,
+            )
+            selected_native_mode = decision.mode
+            selected_native_value = decision.value
+            if decision.skipped and decision.skip_reason == ErrorCodes.LOW_GAIN:
+                saving = decision.predicted_saving_ratio
+                saving_text = f"{saving * 100:.1f}%" if saving is not None else "未知"
+                warnings.append(
+                    f"视频试样源质量自适应预估节省 {saving_text}（估算值，可能有误差）"
+                    f"低于门槛 {min_saving * 100:g}%；正式任务预检可能直接跳过并保留源文件。"
+                )
+    effective = int(effective_obj.effective)
+    if use_hardware:
+        assert hardware_capability is not None
+        args = _video_encode_args(
+            tools, original_clip, converted_clip, clip_probe, effective, preset,
+            progress=True, hardware_decode=hardware_capability.hwaccel,
+            hardware_backend=hardware_capability.backend, nvenc_tune=nvenc_tune,
+            hardware_native_mode=selected_native_mode,
+            hardware_native_value=selected_native_value,
+        )
     else:
         args = _video_encode_args(tools, original_clip, converted_clip, clip_probe,
                                   effective, preset, x265_preset="ultrafast")
@@ -513,6 +646,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
         segment_start=start,
         segment_end=start + length,
         frames=frames,
+        **selection_fields,
     )
     return [item], warnings, hardware_info
 

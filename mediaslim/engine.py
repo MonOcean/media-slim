@@ -11,24 +11,25 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from typing import Any, Callable, Sequence
 
-from . import exiftool, hardware, mediaprobe
+from . import exiftool, hardware, mediaprobe, video_quality
 from .core import path_policy
 from .core.metadata_compare import (
     compare_images, compare_videos, find_fields_unsupported_by_webp,
 )
 from .core.models import (
-    AudioStreamInfo, BitrateSource, CleanupMode, ErrorCodes, FileState, ImageQualitySignals,
-    MediaMode, MetadataComparisonResult, SpaceEstimateItem, VideoProbe,
+    AudioStreamInfo, BitrateSource, CleanupMode, ErrorCodes, FileState,
+    ImageQualitySignals, MediaMode, MetadataComparisonResult, SpaceEstimateItem, VideoProbe,
 )
 from .core.quality import (
     DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, PRESET_BASELINES, SpaceEstimator,
-    compute_effective_image, compute_effective_video, evaluate_image, evaluate_video,
-    is_lossless_preset, low_gain_threshold,
+    VIDEO_ADAPTIVE_PRESETS, compute_effective_image, compute_effective_video,
+    evaluate_image, evaluate_video, is_lossless_preset, low_gain_threshold,
     meets_low_gain_threshold, preset_baseline, resolve_x265_preset, video_lossless_skip_reason,
 )
 from .core.state_machine import determine_terminal
@@ -53,6 +54,10 @@ LOW_GAIN_EARLY_STOP_MIN_SECONDS = 30.0
 LOW_GAIN_EARLY_STOP_MARGIN = 0.05
 ALLOWED_SUBTITLE = {"mov_text"}
 SKIPPED_GROUP_ITEM_LIMIT = 100
+#: 预检阶段视频源质量自适应试编码的进程内并发上限（避免多文件预检同时跑过多
+#: x265/VMAF 预览；硬件编码另有硬件编码锁串行，默认视频并发为 1）。
+VIDEO_PREVIEW_CONCURRENCY = 2
+_VIDEO_PREVIEW_SEMAPHORE = threading.Semaphore(VIDEO_PREVIEW_CONCURRENCY)
 
 SKIP_REASON_LABELS = {
     # Scanner-level skips
@@ -241,9 +246,17 @@ def _cancel_item(store: JobStore, item: dict) -> None:
                       encode_progress=0)
 
 
+def _load_effective_params(item: dict) -> dict:
+    try:
+        data = json.loads(item.get("effective_params_json") or "{}")
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def _load_effective(item: dict) -> int:
     try:
-        return int(json.loads(item.get("effective_params_json") or "{}").get("effective"))
+        return int(_load_effective_params(item).get("effective"))
     except Exception:
         return 0
 
@@ -258,6 +271,211 @@ def _job_x265_preset(job: dict) -> str:
     if raw:
         return str(raw)
     return resolve_x265_preset(job.get("preset"), None)
+
+
+def _make_video_fallback_decision(
+    target_mode: str,
+    backend: str,
+    reason_code: str,
+    message: str,
+    *,
+    min_saving_ratio: float = 0.0,
+    cancelled: bool = False,
+    x265_preset: str = "",
+    nvenc_tune: str | None = None,
+) -> video_quality.VideoTargetDecision:
+    return video_quality.VideoTargetDecision(
+        backend=backend or "",
+        target_mode=target_mode,
+        x265_preset=x265_preset,
+        nvenc_tune=nvenc_tune,
+        fallback=True,
+        fallback_reason=reason_code,
+        failed_reason=message,
+        reason=message,
+        cancelled=cancelled,
+        min_saving_ratio=min_saving_ratio,
+        estimate_note=video_quality.ESTIMATE_NOTE,
+    )
+
+
+def _video_selection_params(
+    decision: video_quality.VideoTargetDecision, *, target_mode: str
+) -> dict[str, Any]:
+    """把视频源质量自适应决策展开为 EffectiveQuality 可持久化字段。"""
+    metrics = decision.metrics
+    selected = decision.selected
+    metric = str(decision.used_metric or "").strip().lower()
+    return {
+        "video_target_mode": decision.target_mode or target_mode or None,
+        "video_backend": decision.backend or None,
+        "video_native_mode": decision.mode or None,
+        "video_native_value": decision.value,
+        "video_canonical_crf": decision.canonical_crf,
+        "video_x265_preset": decision.x265_preset or None,
+        "video_nvenc_tune": decision.nvenc_tune,
+        "video_metric": metric if metric and metric != video_quality.METRIC_NONE else None,
+        "video_metric_mean": float(metrics.mean) if metrics is not None else None,
+        "video_metric_min_window": float(metrics.min_window) if metrics is not None else None,
+        "video_metric_frames": int(metrics.frames) if metrics is not None else None,
+        "video_mean_threshold": decision.mean_threshold,
+        "video_min_window_threshold": decision.min_window_threshold,
+        "video_predicted_output_bytes": (
+            decision.predicted_output_bytes if selected else None
+        ),
+        "video_predicted_saving_ratio": (
+            decision.predicted_saving_ratio if selected else None
+        ),
+        "video_estimate_is_estimate": decision.estimate_is_estimate if selected else None,
+        "video_estimate_note": decision.estimate_note if selected else None,
+        "video_selection_fallback": bool(decision.fallback),
+        "video_selection_fallback_reason": decision.fallback_reason or None,
+        "video_selection_cancelled": bool(decision.cancelled),
+        "video_selection_skipped": bool(decision.skipped),
+        "video_selection_skip_reason": decision.skip_reason or None,
+        "video_selection_reason": decision.reason or decision.failed_reason or None,
+        "video_selection_seconds": float(decision.elapsed_seconds or 0.0),
+    }
+
+
+def _run_video_quality_selection(
+    tools: ToolSet,
+    job: dict,
+    item: dict,
+    probe: VideoProbe,
+    hardware_capability: hardware.HardwareCapability | None = None,
+) -> video_quality.VideoTargetDecision:
+    """预检阶段调用视频源质量自适应选择器；任何失败/异常都转为可回退决策。"""
+    preset = str(job.get("preset") or "").strip().lower()
+    min_saving = _job_min_saving_ratio(job, MediaMode.VIDEO)
+    backend = video_quality.BACKEND_X265
+    x265_preset = ""
+    nvenc_tune: str | None = None
+    hwaccel: str | None = None
+    if str(job.get("video_encoder") or "software") == "hardware":
+        capability = hardware_capability or hardware.detect_hardware(tools)
+        if not capability.available or not capability.backend:
+            return _make_video_fallback_decision(
+                preset, capability.backend or "", "hardware_unavailable",
+                f"硬件加速不可用：{capability.reason or '未检测到受支持硬件'}",
+                min_saving_ratio=min_saving,
+            )
+        if (not capability.conversion_ready or not capability.encode_ready
+                or not capability.hwaccel):
+            return _make_video_fallback_decision(
+                preset, capability.backend, "hardware_not_ready",
+                "硬件编解码转换后端尚未启用，无法执行硬件预览试编码",
+                min_saving_ratio=min_saving,
+            )
+        backend = capability.backend
+        hwaccel = capability.hwaccel
+        if backend == video_quality.BACKEND_NVENC:
+            try:
+                nvenc_tune = hardware.nvenc_tune(tools)
+            except Exception:
+                nvenc_tune = "uhq"
+    else:
+        x265_preset = _job_x265_preset(job)
+
+    try:
+        with _VIDEO_PREVIEW_SEMAPHORE:
+            return video_quality.select_video_target(
+                tools,
+                item["original_path"],
+                probe,
+                target_mode=preset,
+                backend=backend,
+                x265_preset=x265_preset if backend == video_quality.BACKEND_X265 else None,
+                nvenc_tune=nvenc_tune,
+                hwaccel=hwaccel,
+                min_saving_ratio=min_saving,
+                cancel_check=None,
+                allow_fallback=True,
+                source_size_bytes=int(item["source_size"]),
+            )
+    except video_quality.VideoQualityCancelled as exc:
+        return _make_video_fallback_decision(
+            preset, backend, "cancelled", str(exc), min_saving_ratio=min_saving,
+            cancelled=True, x265_preset=x265_preset, nvenc_tune=nvenc_tune,
+        )
+    except Exception as exc:
+        return _make_video_fallback_decision(
+            preset, backend, "selector_error",
+            f"视频源质量自适应选择异常：{type(exc).__name__}: {exc}",
+            min_saving_ratio=min_saving, x265_preset=x265_preset, nvenc_tune=nvenc_tune,
+        )
+
+
+def _video_low_gain_message(
+    decision: video_quality.VideoTargetDecision, min_saving: float
+) -> str:
+    saving = decision.predicted_saving_ratio
+    saving_text = f"{saving * 100:.1f}%" if saving is not None else "未知"
+    details: list[str] = []
+    if decision.metrics is not None:
+        details.append(
+            f"{str(decision.used_metric).upper()} 均值 {decision.metrics.mean:.3f} / "
+            f"1s 窗最低 {decision.metrics.min_window:.3f}"
+        )
+    if decision.selected and decision.mode and decision.value is not None:
+        details.append(
+            f"选中 {decision.backend} {decision.mode}={decision.value}"
+            f"（canonical_crf={decision.canonical_crf}）"
+        )
+    middle = ("；" + "；".join(details)) if details else ""
+    return (
+        f"视频源质量自适应预估节省 {saving_text}（估算值，可能有误差）"
+        f"低于门槛 {min_saving * 100:g}%{middle}；预检跳过并保留源文件"
+    )
+
+
+def _has_video_selection(params: dict) -> bool:
+    return (
+        params.get("video_target_mode") is not None
+        or params.get("video_selection_reason") is not None
+        or params.get("video_selection_fallback") is not None
+    )
+
+
+def _collect_video_quality_selections(items: Sequence[dict]) -> list[dict]:
+    """把各文件 effective_params 中的视频源质量自适应结果汇总到预检报告。"""
+    selections: list[dict] = []
+    for item in items:
+        params = _load_effective_params(item)
+        if not _has_video_selection(params):
+            continue
+        selections.append({
+            "item_id": item["id"],
+            "relative_path": item["relative_path"],
+            "state": item["state"],
+            "error_code": item.get("error_code"),
+            "error_message": item.get("error_message") or "",
+            "target_mode": params.get("video_target_mode"),
+            "backend": params.get("video_backend"),
+            "mode": params.get("video_native_mode"),
+            "value": params.get("video_native_value"),
+            "canonical_crf": params.get("video_canonical_crf"),
+            "x265_preset": params.get("video_x265_preset"),
+            "nvenc_tune": params.get("video_nvenc_tune"),
+            "metric": params.get("video_metric"),
+            "mean": params.get("video_metric_mean"),
+            "min_window": params.get("video_metric_min_window"),
+            "frames": params.get("video_metric_frames"),
+            "mean_threshold": params.get("video_mean_threshold"),
+            "min_window_threshold": params.get("video_min_window_threshold"),
+            "predicted_output_bytes": params.get("video_predicted_output_bytes"),
+            "predicted_saving_ratio": params.get("video_predicted_saving_ratio"),
+            "estimate_is_estimate": params.get("video_estimate_is_estimate"),
+            "estimate_note": params.get("video_estimate_note"),
+            "fallback": bool(params.get("video_selection_fallback")),
+            "fallback_reason": params.get("video_selection_fallback_reason"),
+            "cancelled": bool(params.get("video_selection_cancelled")),
+            "skipped": bool(params.get("video_selection_skipped")),
+            "skip_reason": params.get("video_selection_skip_reason"),
+            "reason": params.get("video_selection_reason"),
+            "elapsed_seconds": params.get("video_selection_seconds"),
+        })
+    return selections
 
 
 def video_encode_progress_percent(fields: dict, duration_seconds: float | None) -> float | None:
@@ -434,7 +652,8 @@ def _video_metadata_unsupported_reason(probe: VideoProbe) -> str | None:
 
 
 def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
-                  exif_pool: exiftool.ExifToolPool | None = None) -> bool:
+                  exif_pool: exiftool.ExifToolPool | None = None,
+                  hardware_capability: hardware.HardwareCapability | None = None) -> bool:
     """Fill source quality + effective params. Return True when the item stays a candidate."""
     mode = job["mode"]
     # F0 conflict: target and same-name backup already exist. Never overwrite.
@@ -448,6 +667,7 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
         _skip_item(store, item, ErrorCodes.TARGET_EXISTS, "目标输出文件已存在；不覆盖、不自动加序号，保留源文件")
         return False
     estimate_context: dict[str, Any] | None = None
+    video_skip_message: str | None = None
     try:
         if mode == "image":
             info = mediaprobe.probe_image_info(item["original_path"])
@@ -500,7 +720,11 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                 return False
             signals = mediaprobe.video_quality_signals(probe)
             assessment = evaluate_video(signals)
-            effective = compute_effective_video(int(job["baseline"]), assessment.tier, bool(job["adaptive"]))
+            preset_key = str(job.get("preset") or "").strip().lower()
+            adaptive_on = bool(job["adaptive"])
+            effective = compute_effective_video(
+                int(job["baseline"]), assessment.tier, adaptive_on
+            )
             if is_lossless_preset(job["preset"]):
                 v = probe.primary_video
                 assert v is not None
@@ -527,6 +751,38 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                 if hardware_skip:
                     _skip_item(store, item, hardware_skip[0], hardware_skip[1])
                     return False
+            if adaptive_on and preset_key in VIDEO_ADAPTIVE_PRESETS:
+                decision = _run_video_quality_selection(
+                    tools, job, item, probe, hardware_capability
+                )
+                selection_params = _video_selection_params(
+                    decision, target_mode=preset_key
+                )
+                if decision.fallback:
+                    fallback_code = decision.fallback_reason or "preview_failed"
+                    fallback_text = (
+                        decision.failed_reason or decision.reason or "未知原因"
+                    )
+                    effective = dataclasses.replace(
+                        effective,
+                        reason=(
+                            f"源质量自适应试编码回退（{fallback_code}）：{fallback_text}；"
+                            f"使用基线 CRF {int(job['baseline'])}"
+                        ),
+                        **selection_params,
+                    )
+                else:
+                    selected_crf = int(decision.canonical_crf)
+                    effective = dataclasses.replace(
+                        effective,
+                        effective=selected_crf,
+                        reason=f"源质量自适应试编码：{decision.reason}",
+                        **selection_params,
+                    )
+                    if decision.skipped and decision.skip_reason == ErrorCodes.LOW_GAIN:
+                        video_skip_message = _video_low_gain_message(
+                            decision, _job_min_saving_ratio(job, MediaMode.VIDEO)
+                        )
             v = probe.primary_video
             source_size = int(item["source_size"])
             duration = probe.duration_seconds if probe.duration_seconds > 0 else None
@@ -579,6 +835,9 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
     if extra:
         updates["extra_json"] = _j(extra)
     store.update_item(item["id"], **updates)
+    if video_skip_message is not None:
+        _skip_item(store, item, ErrorCodes.LOW_GAIN, video_skip_message)
+        return False
     return True
 
 
@@ -752,6 +1011,31 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
     # Extreme folders can contain thousands of files with incompatible metadata;
     # cap the detail list and expose aggregated field counts instead.
     metadata_unsupported_items = metadata_unsupported_all[:20]
+    video_quality_selections = _collect_video_quality_selections(items)
+    selected_video = [
+        s for s in video_quality_selections if not s["fallback"] and not s["skipped"]
+    ]
+    skipped_video = [s for s in video_quality_selections if s["skipped"]]
+    fallback_video = [s for s in video_quality_selections if s["fallback"]]
+    if selected_video:
+        warnings.append(
+            f"视频源质量自适应：{len(selected_video)} 个文件已用抽段试编码选择目标参数；"
+            "预估体积与节省率为估算值，可能有误差。"
+        )
+    if skipped_video:
+        warnings.append(
+            f"视频源质量自适应：{len(skipped_video)} 个文件预估节省低于门槛"
+            "（估算值，可能有误差），预检阶段已跳过并保留源文件。"
+        )
+    for entry in fallback_video[:5]:
+        warnings.append(
+            f"视频源质量自适应试编码回退：{entry['relative_path']}"
+            f"（{entry['fallback_reason'] or 'preview_failed'}）；使用基线参数。"
+        )
+    if len(fallback_video) > 5:
+        warnings.append(
+            f"另有 {len(fallback_video) - 5} 个视频源质量自适应试编码回退，均已使用基线参数。"
+        )
     cleanup_description = path_policy.cleanup_mode_description(cleanup_enum(job["cleanup"]))
     if trash_root:
         cleanup_description += f" 当前回收站目录：{trash_root}"
@@ -766,6 +1050,10 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         "metadata_unsupported_field_counts": dict(
             sorted(metadata_unsupported_field_counts.items(), key=lambda kv: (-kv[1], kv[0]))
         ),
+        "video_quality_selections": video_quality_selections,
+        "video_quality_selection_count": len(video_quality_selections),
+        "video_quality_fallback_count": len(fallback_video),
+        "video_quality_skipped_count": len(skipped_video),
         "allow_metadata_loss": bool(job.get("allow_metadata_loss")),
         "skipped_count": sum(1 for i in items if i["state"] == FileState.SKIPPED.value),
         "skipped_by_reason": skipped_by_reason,
@@ -847,6 +1135,7 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
         except Exception:
             pass
 
+    hw_capability: hardware.HardwareCapability | None = None
     try:
         emit("scan", 0, 0, 0.0, root, "开始扫描目录")
         scan = scan_tree(
@@ -865,6 +1154,9 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
         total_candidates = len(candidates)
         emit("analyze", 0, total_candidates, 20.0 if total_candidates else 90.0, "",
              "开始预检分析")
+        if mode == "video" and video_encoder == hardware.VIDEO_ENCODER_HARDWARE:
+            # 预检分析阶段源质量自适应试编码与最终转换共用同一硬件能力判定结果。
+            hw_capability = hardware.detect_hardware(tools)
         if candidates:
             exif_pool = (
                 exiftool.ExifToolPool(tools)
@@ -874,7 +1166,10 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
             try:
                 def analyze_one(it):
                     try:
-                        _analyze_item(store, fs, tools, job, it, exif_pool)
+                        _analyze_item(
+                            store, fs, tools, job, it, exif_pool,
+                            hardware_capability=hw_capability,
+                        )
                     except Exception as exc:
                         _fail_item(store, it, ErrorCodes.SOURCE_UNREADABLE, f"分析失败：{exc}")
                 with ThreadPoolExecutor(max_workers=analyze_workers) as pool:
@@ -910,9 +1205,9 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
         probe_result = probe_root(fs, root)
         if not probe_result.succeeded:
             reasons.append(probe_result.message)
-        hw_capability = None
         if mode == "video" and video_encoder == hardware.VIDEO_ENCODER_HARDWARE:
-            hw_capability = hardware.detect_hardware(tools)
+            if hw_capability is None:
+                hw_capability = hardware.detect_hardware(tools)
             if not hw_capability.available:
                 reasons.append(f"硬件加速不可用：{hw_capability.reason}")
             elif not hw_capability.conversion_ready:
@@ -1477,11 +1772,44 @@ def _stream_name_metadata_args(probe: VideoProbe) -> list[str]:
     return args
 
 
+def _resolve_hardware_quality_value(
+    backend: str,
+    effective: int,
+    native_mode: str | None,
+    native_value: int | None,
+) -> int:
+    """解析硬件编码质量参数：显式原生值优先，否则按旧映射从有效 CRF 推导。"""
+    if backend == "nvenc":
+        expected_mode, low, high = "cq", 1, 51
+    elif backend == "videotoolbox":
+        expected_mode, low, high = "q:v", 1, 100
+    else:
+        raise ValueError(f"不支持的硬件编码后端：{backend}")
+    if native_value is None:
+        return int(hardware.hardware_quality_params(backend, effective)["value"])
+    mode = str(native_mode or expected_mode).strip().lower()
+    if mode != expected_mode:
+        raise ValueError(
+            f"硬件编码 {backend} 需要原生模式 {expected_mode}，收到 {native_mode!r}"
+        )
+    if isinstance(native_value, bool):
+        raise ValueError("硬件编码原生质量参数必须是整数")
+    try:
+        value = int(native_value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("硬件编码原生质量参数必须是整数") from exc
+    if not low <= value <= high:
+        raise ValueError(f"硬件编码原生质量参数超出范围：{value}")
+    return value
+
+
 def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe,
                        effective: int, preset: str, *, x265_preset: str | None = None,
                        progress: bool = False, hardware_decode: str | None = None,
                        hardware_backend: str | None = None,
-                       nvenc_tune: str | None = None) -> list[str]:
+                       nvenc_tune: str | None = None,
+                       hardware_native_mode: str | None = None,
+                       hardware_native_value: int | None = None) -> list[str]:
     v = probe.primary_video
     if not v:
         raise ValueError("视频没有视频流")
@@ -1496,14 +1824,16 @@ def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe
     args += ["-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0"]
     args += _stream_name_metadata_args(probe)
     if hardware_backend:
-        quality = hardware.hardware_quality_params(hardware_backend, effective)
+        quality_value = _resolve_hardware_quality_value(
+            hardware_backend, effective, hardware_native_mode, hardware_native_value
+        )
         if hardware_backend == "nvenc":
             args += ["-c:v", "hevc_nvenc", "-profile:v", "main", "-preset", "p7",
                      "-tune", nvenc_tune or "uhq", "-rc", "vbr",
-                     "-cq", str(quality["value"]), "-b:v", "0", "-pix_fmt", "yuv420p"]
+                     "-cq", str(quality_value), "-b:v", "0", "-pix_fmt", "yuv420p"]
         elif hardware_backend == "videotoolbox":
             args += ["-c:v", "hevc_videotoolbox", "-profile:v", "main",
-                     "-q:v", str(quality["value"]), "-b:v", "0",
+                     "-q:v", str(quality_value), "-b:v", "0",
                      "-allow_sw", "0", "-realtime", "0", "-prio_speed", "0",
                      "-pix_fmt", "yuv420p"]
         else:
@@ -1554,7 +1884,24 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
     final = item["final_output_path"]
     backup = item.get("backup_path")
     source_size = int(item["source_size"])
+    effective_params = _load_effective_params(item)
     effective = _load_effective(item)
+    # v10：预检试编码选中的硬件原生参数直接沿用，避免二次映射偏差；旧任务或
+    # 自定义/低质量/自适应关闭/回退路径没有原生字段时继续使用映射。
+    hardware_native_mode: str | None = None
+    hardware_native_value: int | None = None
+    if hardware_backend:
+        selected_backend = effective_params.get("video_backend")
+        if selected_backend in (None, "", hardware_backend):
+            raw_value = effective_params.get("video_native_value")
+            if raw_value is not None and not isinstance(raw_value, bool):
+                try:
+                    hardware_native_value = int(raw_value)
+                except (TypeError, ValueError):
+                    hardware_native_value = None
+                if hardware_native_value is not None:
+                    raw_mode = effective_params.get("video_native_mode")
+                    hardware_native_mode = str(raw_mode) if raw_mode else None
     if source_digest is not None:
         item["source_digest"] = source_digest
     if source_probe is None:
@@ -1572,7 +1919,9 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
                               x265_preset=_job_x265_preset(job), progress=True,
                               hardware_decode=hardware_decode,
                               hardware_backend=hardware_backend,
-                              nvenc_tune=nvenc_tune_value)
+                              nvenc_tune=nvenc_tune_value,
+                              hardware_native_mode=hardware_native_mode,
+                              hardware_native_value=hardware_native_value)
     started_at = utcnow()
     cancel_check = _cancel_requested_checker(store, job["id"])
     min_saving = _job_min_saving_ratio(job, MediaMode.VIDEO)

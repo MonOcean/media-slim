@@ -14,7 +14,7 @@ from enum import Enum
 
 #: Value of ``QualityPolicy.Version``.  Kept here so model defaults do not need
 #: a circular import of ``quality.py``.
-QUALITY_POLICY_VERSION = "quality-policy-v9"
+QUALITY_POLICY_VERSION = "quality-policy-v10"
 
 
 class _StrEnum(str, Enum):
@@ -358,6 +358,32 @@ class EffectiveQuality:
     source_detail_p75: float | None = None
     reason: str = ""
     policy_version: str = QUALITY_POLICY_VERSION
+    # v10 视频源质量自适应试编码选择结果。旧任务 JSON 缺少这些字段，读取时
+    # 按 None 兼容；非自适应路径（adaptive off / low_quality / custom）保持 None。
+    video_target_mode: str | None = None
+    video_backend: str | None = None
+    video_native_mode: str | None = None
+    video_native_value: int | None = None
+    video_canonical_crf: int | None = None
+    video_x265_preset: str | None = None
+    video_nvenc_tune: str | None = None
+    video_metric: str | None = None
+    video_metric_mean: float | None = None
+    video_metric_min_window: float | None = None
+    video_metric_frames: int | None = None
+    video_mean_threshold: float | None = None
+    video_min_window_threshold: float | None = None
+    video_predicted_output_bytes: int | None = None
+    video_predicted_saving_ratio: float | None = None
+    video_estimate_is_estimate: bool | None = None
+    video_estimate_note: str | None = None
+    video_selection_fallback: bool | None = None
+    video_selection_fallback_reason: str | None = None
+    video_selection_cancelled: bool | None = None
+    video_selection_skipped: bool | None = None
+    video_selection_skip_reason: str | None = None
+    video_selection_reason: str | None = None
+    video_selection_seconds: float | None = None
 
 
 @dataclass

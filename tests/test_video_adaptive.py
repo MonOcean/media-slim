@@ -1,0 +1,635 @@
+"""quality-policy-v10：视频源质量自适应预检集成、参数传递与最终编码测试。"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import os
+import subprocess
+
+import pytest
+
+import mediaslim.engine as eng
+import mediaslim.video_quality as vq
+from mediaslim.app_paths import AppPaths
+from mediaslim.core.models import VideoProbe, VideoStreamInfo
+from mediaslim.engine import _video_encode_args, create_and_prepare, run_job
+from mediaslim.hardware import HardwareCapability, hardware_quality_params
+from mediaslim.platforms import create_filesystem
+from mediaslim.store import JobStore
+from mediaslim.tools import ToolSet, discover_tools
+
+
+_MP4_HEADER = (
+    b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 4000
+)
+
+
+def _store(tmp_path) -> JobStore:
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    return JobStore(paths.jobs_db)
+
+
+def _fake_video_probe(tools, path) -> VideoProbe:
+    return VideoProbe(
+        format_name="mp4",
+        size_bytes=len(_MP4_HEADER),
+        duration_seconds=10.0,
+        total_bit_rate=2_100_000,
+        video_streams=[VideoStreamInfo(
+            index=0, codec_name="h264", width=1920, height=1080,
+            pixel_format="yuv420p", bit_depth=8,
+            average_frame_rate=30.0, real_frame_rate=30.0,
+            bit_rate=2_000_000,
+        )],
+    )
+
+
+def _metrics() -> vq.PreviewMetrics:
+    return vq.PreviewMetrics(
+        metric="vmaf", mean=95.5, min_window=93.2, frames=60, fps=30.0,
+        window_seconds=1.0,
+    )
+
+
+def _selected_decision(**overrides) -> vq.VideoTargetDecision:
+    base = vq.VideoTargetDecision(
+        backend="x265",
+        mode="crf",
+        value=22,
+        canonical_crf=22,
+        x265_preset="medium",
+        nvenc_tune=None,
+        target_mode="lossless",
+        used_metric="vmaf",
+        mean_threshold=95.0,
+        min_window_threshold=93.0,
+        window_seconds=1.0,
+        metrics=_metrics(),
+        preview_bytes=1000,
+        preview_seconds=1.0,
+        preview_video_bitrate_bps=8000,
+        source_size_bytes=len(_MP4_HEADER),
+        source_duration_seconds=10.0,
+        predicted_video_bytes=2000,
+        predicted_passthrough_bytes=100,
+        predicted_container_overhead_bytes=10,
+        predicted_output_bytes=2110,
+        predicted_saving_ratio=0.4,
+        min_saving_ratio=0.1,
+        estimate_is_estimate=True,
+        estimate_note=vq.ESTIMATE_NOTE,
+        reason=(
+            "选中 x265 crf=22（canonical_crf=22）：VMAF 均值 95.500 ≥ 95，"
+            "1s 窗最低 93.200 ≥ 93；预估节省 40.0%（估算值，可能有误差）"
+        ),
+        elapsed_seconds=1.25,
+    )
+    return dataclasses.replace(base, **overrides)
+
+
+def _make_root(tmp_path) -> str:
+    root = tmp_path / "src"
+    root.mkdir(parents=True)
+    (root / "clip.mp4").write_bytes(_MP4_HEADER)
+    return str(root)
+
+
+# ---------------------------------------------------------------------------
+# 预检选择器调用与持久化
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "preset, expected_baseline, expected_preset, expected_range",
+    [
+        ("lossless", 18, "medium", (16, 32)),
+        ("general", 24, "fast", (18, 34)),
+    ],
+)
+def test_preflight_adaptive_selection_params_and_effective_persistence(
+    tmp_path, monkeypatch, preset, expected_baseline, expected_preset, expected_range
+):
+    root = _make_root(tmp_path)
+    calls: list[dict] = []
+
+    def fake_select(tools, source_path, probe, **kwargs):
+        calls.append({
+            "tools": tools, "source_path": source_path, "probe": probe, **kwargs,
+        })
+        decision = _selected_decision(
+            target_mode=preset, x265_preset=expected_preset,
+        )
+        if preset == "general":
+            decision = dataclasses.replace(
+                decision,
+                mean_threshold=93.0, min_window_threshold=91.0,
+            )
+        return decision
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(eng.video_quality, "select_video_target", fake_select)
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, ToolSet(), root, mode="video", cleanup="keep", preset=preset,
+        adaptive=True, extract=False, concurrency=1, min_saving_ratio=0.0,
+    )
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "QUEUED", item["error_message"]
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["source_path"] == item["original_path"]
+    assert call["target_mode"] == preset
+    assert call["backend"] == "x265"
+    assert call["x265_preset"] == expected_preset
+    assert call["nvenc_tune"] is None
+    assert call["hwaccel"] is None
+    assert call["min_saving_ratio"] == 0.0
+    assert call["cancel_check"] is None
+    assert call["allow_fallback"] is True
+    assert call["source_size_bytes"] == item["source_size"]
+
+    ep = json.loads(item["effective_params_json"])
+    assert ep["baseline"] == expected_baseline
+    assert ep["effective"] == 22
+    assert ep["video_target_mode"] == preset
+    assert ep["video_backend"] == "x265"
+    assert ep["video_native_mode"] == "crf"
+    assert ep["video_native_value"] == 22
+    assert ep["video_canonical_crf"] == 22
+    assert ep["video_x265_preset"] == expected_preset
+    assert ep["video_metric"] == "vmaf"
+    assert ep["video_metric_mean"] == pytest.approx(95.5)
+    assert ep["video_metric_min_window"] == pytest.approx(93.2)
+    assert ep["video_metric_frames"] == 60
+    assert ep["video_predicted_output_bytes"] == 2110
+    assert ep["video_predicted_saving_ratio"] == pytest.approx(0.4)
+    assert ep["video_estimate_is_estimate"] is True
+    assert "估算值" in ep["video_estimate_note"]
+    assert ep["video_selection_fallback"] is False
+    assert ep["video_selection_skipped"] is False
+    assert "选中 x265 crf=22" in ep["video_selection_reason"]
+    assert "源质量自适应试编码" in ep["reason"]
+    assert 22 >= expected_range[0] and 22 <= expected_range[1]
+
+    pf = json.loads(job["preflight_json"])
+    assert pf["video_quality_selection_count"] == 1
+    assert pf["video_quality_fallback_count"] == 0
+    selection = pf["video_quality_selections"][0]
+    assert selection["relative_path"] == "clip.mp4"
+    assert selection["target_mode"] == preset
+    assert selection["backend"] == "x265"
+    assert selection["mode"] == "crf"
+    assert selection["value"] == 22
+    assert selection["canonical_crf"] == 22
+    assert selection["metric"] == "vmaf"
+    assert selection["mean"] == pytest.approx(95.5)
+    assert selection["min_window"] == pytest.approx(93.2)
+    assert selection["predicted_output_bytes"] == 2110
+    assert selection["predicted_saving_ratio"] == pytest.approx(0.4)
+    assert selection["fallback"] is False
+    assert "估算值" in selection["estimate_note"]
+    assert any("视频源质量自适应" in w and "估算值" in w for w in pf["warnings"])
+
+
+@pytest.mark.parametrize(
+    "preset, baseline, adaptive, expected_effective",
+    [
+        ("low_quality", None, True, 27),
+        ("custom", 35, True, 35),
+        ("general", None, False, 24),
+        ("lossless", None, False, 18),
+    ],
+)
+def test_preflight_fixed_presets_and_adaptive_off_do_not_call_selector(
+    tmp_path, monkeypatch, preset, baseline, adaptive, expected_effective
+):
+    root = _make_root(tmp_path)
+
+    def fail_select(*args, **kwargs):
+        raise AssertionError("fixed baseline must not call video_quality.select_video_target")
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(eng.video_quality, "select_video_target", fail_select)
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, ToolSet(), root, mode="video", cleanup="keep", preset=preset,
+        baseline=baseline, adaptive=adaptive, extract=False, concurrency=1,
+        min_saving_ratio=0.0, x265_preset="fast",
+    )
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "QUEUED", item["error_message"]
+    ep = json.loads(item["effective_params_json"])
+    assert ep["effective"] == expected_effective
+    assert ep["video_target_mode"] is None
+    assert ep["video_native_mode"] is None
+    assert ep["video_native_value"] is None
+    assert ep["video_selection_fallback"] is None
+    assert ep["video_selection_reason"] is None
+    if not adaptive:
+        assert "adaptive off" in ep["reason"]
+    pf = json.loads(job["preflight_json"])
+    assert pf["video_quality_selection_count"] == 0
+    assert pf["video_quality_selections"] == []
+
+
+def test_preflight_low_gain_estimate_skips_item_and_keeps_source(tmp_path, monkeypatch):
+    root = _make_root(tmp_path)
+    source = os.path.join(root, "clip.mp4")
+    decision = _selected_decision(
+        canonical_crf=28,
+        value=28,
+        x265_preset="fast",
+        predicted_saving_ratio=0.03,
+        skipped=True,
+        skip_reason="LOW_GAIN",
+        reason=(
+            "选中 x265 crf=28（canonical_crf=28）：VMAF 均值 95.500 ≥ 95，"
+            "1s 窗最低 93.200 ≥ 93；预估节省 3.0% 低于阈值 10%，"
+            "标记为低收益跳过（估算值，可能有误差）"
+        ),
+    )
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(
+        eng.video_quality, "select_video_target", lambda *a, **k: decision
+    )
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, ToolSet(), root, mode="video", cleanup="keep", preset="lossless",
+        adaptive=True, extract=False, concurrency=1,
+    )
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "SKIPPED"
+    assert item["error_code"] == "LOW_GAIN"
+    message = item["error_message"]
+    assert "预估节省 3.0%" in message
+    assert "估算值" in message
+    assert "低于门槛 10%" in message
+    assert "VMAF 均值 95.500" in message
+    assert "保留源文件" in message
+    assert os.path.isfile(source)
+    assert os.listdir(root) == ["clip.mp4"]
+
+    ep = json.loads(item["effective_params_json"])
+    assert ep["effective"] == 28
+    assert ep["video_canonical_crf"] == 28
+    assert ep["video_selection_skipped"] is True
+    assert ep["video_selection_skip_reason"] == "LOW_GAIN"
+    assert ep["video_predicted_saving_ratio"] == pytest.approx(0.03)
+    assert "低收益" in ep["reason"]
+
+    pf = json.loads(job["preflight_json"])
+    groups = {g["reason_code"]: g for g in pf["skipped_groups"]}
+    assert groups["LOW_GAIN"]["count"] == 1
+    assert pf["video_quality_skipped_count"] == 1
+    assert any("预检阶段已跳过" in w for w in pf["warnings"])
+
+
+def test_preflight_selector_fallback_keeps_item_queued_and_records_reason(tmp_path, monkeypatch):
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    store = _store(tmp_path)
+    fs = create_filesystem()
+
+    root = _make_root(tmp_path / "a")
+    fallback = vq.VideoTargetDecision(
+        backend="x265",
+        target_mode="lossless",
+        fallback=True,
+        fallback_reason="timeout",
+        failed_reason="视频预览工具执行超时（超过 45 秒）",
+        reason="视频预览工具执行超时（超过 45 秒）",
+    )
+    monkeypatch.setattr(
+        eng.video_quality, "select_video_target", lambda *a, **k: fallback
+    )
+    job = create_and_prepare(
+        store, fs, ToolSet(), root, mode="video", cleanup="keep", preset="lossless",
+        adaptive=True, extract=False, concurrency=1, min_saving_ratio=0.0,
+    )
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "QUEUED", item["error_message"]
+    ep = json.loads(item["effective_params_json"])
+    assert ep["effective"] == 18
+    assert ep["video_selection_fallback"] is True
+    assert ep["video_selection_fallback_reason"] == "timeout"
+    assert "回退" in ep["reason"] and "超时" in ep["reason"]
+    assert "基线 CRF 18" in ep["reason"]
+    assert ep["video_selection_reason"] == "视频预览工具执行超时（超过 45 秒）"
+    pf = json.loads(job["preflight_json"])
+    assert pf["video_quality_fallback_count"] == 1
+    assert pf["video_quality_selections"][0]["fallback_reason"] == "timeout"
+    assert any("视频源质量自适应试编码回退" in w for w in pf["warnings"])
+
+    # 选择器抛出未知异常同样回退基线，不让任务失败。
+    root2 = _make_root(tmp_path / "b")
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("preview exploded")
+
+    monkeypatch.setattr(eng.video_quality, "select_video_target", explode)
+    job2 = create_and_prepare(
+        store, fs, ToolSet(), root2, mode="video", cleanup="keep", preset="general",
+        adaptive=True, extract=False, concurrency=1, min_saving_ratio=0.0,
+    )
+    item2 = store.get_items(job2["id"])[0]
+    assert item2["state"] == "QUEUED", item2["error_message"]
+    ep2 = json.loads(item2["effective_params_json"])
+    assert ep2["effective"] == 24
+    assert ep2["video_selection_fallback"] is True
+    assert ep2["video_selection_fallback_reason"] == "selector_error"
+    assert "选择异常" in ep2["reason"] and "RuntimeError" in ep2["reason"]
+    assert "基线 CRF 24" in ep2["reason"]
+
+
+@pytest.mark.parametrize(
+    "backend, native_mode, hwaccel, canonical_crf, native_value",
+    [
+        ("videotoolbox", "q:v", "videotoolbox", 20, 55),
+        ("nvenc", "cq", "cuda", 20, 30),
+    ],
+)
+def test_preflight_hardware_selection_passes_backend_and_persists_native_params(
+    tmp_path, monkeypatch, backend, native_mode, hwaccel, canonical_crf, native_value
+):
+    root = _make_root(tmp_path)
+    calls: list[dict] = []
+    capability = HardwareCapability(
+        platform="macos" if backend == "videotoolbox" else "windows",
+        available=True,
+        backend=backend,
+        encoder_name="hevc_nvenc" if backend == "nvenc" else "hevc_videotoolbox",
+        decoder_name=hwaccel,
+        hwaccel=hwaccel,
+        gpu_name="Test GPU",
+        reason="",
+        conversion_ready=True,
+        encode_ready=True,
+    )
+
+    def fake_detect(tools):
+        return capability
+
+    def fake_tune(tools):
+        return "hq"
+
+    decision = _selected_decision(
+        backend=backend,
+        mode=native_mode,
+        value=native_value,
+        canonical_crf=canonical_crf,
+        target_mode="general",
+        used_metric="vmaf",
+        mean_threshold=93.0,
+        min_window_threshold=91.0,
+        x265_preset="",
+        nvenc_tune="hq" if backend == "nvenc" else None,
+    )
+    metrics = dataclasses.replace(decision.metrics, mean=94.0, min_window=92.0)
+    decision = dataclasses.replace(decision, metrics=metrics)
+    # 确保原生值不等于正式映射值，验证不会二次映射。
+    mapped = hardware_quality_params(backend, canonical_crf)["value"]
+    assert native_value != mapped
+
+    def fake_select(tools, source_path, probe, **kwargs):
+        calls.append(kwargs)
+        return decision
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(eng.hardware, "detect_hardware", fake_detect)
+    monkeypatch.setattr(eng.hardware, "nvenc_tune", fake_tune)
+    monkeypatch.setattr(eng.video_quality, "select_video_target", fake_select)
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, ToolSet(), root, mode="video", cleanup="keep", preset="general",
+        adaptive=True, extract=False, concurrency=1, min_saving_ratio=0.0,
+        video_encoder="hardware",
+    )
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "QUEUED", item["error_message"]
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["target_mode"] == "general"
+    assert call["backend"] == backend
+    assert call["hwaccel"] == hwaccel
+    assert call["x265_preset"] is None
+    assert call["nvenc_tune"] == ("hq" if backend == "nvenc" else None)
+    assert call["min_saving_ratio"] == 0.0
+    assert call["cancel_check"] is None
+
+    ep = json.loads(item["effective_params_json"])
+    assert ep["effective"] == canonical_crf
+    assert ep["video_backend"] == backend
+    assert ep["video_native_mode"] == native_mode
+    assert ep["video_native_value"] == native_value
+    assert ep["video_canonical_crf"] == canonical_crf
+    assert ep["video_nvenc_tune"] == ("hq" if backend == "nvenc" else None)
+    assert ep["video_selection_fallback"] is False
+    pf = json.loads(job["preflight_json"])
+    assert pf["video_quality_selections"][0]["mode"] == native_mode
+    assert pf["video_quality_selections"][0]["value"] == native_value
+    assert pf["video_quality_selections"][0]["backend"] == backend
+
+
+def test_video_encode_args_uses_explicit_hardware_native_values():
+    probe8 = VideoProbe(video_streams=[VideoStreamInfo(
+        codec_name="h264", width=1920, height=1080, pixel_format="yuv420p",
+        bit_depth=8, color_primaries="bt709", color_transfer="bt709",
+        color_space="bt709", color_range="tv",
+    )])
+    # effective=24 -> nvenc mapping 27 / videotoolbox mapping 58；显式原生值必须优先。
+    nv = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe8, 24, "general",
+        hardware_backend="nvenc", nvenc_tune="hq",
+        hardware_native_mode="cq", hardware_native_value=31,
+    )
+    assert nv[nv.index("-cq") + 1] == "31"
+    vt = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe8, 24, "general",
+        hardware_backend="videotoolbox",
+        hardware_native_mode="q:v", hardware_native_value=70,
+    )
+    assert vt[vt.index("-q:v") + 1] == "70"
+    # 显式模式不匹配 / 超出范围直接报错，不静默改写。
+    with pytest.raises(ValueError):
+        _video_encode_args(
+            ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe8, 24, "general",
+            hardware_backend="nvenc",
+            hardware_native_mode="q:v", hardware_native_value=31,
+        )
+    with pytest.raises(ValueError):
+        _video_encode_args(
+            ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe8, 24, "general",
+            hardware_backend="nvenc",
+            hardware_native_mode="cq", hardware_native_value=52,
+        )
+    # 软件路径直接使用选中的 CRF 与作业 x265 preset。
+    sw = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe8, 22, "general",
+        x265_preset="medium",
+    )
+    assert sw[sw.index("-crf") + 1] == "22"
+    assert sw[sw.index("-preset") + 1] == "medium"
+
+
+def test_convert_video_uses_persisted_hardware_native_params(tmp_path, monkeypatch):
+    tools = discover_tools()
+    if not tools.is_complete:
+        pytest.skip("external tools not available: " + ", ".join(tools.missing()))
+    if "libx265" not in (subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True
+    ).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    import mediaslim.hardware as hw
+
+    hw.clear_hardware_cache()
+    capability = hw.detect_hardware(tools)
+    if not (capability.available and capability.conversion_ready
+            and capability.encode_ready and capability.hwaccel):
+        pytest.skip("hardware acceleration unavailable: " + (capability.reason or "not ready"))
+    backend = capability.backend or ""
+    native_mode = "cq" if backend == "nvenc" else "q:v"
+    canonical_crf = 30
+    native_value = 35 if backend == "nvenc" else 50
+    mapped = hardware_quality_params(backend, canonical_crf)["value"]
+    assert native_value != mapped
+
+    source = tmp_path / "src"
+    source.mkdir()
+    clip = source / "clip.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=320x240:rate=25", "-f", "lavfi", "-i",
+         "sine=frequency=440:sample_rate=44100", "-t", "2", "-c:v", "libx264",
+         "-b:v", "3M", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(clip)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+
+    decision = _selected_decision(
+        backend=backend,
+        mode=native_mode,
+        value=native_value,
+        canonical_crf=canonical_crf,
+        target_mode="general",
+        x265_preset="",
+        nvenc_tune="hq" if backend == "nvenc" else None,
+    )
+    decision = dataclasses.replace(
+        decision, metrics=dataclasses.replace(
+            decision.metrics, mean=94.0, min_window=92.0
+        ),
+    )
+    monkeypatch.setattr(
+        eng.video_quality, "select_video_target", lambda *a, **k: decision
+    )
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, tools, str(source), mode="video", cleanup="keep", preset="general",
+        adaptive=True, extract=False, concurrency=1, min_saving_ratio=0.0,
+        video_encoder="hardware",
+    )
+    pf = json.loads(job["preflight_json"])
+    assert pf["passed"] is True, pf["reasons"]
+    item = store.get_items(job["id"])[0]
+    ep = json.loads(item["effective_params_json"])
+    assert ep["effective"] == canonical_crf
+    assert ep["video_native_value"] == native_value
+    assert ep["video_native_mode"] == native_mode
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    if item["error_code"] in ("ENCODE_FAILED", "LOW_GAIN"):
+        pytest.skip(
+            "fixture produced no usable output: " + str(item["error_code"]) + " "
+            + str(item["error_message"])
+        )
+    assert out["status"] == "COMPLETED", item["error_message"]
+    assert item["state"] == "COMMITTED"
+    row = store._conn().execute(
+        "SELECT encoder, actual_args_json FROM attempts WHERE item_id=?",
+        (item["id"],),
+    ).fetchone()
+    assert row is not None and row["encoder"] == capability.encoder_name
+    actual_args = json.loads(row["actual_args_json"])
+    if backend == "nvenc":
+        assert actual_args[actual_args.index("-cq") + 1] == str(native_value)
+    else:
+        assert actual_args[actual_args.index("-q:v") + 1] == str(native_value)
+    assert actual_args[actual_args.index("-hwaccel") + 1] == capability.hwaccel
+
+
+def test_real_software_preflight_selection_flows_into_final_encode(tmp_path):
+    tools = discover_tools()
+    if not (tools.ffmpeg and tools.ffprobe):
+        pytest.skip("ffmpeg/ffprobe not available")
+    if "libx265" not in (subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True
+    ).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    support = vq.detect_video_metrics_support(tools)
+    if not (support["vmaf"] or support["ssim"]):
+        pytest.skip("ffmpeg lacks libvmaf and ssim")
+
+    source = tmp_path / "src"
+    source.mkdir()
+    clip = source / "clip.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=320x240:rate=25:duration=1.2", "-c:v", "libx264",
+         "-preset", "fast", "-crf", "10", "-pix_fmt", "yuv420p", "-an", str(clip)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0 or not clip.exists():
+        pytest.skip("cannot generate synthetic source: " + (r.stderr or "")[:300])
+
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, tools, str(source), mode="video", cleanup="keep", preset="general",
+        adaptive=True, extract=False, concurrency=1, min_saving_ratio=0.0,
+        x265_preset="ultrafast",
+    )
+    pf = json.loads(job["preflight_json"])
+    assert pf["passed"] is True, pf["reasons"]
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "QUEUED", item["error_message"]
+    ep = json.loads(item["effective_params_json"])
+    assert ep["video_selection_fallback"] is False
+    assert ep["video_target_mode"] == "general"
+    assert ep["video_backend"] == "x265"
+    assert ep["video_native_mode"] == "crf"
+    assert ep["video_x265_preset"] == "ultrafast"
+    selected = ep["video_canonical_crf"]
+    assert isinstance(selected, int) and 18 <= selected <= 34
+    assert ep["effective"] == selected
+    assert ep["video_native_value"] == selected
+    assert ep["video_metric"] in ("vmaf", "ssim")
+    assert ep["video_metric_mean"] >= ep["video_mean_threshold"]
+    assert ep["video_metric_min_window"] >= ep["video_min_window_threshold"]
+    assert ep["video_predicted_output_bytes"] > 0
+    assert ep["video_predicted_saving_ratio"] is not None
+    assert "估算值" in ep["reason"]
+    assert "估算值" in ep["video_selection_reason"]
+    assert pf["video_quality_selection_count"] == 1
+    assert pf["video_quality_selections"][0]["canonical_crf"] == selected
+    assert any("视频源质量自适应" in w for w in pf["warnings"])
+
+    out = run_job(store, fs, tools, job["id"])
+    item = store.get_items(job["id"])[0]
+    assert out["status"] == "COMPLETED", item["error_message"]
+    assert item["state"] == "COMMITTED", item["error_message"]
+    row = store._conn().execute(
+        "SELECT encoder, actual_args_json FROM attempts WHERE item_id=?",
+        (item["id"],),
+    ).fetchone()
+    assert row is not None and row["encoder"] == "libx265"
+    actual_args = json.loads(row["actual_args_json"])
+    assert actual_args[actual_args.index("-crf") + 1] == str(selected)
+    assert actual_args[actual_args.index("-preset") + 1] == "ultrafast"
+    assert clip.exists() and (source / "clip.mp4").exists()

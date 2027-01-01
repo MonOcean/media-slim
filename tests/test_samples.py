@@ -194,3 +194,219 @@ def test_video_sample_uses_hardware_encoder_when_available(tmp_path):
     assert result.hardware_gpu == cap.gpu_name
     assert result.items and result.items[0].output_size > 0
     assert not any("改用软件 x265 预览" in w for w in result.warnings)
+
+
+def _make_sample_video(tools, root, name="clip.mp4"):
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+         "-t", "1", "-c:v", "libx264", "-b:v", "2M", "-pix_fmt", "yuv420p",
+         str(root / name)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0:
+        pytest.skip("fixture encode failed: " + r.stderr[:200])
+
+
+def _require_x265(tools):
+    if "libx265" not in (subprocess.run([tools.ffmpeg, "-hide_banner", "-encoders"],
+                                        capture_output=True, text=True).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+
+
+def _fake_sample_decision(**overrides):
+    import dataclasses
+    import mediaslim.video_quality as vq
+    base = vq.VideoTargetDecision(
+        backend="x265",
+        mode="crf",
+        value=30,
+        canonical_crf=30,
+        x265_preset="ultrafast",
+        target_mode="general",
+        used_metric="vmaf",
+        mean_threshold=93.0,
+        min_window_threshold=91.0,
+        metrics=vq.PreviewMetrics(
+            metric="vmaf", mean=94.0, min_window=92.0, frames=25, fps=25.0,
+        ),
+        predicted_output_bytes=1200,
+        predicted_saving_ratio=0.4,
+        min_saving_ratio=0.1,
+        estimate_is_estimate=True,
+        estimate_note=vq.ESTIMATE_NOTE,
+        reason=(
+            "选中 x265 crf=30（canonical_crf=30）：VMAF 均值 94.000 ≥ 93，"
+            "1s 窗最低 92.000 ≥ 91；预估节省 40.0%（估算值，可能有误差）"
+        ),
+    )
+    return dataclasses.replace(base, **overrides)
+
+
+def test_video_sample_adaptive_selection_persists_reason_and_metrics(tmp_path, monkeypatch):
+    import mediaslim.sample as sample_mod
+    tools = _tools_or_skip()
+    _require_x265(tools)
+    source = tmp_path / "src"; source.mkdir()
+    _make_sample_video(tools, source)
+    calls = []
+    decision = _fake_sample_decision()
+
+    def fake_select(tools_arg, source_path, probe, **kwargs):
+        calls.append({"tools": tools_arg, "source_path": source_path,
+                      "probe": probe, **kwargs})
+        return decision
+
+    monkeypatch.setattr(sample_mod.video_quality, "select_video_target", fake_select)
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    result = create_sample(paths, create_filesystem(), tools, str(source), "video",
+                           "general", None, True)
+    item = result.items[0]
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["source_path"].endswith("video-original.mp4")
+    assert call["target_mode"] == "general"
+    assert call["backend"] == "x265"
+    assert call["x265_preset"] == "ultrafast"
+    assert call["nvenc_tune"] is None and call["hwaccel"] is None
+    assert call["min_saving_ratio"] == pytest.approx(0.10)
+    assert call["cancel_check"] is None
+    assert call["allow_fallback"] is True
+    assert call["per_candidate_timeout"] == sample_mod.SAMPLE_VIDEO_PREVIEW_PER_CANDIDATE_TIMEOUT
+    assert call["total_budget"] == sample_mod.SAMPLE_VIDEO_PREVIEW_TOTAL_BUDGET
+    assert call["source_size_bytes"] == os.path.getsize(call["source_path"])
+
+    assert item.effective == 30
+    assert item.selection_target_mode == "general"
+    assert item.selection_backend == "x265"
+    assert item.selection_mode == "crf"
+    assert item.selection_value == 30
+    assert item.selection_canonical_crf == 30
+    assert item.selection_metric == "vmaf"
+    assert item.selection_metric_mean == pytest.approx(94.0)
+    assert item.selection_metric_min_window == pytest.approx(92.0)
+    assert item.selection_mean_threshold == pytest.approx(93.0)
+    assert item.selection_min_window_threshold == pytest.approx(91.0)
+    assert item.selection_predicted_output_bytes == 1200
+    assert item.selection_predicted_saving_ratio == pytest.approx(0.4)
+    assert "估算值" in item.selection_estimate_note
+    assert "选中 x265 crf=30" in item.selection_reason
+    assert item.selection_fallback is False
+    assert item.output_size > 0
+    loaded = load_sample(paths, result.id)
+    assert loaded.items[0].selection_reason == item.selection_reason
+    assert loaded.items[0].selection_metric == "vmaf"
+    assert loaded.items[0].selection_canonical_crf == 30
+
+
+@pytest.mark.parametrize(
+    "preset, baseline, adaptive, expected_effective",
+    [
+        ("low_quality", None, True, 27),
+        ("custom", 35, True, 35),
+        ("general", None, False, 24),
+    ],
+)
+def test_video_sample_fixed_presets_and_adaptive_off_keep_baseline(
+    tmp_path, monkeypatch, preset, baseline, adaptive, expected_effective
+):
+    import mediaslim.sample as sample_mod
+    tools = _tools_or_skip()
+    _require_x265(tools)
+    source = tmp_path / "src"; source.mkdir()
+    _make_sample_video(tools, source)
+
+    def fail_select(*args, **kwargs):
+        raise AssertionError("fixed baseline must not run sample preview selection")
+
+    monkeypatch.setattr(sample_mod.video_quality, "select_video_target", fail_select)
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    result = create_sample(paths, create_filesystem(), tools, str(source), "video",
+                           preset, baseline, adaptive)
+    item = result.items[0]
+    assert item.effective == expected_effective
+    assert item.output_size > 0
+    assert item.selection_reason == ""
+    assert item.selection_target_mode == ""
+    assert item.selection_mode == ""
+    assert item.selection_metric == ""
+    assert item.selection_fallback is False
+
+
+def test_video_sample_selector_fallback_keeps_baseline_and_warns(tmp_path, monkeypatch):
+    import mediaslim.sample as sample_mod
+    import mediaslim.video_quality as vq
+    tools = _tools_or_skip()
+    _require_x265(tools)
+    source = tmp_path / "src"; source.mkdir()
+    _make_sample_video(tools, source)
+    fallback = vq.VideoTargetDecision(
+        backend="x265",
+        target_mode="general",
+        fallback=True,
+        fallback_reason="timeout",
+        failed_reason="视频预览工具执行超时（超过 25 秒）",
+        reason="视频预览工具执行超时（超过 25 秒）",
+    )
+    monkeypatch.setattr(
+        sample_mod.video_quality, "select_video_target", lambda *a, **k: fallback
+    )
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    result = create_sample(paths, create_filesystem(), tools, str(source), "video",
+                           "general", None, True)
+    item = result.items[0]
+    assert item.effective == 24
+    assert item.selection_fallback is True
+    assert item.selection_fallback_reason == "timeout"
+    assert "回退" in item.selection_reason and "超时" in item.selection_reason
+    assert item.output_size > 0
+    assert any("试编码回退" in w and "超时" in w for w in result.warnings)
+
+
+def test_video_sample_hardware_selection_uses_hardware_backend_and_native_params(tmp_path, monkeypatch):
+    import mediaslim.sample as sample_mod
+    import mediaslim.hardware as hw
+    tools = _tools_or_skip()
+    _require_x265(tools)
+    hw.clear_hardware_cache()
+    cap = hw.detect_hardware(tools)
+    if not (cap.available and cap.conversion_ready and cap.encode_ready and cap.hwaccel):
+        pytest.skip("hardware acceleration unavailable: " + (cap.reason or "not ready"))
+    source = tmp_path / "src"; source.mkdir()
+    _make_sample_video(tools, source, "clip.mp4")
+    backend = cap.backend or ""
+    native_mode = "cq" if backend == "nvenc" else "q:v"
+    native_value = 35 if backend == "nvenc" else 50
+    calls = []
+    decision = _fake_sample_decision(
+        backend=backend,
+        mode=native_mode,
+        value=native_value,
+        canonical_crf=30,
+        x265_preset="",
+        nvenc_tune="hq" if backend == "nvenc" else None,
+    )
+
+    def fake_select(tools_arg, source_path, probe, **kwargs):
+        calls.append(kwargs)
+        return decision
+
+    monkeypatch.setattr(sample_mod.video_quality, "select_video_target", fake_select)
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    result = create_sample(paths, create_filesystem(), tools, str(source), "video",
+                           "general", None, True, video_encoder="hardware")
+    item = result.items[0]
+    assert result.video_encoder == "hardware"
+    assert result.hardware_backend == cap.backend
+    assert len(calls) == 1
+    assert calls[0]["backend"] == backend
+    assert calls[0]["hwaccel"] == cap.hwaccel
+    assert calls[0]["x265_preset"] is None
+    assert calls[0]["nvenc_tune"] == ("hq" if backend == "nvenc" else None)
+    assert item.effective == 30
+    assert item.selection_backend == backend
+    assert item.selection_mode == native_mode
+    assert item.selection_value == native_value
+    assert item.selection_fallback is False
+    assert item.output_size > 0
+    assert not any("改用软件 x265 预览" in w for w in result.warnings)

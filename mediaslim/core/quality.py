@@ -1,16 +1,18 @@
-"""Port of ``src/MediaSlim.Core/QualityPolicy.cs`` (quality-policy-v2).
+"""Port of ``src/MediaSlim.Core/QualityPolicy.cs`` (quality-policy-v10).
 
-Thresholds, precedence, strict less-than comparisons and the "adaptive may only
-raise quality" rule are reproduced exactly.  v2 adds the user-facing preset table
-(``lossless`` / ``general`` / ``low_quality`` / ``custom``) and the visual-lossless
-skip thresholds without changing the v1 tier rules.  The public API is snake_case,
-with PascalCase names exposed on :class:`QualityPolicy` for parity with the C# code.
+Thresholds, precedence, strict less-than comparisons and the image adaptive rules
+are reproduced exactly.  v2 added the user-facing preset table (``lossless`` /
+``general`` / ``low_quality`` / ``custom``); v10 removes the video tier CRF caps
+from effective params and moves lossless/general video source-quality adaptation
+to real preview encoding + VMAF/SSIM selection (``mediaslim/video_quality.py``).
+The public API is snake_case, with PascalCase names exposed on
+:class:`QualityPolicy` for parity with the C# code.
 """
 
 from __future__ import annotations
 
 import math
-from typing import Iterable
+from typing import Any, Iterable
 
 from .models import (
     BitrateSource,
@@ -27,7 +29,7 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v9"
+VERSION = "quality-policy-v10"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
@@ -94,8 +96,28 @@ LOW_MAX_BPPF = 0.06
 
 VERY_LOW_IMAGE_QUALITY_FLOOR = 93
 LOW_IMAGE_QUALITY_FLOOR = 90
+#: v10：历史档位 CRF 上限（<=v9 曾用于把自适应视频 CRF 压到 18/20）。
+#: 仅保留常量与策略快照字段以兼容旧报告/测试；v10 计算有效 CRF 时不再应用。
 VERY_LOW_VIDEO_CRF_CAP = 18
 LOW_VIDEO_CRF_CAP = 20
+
+#: v10 视频源质量自适应目标档位（与 ``mediaslim.video_quality.TARGET_PROFILES``
+#: 保持一致；这里定义纯数据常量，供策略快照与测试引用，避免 core 依赖外部工具层）。
+#: 值分别为 (VMAF 均值, VMAF 1s 窗最低) / (SSIM 均值, SSIM 1s 窗最低) 与候选 CRF 范围。
+VIDEO_ADAPTIVE_TARGET_PROFILES: dict[str, dict[str, Any]] = {
+    "lossless": {
+        "vmaf": (95.0, 93.0),
+        "ssim": (0.990, 0.985),
+        "crf_range": (16, 32),
+    },
+    "general": {
+        "vmaf": (93.0, 91.0),
+        "ssim": (0.985, 0.980),
+        "crf_range": (18, 34),
+    },
+}
+#: 目标模式（预设）中启用预览试编码选择的集合；low_quality / custom 固定基线。
+VIDEO_ADAPTIVE_PRESETS = frozenset(VIDEO_ADAPTIVE_TARGET_PROFILES)
 
 DEFAULT_MIN_SAVING_RATIO = 0.10
 IMAGE_LOW_GAIN_THRESHOLD = 0.10
@@ -595,17 +617,17 @@ def compute_effective_image(
 def compute_effective_video(
     baseline_crf: int, tier: SourceQualityTier, adaptive: bool
 ) -> EffectiveQuality:
+    """v10：有效视频 CRF 纯函数保持预设基线，不再按像素数/bppf 档位压低 CRF。
+
+    ``low_quality`` / ``custom`` 因此严格保持用户参数；``lossless`` / ``general``
+    开启源质量自适应时，具体的 CRF / 硬件原生参数由预检阶段针对当前源视频抽段
+    试编码 + VMAF/SSIM 选择（``video_quality.select_video_target``），试编码失败或
+    关闭自适应时回退到这里的基线。``tier`` 仅继续用于评估/记录与无损跳过判断。
+    """
     if baseline_crf < 0 or baseline_crf > 51:
         raise ValueError("baselineCrf")
     tier = _coerce_tier(tier)
-    if tier is SourceQualityTier.VERY_LOW:
-        cap: int | None = VERY_LOW_VIDEO_CRF_CAP
-    elif tier is SourceQualityTier.LOW:
-        cap = LOW_VIDEO_CRF_CAP
-    else:
-        cap = None
-
-    if not adaptive or cap is None:
+    if not adaptive:
         return EffectiveQuality(
             mode=MediaMode.VIDEO,
             baseline=baseline_crf,
@@ -614,24 +636,21 @@ def compute_effective_video(
             tier=tier,
             tier_bound=None,
             reason=(
-                f"normal tier: CRF stays at baseline {baseline_crf}"
-                if adaptive
-                else f"adaptive off: CRF stays at baseline {baseline_crf}; "
-                f"tier cap is not applied"
+                f"adaptive off: CRF stays at baseline {baseline_crf}; "
+                "video preview selection and tier cap are not applied"
             ),
         )
-
-    effective = max(0, min(baseline_crf, cap))
     return EffectiveQuality(
         mode=MediaMode.VIDEO,
         baseline=baseline_crf,
-        effective=effective,
+        effective=baseline_crf,
         adaptive_enabled=adaptive,
         tier=tier,
-        tier_bound=cap,
+        tier_bound=None,
         reason=(
-            f"baseline CRF {baseline_crf}, {tier_name(tier)} cap {cap} "
-            f"-> min = {effective} (lower CRF = higher quality)"
+            f"CRF stays at preset baseline {baseline_crf} ({tier_name(tier)} tier); "
+            "quality-policy-v10 removed video tier CRF caps; "
+            "lossless/general adaptive selection is performed by encoder preview in preflight"
         ),
     )
 
@@ -665,6 +684,21 @@ def meets_low_gain_threshold(
     ) >= low_gain_threshold(mode, min_saving_ratio)
 
 
+def _video_adaptive_snapshot_thresholds() -> dict[str, float]:
+    values: dict[str, float] = {}
+    for mode_name, profile in VIDEO_ADAPTIVE_TARGET_PROFILES.items():
+        vmaf_mean, vmaf_min = profile["vmaf"]
+        ssim_mean, ssim_min = profile["ssim"]
+        crf_low, crf_high = profile["crf_range"]
+        values[f"video.adaptive.{mode_name}.vmafMean"] = float(vmaf_mean)
+        values[f"video.adaptive.{mode_name}.vmafMinWindow"] = float(vmaf_min)
+        values[f"video.adaptive.{mode_name}.ssimMean"] = float(ssim_mean)
+        values[f"video.adaptive.{mode_name}.ssimMinWindow"] = float(ssim_min)
+        values[f"video.adaptive.{mode_name}.crfMin"] = float(crf_low)
+        values[f"video.adaptive.{mode_name}.crfMax"] = float(crf_high)
+    return values
+
+
 def create_snapshot() -> QualityPolicySnapshot:
     return QualityPolicySnapshot(
         version=VERSION,
@@ -682,11 +716,13 @@ def create_snapshot() -> QualityPolicySnapshot:
             "video.lowMaxBppf": LOW_MAX_BPPF,
             "video.lowGainMinSavingRatio": VIDEO_LOW_GAIN_THRESHOLD,
             "lossless.skipVideoBppf": LOSSLESS_SKIP_VIDEO_BPPF,
+            **_video_adaptive_snapshot_thresholds(),
         },
         image_floors={
             "very_low": VERY_LOW_IMAGE_QUALITY_FLOOR,
             "low": LOW_IMAGE_QUALITY_FLOOR,
         },
+        # 保留 v9 及更早快照字段结构；v10 不再应用视频档位 CRF 上限。
         video_caps={
             "very_low": VERY_LOW_VIDEO_CRF_CAP,
             "low": LOW_VIDEO_CRF_CAP,
@@ -702,7 +738,15 @@ def create_snapshot() -> QualityPolicySnapshot:
             "total bitrate is only an upper bound and can never prove tier=normal. "
             "Video x265 preset defaults to medium for lossless and fast for other presets; "
             "jobs may override it with any preset from veryslow to ultrafast. "
-            "Hardware video encoding uses provisional community-hardware-v1 quality mapping. "
+            "quality-policy-v10: video tier CRF caps (very_low 18 / low 20) are retained only "
+            "as historical snapshot constants and are not applied; low_quality and custom keep "
+            "their baseline CRF. Lossless/general with adaptive on select the highest CRF or "
+            "lowest hardware quality parameter that meets measured VMAF/SSIM thresholds via "
+            "preview encoding (lossless VMAF mean/min 95/93, SSIM 0.990/0.985, CRF 16-32; "
+            "general VMAF 93/91, SSIM 0.985/0.980, CRF 18-34), and fall back to the preset "
+            "baseline on preview/metric failure. Hardware preview and final encode use the same "
+            "backend and native parameters (NVENC cq / VideoToolbox q:v); community-hardware-v1 "
+            "mapping is retained for low_quality/custom/adaptive-off and legacy tasks. "
             "Lossless adaptive JPEG uses the conservative detail-p75 lookup table; "
             "estimated JPEG quality >= 90 is no longer skipped before encoding."
         ),
@@ -939,6 +983,8 @@ class QualityPolicy:
     LowImageQualityFloor = LOW_IMAGE_QUALITY_FLOOR
     VeryLowVideoCrfCap = VERY_LOW_VIDEO_CRF_CAP
     LowVideoCrfCap = LOW_VIDEO_CRF_CAP
+    VideoAdaptiveTargetProfiles = VIDEO_ADAPTIVE_TARGET_PROFILES
+    VideoAdaptivePresets = VIDEO_ADAPTIVE_PRESETS
     DefaultPreset = DEFAULT_PRESET
     Presets = PRESET_BASELINES
     LosslessImageQuality = LOSSLESS_IMAGE_QUALITY
@@ -1050,6 +1096,8 @@ __all__ = [
     "LOW_IMAGE_QUALITY_FLOOR",
     "VERY_LOW_VIDEO_CRF_CAP",
     "LOW_VIDEO_CRF_CAP",
+    "VIDEO_ADAPTIVE_TARGET_PROFILES",
+    "VIDEO_ADAPTIVE_PRESETS",
     "DEFAULT_MIN_SAVING_RATIO",
     "IMAGE_LOW_GAIN_THRESHOLD",
     "VIDEO_LOW_GAIN_THRESHOLD",

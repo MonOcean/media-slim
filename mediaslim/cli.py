@@ -8,6 +8,7 @@ import sys
 
 from . import __version__, display_version, hardware
 from .app_paths import resolve_data_paths
+from .core.quality import VERSION as QUALITY_POLICY_VERSION
 from .oplog import configure_logging
 from .engine import create_and_prepare, retry_cleanup, run_job, run_jobs, set_metadata_policy
 from .platforms import create_filesystem
@@ -318,12 +319,12 @@ def cmd_version(args) -> int:
     payload = {
         "version": __version__,
         "display_version": display_version(),
-        "quality_policy": "quality-policy-v9",
+        "quality_policy": QUALITY_POLICY_VERSION,
     }
     if getattr(args, "json", False):
         _json(payload)
     else:
-        print(f"MediaSlim Python {display_version()} (quality-policy-v9)")
+        print(f"MediaSlim Python {display_version()} ({QUALITY_POLICY_VERSION})")
     return 0
 
 

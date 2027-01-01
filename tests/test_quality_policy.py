@@ -1,4 +1,4 @@
-"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v9)."""
+"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v10)."""
 
 import pytest
 
@@ -27,6 +27,8 @@ from mediaslim.core.quality import (
     SIGNAL_TOTAL_UPPER_BOUND,
     DEFAULT_PRESET,
     PRESET_BASELINES,
+    VIDEO_ADAPTIVE_PRESETS,
+    VIDEO_ADAPTIVE_TARGET_PROFILES,
     QualityPolicy,
     compute_effective,
     compute_effective_image,
@@ -260,16 +262,23 @@ def test_lossless_detail_table_maps_detail_p75_to_conservative_quality():
     assert off.effective == 95 and off.source_detail_p75 is None
 
 
-def test_video_pixels_use_display_dimensions_and_low_tier_cap():
+def test_video_pixels_use_display_dimensions_and_v10_has_no_tier_crf_cap():
     normal = Vid(1920, 1080, 30, 20_000_000, BitrateSource.STREAM)
     assert normal.tier == SourceQualityTier.NORMAL
     assert compute_effective_video(24, normal.tier, True).effective == 24
     low = Vid(1280, 720, 25, 5_000_000, BitrateSource.STREAM)
     assert low.tier == SourceQualityTier.LOW
-    assert compute_effective_video(24, low.tier, True).effective == 20
+    assert compute_effective_video(24, low.tier, True).effective == 24
     very_low = Vid(1279, 720, 25, 5_000_000, BitrateSource.STREAM)
     assert very_low.tier == SourceQualityTier.VERY_LOW
-    assert compute_effective_video(24, very_low.tier, True).effective == 18
+    # v10：tier 仍被评估并记录，但不再把有效 CRF 压到 18/20。
+    assert compute_effective_video(24, very_low.tier, True).effective == 24
+    # low_quality / custom 基线严格保持，不被 tier cap 抬高质量。
+    assert compute_effective_video(27, very_low.tier, True).effective == 27
+    assert compute_effective_video(27, low.tier, True).effective == 27
+    assert compute_effective_video(35, very_low.tier, True).effective == 35
+    assert compute_effective_video(35, low.tier, True).effective == 35
+    assert compute_effective_video(24, very_low.tier, True).tier_bound is None
     assert Vid(1919, 1080, 30, 50_000_000, BitrateSource.STREAM).tier == SourceQualityTier.LOW
     # 1280x720 is exactly 921,600 pixels, so it is not very_low from pixel count.
     assert SIGNAL_SMALL_PIXEL_COUNT in low.signals
@@ -363,19 +372,24 @@ def test_video_rotation_swaps_display_dimensions_but_not_pixel_count():
     assert normalize_rotation(-450) == 270
 
 
-def test_adaptive_can_only_improve_video_quality_and_disabling_keeps_baseline():
+def test_video_adaptive_off_and_on_without_preview_keep_preset_baseline():
     assert compute_effective_video(16, SourceQualityTier.LOW, True).effective == 16
     assert compute_effective_video(24, SourceQualityTier.NORMAL, True).effective == 24
     assert compute_effective_video(30, SourceQualityTier.VERY_LOW, False).effective == 30
-    assert compute_effective_video(24, SourceQualityTier.LOW, True).effective == 20
-    assert compute_effective_video(24, SourceQualityTier.VERY_LOW, True).effective == 18
+    # v10：自适应开启但纯函数路径没有试编码结果，保持基线，由预检选择器决定目标。
+    assert compute_effective_video(24, SourceQualityTier.LOW, True).effective == 24
+    assert compute_effective_video(24, SourceQualityTier.VERY_LOW, True).effective == 24
+    assert compute_effective_video(27, SourceQualityTier.VERY_LOW, True).effective == 27
     off = compute_effective_video(24, SourceQualityTier.VERY_LOW, False)
     assert off.tier_bound is None
     assert "adaptive off" in off.reason
-    normal = compute_effective_video(21, SourceQualityTier.NORMAL, True)
-    assert normal.effective == 21
-    assert normal.tier_bound is None
-    assert "normal tier" in normal.reason
+    assert "tier cap" in off.reason
+    on = compute_effective_video(21, SourceQualityTier.NORMAL, True)
+    assert on.effective == 21
+    assert on.tier_bound is None
+    assert "quality-policy-v10" in on.reason
+    assert "tier CRF caps" in on.reason
+    assert "preview" in on.reason
 
 
 def test_low_gain_defaults_to_ten_percent_and_can_be_overridden():
@@ -402,9 +416,10 @@ def test_low_gain_defaults_to_ten_percent_and_can_be_overridden():
 
 def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     snap = create_snapshot()
-    assert snap.version == "quality-policy-v9"
+    assert snap.version == "quality-policy-v10"
     assert snap.image_floors["very_low"] == 93
     assert snap.image_floors["low"] == 90
+    # v10 保留历史快照字段；这些上限不再应用于有效 CRF（仅记录/兼容旧报告）。
     assert snap.video_caps["very_low"] == 18
     assert snap.video_caps["low"] == 20
     assert snap.thresholds["video.veryLowMaxPixelsExclusive"] == 921_600
@@ -413,19 +428,44 @@ def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     assert snap.thresholds["video.lowMaxBppf"] == 0.06
     assert "lossless.skipJpegQuality" not in snap.thresholds
     assert snap.thresholds["lossless.skipVideoBppf"] == 0.15
+    # v10 视频源质量自适应阈值与 CRF 候选范围进入策略快照。
+    assert snap.thresholds["video.adaptive.lossless.vmafMean"] == 95.0
+    assert snap.thresholds["video.adaptive.lossless.vmafMinWindow"] == 93.0
+    assert snap.thresholds["video.adaptive.lossless.ssimMean"] == 0.990
+    assert snap.thresholds["video.adaptive.lossless.ssimMinWindow"] == 0.985
+    assert snap.thresholds["video.adaptive.lossless.crfMin"] == 16
+    assert snap.thresholds["video.adaptive.lossless.crfMax"] == 32
+    assert snap.thresholds["video.adaptive.general.vmafMean"] == 93.0
+    assert snap.thresholds["video.adaptive.general.vmafMinWindow"] == 91.0
+    assert snap.thresholds["video.adaptive.general.ssimMean"] == 0.985
+    assert snap.thresholds["video.adaptive.general.ssimMinWindow"] == 0.980
+    assert snap.thresholds["video.adaptive.general.crfMin"] == 18
+    assert snap.thresholds["video.adaptive.general.crfMax"] == 34
     assert snap.presets["lossless"] == {"image": 95, "video": 18}
     assert snap.presets["general"] == {"image": 82, "video": 24}
     assert snap.presets["low_quality"] == {"image": 75, "video": 27}
-    assert len(snap.thresholds) == 13
+    assert len(snap.thresholds) == 25
     assert "strict less-than" in snap.notes
     assert "can never prove tier=normal" in snap.notes
+    assert "quality-policy-v10" in snap.notes
+    assert "not applied" in snap.notes
+    assert "VMAF" in snap.notes and "SSIM" in snap.notes
     # The snapshot is a fresh copy: callers cannot mutate policy state.
     snap.thresholds["video.lowMaxBppf"] = 99
     assert create_snapshot().thresholds["video.lowMaxBppf"] == 0.06
 
 
+def test_video_adaptive_profiles_match_video_quality_module():
+    from mediaslim import video_quality
+
+    assert VIDEO_ADAPTIVE_TARGET_PROFILES == video_quality.TARGET_PROFILES
+    assert VIDEO_ADAPTIVE_PRESETS == frozenset({"lossless", "general"})
+    assert QualityPolicy.VideoAdaptiveTargetProfiles == VIDEO_ADAPTIVE_TARGET_PROFILES
+    assert QualityPolicy.VideoAdaptivePresets == VIDEO_ADAPTIVE_PRESETS
+
+
 def test_quality_policy_constant_surface_and_csharp_aliases():
-    assert QualityPolicy.Version == "quality-policy-v9"
+    assert QualityPolicy.Version == "quality-policy-v10"
     assert QualityPolicy.DefaultImageQuality == 82
     assert QualityPolicy.DefaultVideoCrf == 24
     assert QualityPolicy.VeryLowImageQualityFloor == 93
@@ -440,20 +480,20 @@ def test_quality_policy_constant_surface_and_csharp_aliases():
     assert a.tier == SourceQualityTier.VERY_LOW
     assert QualityPolicy.TierName(SourceQualityTier.VERY_LOW) == "very_low"
     assert QualityPolicy.LowGainThreshold(MediaMode.VIDEO) == 0.10
-    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v9"
+    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v10"
     # snake_case functions also exist as class attributes.
     assert QualityPolicy.evaluate_image is evaluate_image
     # Default policy version is stamped on assessments and effective params.
-    assert a.policy_version == "quality-policy-v9"
+    assert a.policy_version == "quality-policy-v10"
     assert (
         compute_effective(MediaMode.IMAGE, 82, SourceQualityTier.LOW, True).policy_version
-        == "quality-policy-v9"
+        == "quality-policy-v10"
     )
 
 
 def test_compute_effective_dispatch_and_argument_validation():
     assert compute_effective(MediaMode.IMAGE, 82, SourceQualityTier.LOW, True).effective == 90
-    assert compute_effective(MediaMode.VIDEO, 24, SourceQualityTier.LOW, True).effective == 20
+    assert compute_effective(MediaMode.VIDEO, 24, SourceQualityTier.LOW, True).effective == 24
     for bad in (-1, 101):
         with pytest.raises(ValueError):
             compute_effective_image(bad, SourceQualityTier.NORMAL, True)
@@ -464,7 +504,7 @@ def test_compute_effective_dispatch_and_argument_validation():
     assert compute_effective_image(0, SourceQualityTier.VERY_LOW, True).effective == 93
     assert compute_effective_image(100, SourceQualityTier.VERY_LOW, True).effective == 100
     assert compute_effective_video(0, SourceQualityTier.LOW, True).effective == 0
-    assert compute_effective_video(51, SourceQualityTier.LOW, True).effective == 20
+    assert compute_effective_video(51, SourceQualityTier.LOW, True).effective == 51
     with pytest.raises(ValueError):
         evaluate_image(ImageQualitySignals(file_size_bytes=10, width=0, height=10))
     with pytest.raises(ValueError):

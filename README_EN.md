@@ -28,7 +28,7 @@
 
 ## Compression examples
 
-Measured on the synthetic images shipped in `tests/sample_media/` with the default `lossless` (visually lossless) preset and source-quality adaptation enabled (measured on macOS arm64 with libwebp 1.2.4 / quality-policy-v9; other versions may differ slightly):
+Measured on the synthetic images shipped in `tests/sample_media/` with the default `lossless` (visually lossless) preset and source-quality adaptation enabled (measured on macOS arm64 with libwebp 1.2.4 / quality-policy-v10; the image path is unchanged from v9 and other versions may differ slightly):
 
 | Source | Format | Source size | Output | Output size | Saving |
 |---|---|---:|---|---:|---:|
@@ -90,7 +90,7 @@ Four cleanup policies:
 
 ## Quality presets
 
-| Preset | Image quality / cwebp | Video CRF / x265 preset |
+| Preset | Image quality / cwebp | Video baseline CRF / default x265 preset |
 |---|---:|---:|
 | `lossless` (visually lossless, default) | 95 / `-m 6` | 18 / medium |
 | `general` | 82 / `-m 4` | 24 / fast |
@@ -99,9 +99,9 @@ Four cleanup policies:
 
 “Lossless” means visually lossless: video sources that are already HEVC/AV1/VP9 or have sufficient bitrate (bppf ≥ 0.15) offer little gain and are skipped; JPEG uses a conservative content-detail quality table with the minimum-saving threshold deciding whether to commit; PNG/BMP/TIFF use lossless WebP with byte-for-byte pixel verification; HDR/10-bit colour metadata and audio streams are preserved via stream copy. When a non-lossless preset is combined with a cleanup policy that deletes or moves originals, the UI and preflight show a risk warning.
 
-Source-quality adaptation is enabled by default: low-resolution/small/low-bitrate sources get a higher quality floor (image floor 90/93, video CRF cap 20/18); `lossless`-preset JPEGs use a conservative content-detail lookup table to preserve fine detail while saving space; adaptive off keeps baseline 95. It can be disabled. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
+Source-quality adaptation is enabled by default: images get a higher quality floor when the source is small/low-resolution/low-bitrate (floor 90/93), and `lossless`-preset JPEGs use a conservative content-detail lookup table; for videos under `lossless` / `general`, short segments of the source are actually preview-encoded and measured with VMAF/SSIM, choosing the highest CRF / lowest hardware quality parameter that meets the visual thresholds (`lossless`: VMAF 95/93, SSIM 0.990/0.985, CRF 16–32; `general`: VMAF 93/91, SSIM 0.985/0.980, CRF 18–34), while an estimated whole-file saving below the default 10% threshold skips the file early at preflight and keeps the source. Failed/timed-out previews or unsupported metrics fall back to the preset baseline without failing the job. `low_quality` / `custom` and adaptive off stay fixed at the baseline with no preview selection. Adaptive off keeps image baseline 95 and the video preset baseline. Minimum saving defaults to 10% and is adjustable in advanced options. Images verify EXIF/GPS/XMP/ICC field by field; videos verify streams, rotation, HDR, chapters, and container tags.
 
-Advanced options also support hardware encoding (Windows NVIDIA RTX 30 series and later / macOS Apple M1 and later), limited to 8-bit H.264/HEVC 4:2:0 SDR sources; unsupported sources are skipped and kept.
+Advanced options also support hardware encoding (Windows NVIDIA RTX 30 series and later / macOS Apple M1 and later), limited to 8-bit H.264/HEVC 4:2:0 SDR sources; unsupported sources are skipped and kept. Hardware source-quality adaptation also runs real preview encodes with the same hardware backend and native parameters as the final encode (NVENC `cq` / VideoToolbox `q:v`) and applies the selected native values directly to the full-file encode.
 
 ## QA
 

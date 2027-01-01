@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Changed
+
+- `quality-policy-v10`：视频源质量自适应接入预检与最终编码——取消按像素数/bppf 档位把有效 CRF 压到 18/20 的规则（`low_quality`/`custom` 严格保持基线）；`lossless`/`general` 开启自适应时预检调用 `video_quality.select_video_target` 对源视频抽段做真实试编码 + VMAF/SSIM 选择最高可行 CRF / 硬件原生参数，预估节省低于门槛时预检直接 `SKIPPED LOW_GAIN`，试编码失败/超时/无指标支持/取消回退基线不失败任务；硬件编码预览与最终整片共用同一真实后端与原生参数（NVENC cq / VideoToolbox q:v），结果持久化到 `effective_params_json` 与预检 `video_quality_selections`；试样复用同一选择逻辑并展示选择原因/指标/回退提示。
+- 更新 `docs/QUALITY_POLICY_V10.md`、README/README_EN 质量预设说明与 CLAUDE/AGENTS/ARCHITECTURE/DEVELOPMENT 策略引用。
+
 ### Fixed
 
 - PNG/TIFF 等源经 cwebp 编码丢失 EXIF/XMP 时，使用 ExifTool 将源元数据写入临时 WebP 并校验图像数据块摘要不变后再按原基线复核，修复 `METADATA_MISMATCH missing=[IFD0/ExifIFD...]`。
