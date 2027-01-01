@@ -9,6 +9,11 @@
 
 ### Fixed
 
+- 视频源质量自适应 VMAF 运行期计算失败（如滤镜存在但缺少默认模型/日志解析失败）且尚无已验证候选时，自动切换到 SSIM 从头重评（共享同一总预算、仅切换一次），SSIM 也不可用/失败才回退基线；显式指定 VMAF 或超时/预算耗尽不切换。主搜索与边界确认中后续候选超时/异常时保留已实测通过候选（仅尚无已验证候选时回退；取消仍中止并传播），不再丢弃已验证结果。
+- 修复视频源质量自适应时长口径：抽段与体积外推优先使用视频流时长而非可能被尾部更长音频/字幕拉长的容器时长；抽不到有效帧的 0 帧段（如 ffmpeg 成功写出损坏空 MKV）跳过而非整段回退，全部无有效帧回退 `zero_frames`，无视频流回退 `no_video_stream`，超短视频安全处理。
+- 修复 SSIM 仅有摘要行时 `frames=0` 被实测校验拒绝的问题：以参考片段帧数补齐后继续参与阈值判断与多段合并（`min_window == mean`）。修复 NVENC 预检持久化的 `video_nvenc_tune` 未被最终整片编码读取的问题（最终编码优先沿用已持久化的 `hq`/`uhq`，后端不匹配/非法值才重新探测）；修复结果表跳过项不显示“预估低收益跳过”的 UI 提示。
+- 预检取消接入：`create_and_prepare` 接受 `cancel_check` 并同时轮询任务 `cancel_requested`，扫描/逐文件分析/视频试编码（含试样 `create_sample` 的 `cancel_check`）均可取消；取消预检将任务与未开始项标记 `CANCELLED`、清理临时预览目录，不产生输出、journal、清理或删除源。Web 异步预检新增 `POST /api/prepare/cancel/<taskId>` 与“取消预检”按钮，`/api/jobs/<id>/cancel` 在 `PREFLIGHTING` 时设置 `cancel_requested`。
+- 预检 JSON 的 `video_quality_selections` 明细截断为最多 20 条（保持 `video_quality_selection_count` 完整总数、`video_quality_fallback_count`/`video_quality_skipped_count` 完整计数并新增 `video_quality_selections_truncated` 标记与 warning）；完整逐文件记录仍在 `effective_params_json` 与任务报告。
 - 修复视频源质量自适应 VMAF/SSIM 比较的时间戳归一化错帧：旧 `setpts=N/FRAME_RATE/TB` 在 Matroska 参考片段（timebase 1/1000）与 MP4 预览（1/12800）之间因浮点取整产生 1ms 级 PTS 差异，framesync 错配部分帧导致 VMAF 假性跌到 ~34（SSIM 同步偏低），使本可通过阈值的源被误回退基线；改为 `settb=AVTB,setpts=N` 按帧序号统一整数时间戳（新增真实 ffmpeg 回归测试）。
 - 预检低收益跳过增加 5 个百分点估算误差安全余量（`PREFLIGHT_LOW_GAIN_MARGIN = 0.05`，默认 10% 门槛下预检跳过线为 5%），避免抽段预览码率系统性偏高于整片实际（实测整片输出低约 4%–6%）时误跳过仍有收益的视频；介于保守线与门槛之间继续整片编码并按真实体积判定；示例/试样提示同步更新。
 - 视频自适应预览与指标比较支持相对源路径（先解析为绝对路径再切换临时工作目录），并抽出 `_persisted_hardware_native_params` 显式覆盖旧任务/跨后端不匹配回退路径。

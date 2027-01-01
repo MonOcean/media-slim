@@ -19,7 +19,7 @@
 
 ## 运行流程
 
-1. `create_and_prepare` 扫描目录，执行写删探针与工具能力自检（cwebp 元数据往返、ffmpeg HDR10 10-bit HEVC 编解码），分析质量与元数据基线，并写入 `READY` 或 `DRAFT` 状态。图片候选在预扫时用 ExifTool 计算 WebP 不兼容字段并写入 `items.extra_json`，预检 JSON 返回 `metadata_unsupported_count/items` 与 `allow_metadata_loss`。视频 `lossless`/`general` 且 adaptive 开启时，预检对源视频抽短片段做真实试编码 + VMAF/SSIM 选择目标 CRF / 硬件原生参数（预估低收益直接 `SKIPPED LOW_GAIN`，失败/超时回退基线），结果写入 `effective_params_json` 与预检 `video_quality_selections`；`low_quality`/`custom`/adaptive off 保持基线。
+1. `create_and_prepare` 扫描目录，执行写删探针与工具能力自检（cwebp 元数据往返、ffmpeg HDR10 10-bit HEVC 编解码），分析质量与元数据基线，并写入 `READY` 或 `DRAFT` 状态。预检创建任务时即标记 `PREFLIGHTING`，扫描、逐文件分析与视频试编码轮询取消检查（Web 异步预检任务取消事件与任务 `cancel_requested`）；取消后抛出 `PreflightCancelled`，任务与未开始项标记 `CANCELLED`，清理临时预览目录，不产生输出、journal、清理或删除源。图片候选在预扫时用 ExifTool 计算 WebP 不兼容字段并写入 `items.extra_json`，预检 JSON 返回 `metadata_unsupported_count/items` 与 `allow_metadata_loss`。视频 `lossless`/`general` 且 adaptive 开启时，预检对源视频抽短片段做真实试编码 + VMAF/SSIM 选择目标 CRF / 硬件原生参数（以视频流时长抽段、跳过 0 帧段；VMAF 运行期计算失败且尚无已验证候选时自动切换 SSIM；后续候选出错保留已通过候选；预估低收益直接 `SKIPPED LOW_GAIN`，失败/超时回退基线），结果写入 `effective_params_json` 与预检 `video_quality_selections`（明细最多 20 条，`video_quality_selection_count` 保留完整计数并带 `video_quality_selections_truncated` 标记）；`low_quality`/`custom`/adaptive off 保持基线。
 2. `run_job` 先取得跨进程 job 锁，再以有界线程池并发处理 `QUEUED` item。每个文件独立执行完整转换与复核流程；同一 job 内使用线程安全的 `ExifToolPool` 常驻会话，并对源/输出摘要、元数据/probe 做文件内并行。
 3. 提交前写入 F5 journal，清理前写入 F8 journal。终态由 `determine_terminal` 根据 item 状态计算。
 
@@ -55,7 +55,7 @@
 - 每个 job 有独立的 OS 文件锁（`fcntl.flock` / `msvcrt.locking`），同一 job 只能有一个调度器。
 - `--concurrency N` 控制单任务内转换/清理线程数（1–16；默认图片 8、视频 1）；`run-jobs --parallel N` 同时运行多个独立任务。
 - `JobStore` 使用每线程连接、WAL、`busy_timeout`；线程不会共享同一个 SQLite 连接。
-- 暂停在文件边界生效，并等待在途任务结束后再判定终态；取消会请求正在编码/校验的视频子进程中止（丢弃临时文件、标记 CANCELLED、不提交不清理、保留源文件），等待在途任务到达提交/清理安全边界后再判定终态。取消永不触发新的清理。
+- 暂停在文件边界生效，并等待在途任务结束后再判定终态；取消会请求正在编码/校验的视频子进程中止（丢弃临时文件、标记 CANCELLED、不提交不清理、保留源文件），等待在途任务到达提交/清理安全边界后再判定终态。取消永不触发新的清理。预检阶段取消同样中止扫描/试编码子进程并清理临时目录，但预检从不产生输出、journal 或触发清理；Web 异步预检通过 `POST /api/prepare/cancel/<taskId>` 与界面“取消预检”按钮取消，任务级 `/api/jobs/<id>/cancel` 在 `PREFLIGHTING` 时设置 `cancel_requested`。
 
 ## 特征库
 

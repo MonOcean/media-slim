@@ -21,7 +21,8 @@ from .. import hardware
 from ..app_paths import AppPaths
 from ..core.models import FileState, JobStatus
 from ..core.state_machine import file_state_label, job_status_label
-from ..engine import (create_and_prepare, run_job, run_jobs, normalize_mode, normalize_cleanup,
+from ..engine import (PreflightCancelled, create_and_prepare, run_job, run_jobs,
+                      normalize_mode, normalize_cleanup,
                       baseline_for, set_metadata_policy)
 from ..filelock import JobLockError, RootLockError
 from ..oplog import configure_logging, get_logger
@@ -180,6 +181,7 @@ class Runtime:
         from ..engine import create_and_prepare
 
         task_id = uuid.uuid4().hex
+        cancel_event = threading.Event()
         task: dict[str, Any] = {
             "taskId": task_id,
             "status": "running",
@@ -191,11 +193,13 @@ class Runtime:
             "message": "",
             "error": None,
             "result": None,
+            "cancelRequested": False,
             "startedAt": utcnow(),
             "finishedAt": None,
         }
         with self.lock:
             self.prepare_tasks[task_id] = task
+            self.cancel_events[task_id] = cancel_event
             finished = [
                 tid for tid, item in self.prepare_tasks.items()
                 if item.get("status") != "running"
@@ -215,16 +219,26 @@ class Runtime:
         def worker() -> None:
             try:
                 job = create_and_prepare(
-                    self.store, self.fs, self.tools, progress_callback=on_progress, **params,
+                    self.store, self.fs, self.tools,
+                    progress_callback=on_progress,
+                    cancel_check=cancel_event.is_set,
+                    **params,
                 )
                 result = self.detail(job["id"])
                 with self.lock:
                     task.update(status="completed", phase="done", percent=100.0,
                                 result=result, finishedAt=utcnow())
+            except PreflightCancelled:
+                with self.lock:
+                    task.update(status="cancelled", phase="cancelled",
+                                error=None, result=None, finishedAt=utcnow())
             except Exception as exc:
                 self.logger.exception("预检任务失败 task=%s", task_id)
                 with self.lock:
                     task.update(status="failed", error=str(exc), finishedAt=utcnow())
+            finally:
+                with self.lock:
+                    self.cancel_events.pop(task_id, None)
 
         threading.Thread(
             target=worker, daemon=True, name=f"mediaslim-prepare-{task_id[:8]}"
@@ -235,6 +249,17 @@ class Runtime:
         with self.lock:
             task = self.prepare_tasks.get(task_id)
             return dict(task) if task is not None else None
+
+    def cancel_prepare(self, task_id: str) -> dict | None:
+        with self.lock:
+            task = self.prepare_tasks.get(task_id)
+            if task is None:
+                return None
+            event = self.cancel_events.get(task_id)
+            if event is not None and task.get("status") == "running":
+                event.set()
+                task["cancelRequested"] = True
+            return dict(task)
 
     def start_extract_features(self, root: str, scope: str, concurrency: int) -> str:
         from ..features import FeatureOperationCancelled, extract_features
@@ -723,6 +748,13 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             return jsonify({"error": "预检任务不存在"}), 404
         return jsonify(task)
 
+    @app.post("/api/prepare/cancel/<task_id>")
+    def api_prepare_cancel(task_id: str):
+        task = rt().cancel_prepare(task_id)
+        if task is None:
+            return jsonify({"error": "预检任务不存在"}), 404
+        return jsonify(task)
+
     @app.post("/api/jobs/<job_id>/metadata-policy")
     def api_metadata_policy(job_id: str):
         r = rt()
@@ -784,7 +816,9 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             if current["status"] in ("COMPLETED", "PARTIAL", "FAILED", "CANCELLED"):
                 return jsonify(r.detail(job_id))
             t = r.active.get(job_id)
-            if (t is not None and t.is_alive()) or current["status"] in ("RUNNING", "CLEANING"):
+            if (t is not None and t.is_alive()) or current["status"] in (
+                "RUNNING", "CLEANING", "PREFLIGHTING",
+            ):
                 r.store.set_cancel(job_id, True)
             else:
                 r.store.update_job(job_id, status="CANCELLED", finished_at=utcnow())

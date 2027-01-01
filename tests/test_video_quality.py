@@ -1303,3 +1303,449 @@ def test_real_selection_accepts_relative_source_path(tmp_path):
     assert decision.metrics is not None
     assert decision.metrics.frames == vq.count_video_frames(tools, str(source))
     assert decision.metrics.min_window >= decision.min_window_threshold
+
+
+# ---------------------------------------------------------------------------
+# 审查修复回归：时长口径、零帧段、VMAF 运行失败回退 SSIM、保留已验证候选、SSIM 摘要
+# ---------------------------------------------------------------------------
+
+
+def test_source_duration_prefers_video_stream_duration_and_estimate_uses_video_duration():
+    probe = _probe(duration=10.0, audio_bit_rate=128_000)
+    probe.duration_seconds = 10.0
+    probe.primary_video.duration_seconds = 1.0
+    assert vq._source_duration(probe) == pytest.approx(1.0)
+    estimate = vq.estimate_output(probe, 10_000_000, 4_000_000)
+    assert estimate.source_duration_seconds == pytest.approx(1.0)
+    assert estimate.predicted_video_bytes == 500_000
+    assert estimate.predicted_passthrough_bytes == 16_000
+    # 视频流缺少时长时才回退容器时长。
+    probe.primary_video.duration_seconds = None
+    assert vq._source_duration(probe) == pytest.approx(10.0)
+
+
+def test_select_video_target_no_video_stream_falls_back(tmp_path, monkeypatch):
+    probe = VideoProbe(format_name="mp4", duration_seconds=5.0, size_bytes=1000)
+    created = _track_tempdirs(monkeypatch, str(tmp_path))
+    calls: list[vq.CandidateSpec] = []
+
+    def evaluator(spec: vq.CandidateSpec) -> vq.PreviewEvaluation:
+        calls.append(spec)
+        raise AssertionError("no video stream must not evaluate candidates")
+
+    decision = vq.select_video_target(
+        ToolSet(), "/unused.mp4", probe,
+        target_mode="lossless", evaluator=evaluator,
+    )
+    assert decision.fallback is True
+    assert decision.fallback_reason == "no_video_stream"
+    assert decision.selected is False
+    assert decision.segments == []
+    assert calls == []
+    assert created == []
+
+    with pytest.raises(vq.VideoQualitySelectionError) as exc_info:
+        vq.select_video_target(
+            ToolSet(), "/unused.mp4", probe,
+            target_mode="lossless", evaluator=evaluator, allow_fallback=False,
+        )
+    assert exc_info.value.reason == "no_video_stream"
+
+
+def test_select_video_target_keeps_verified_best_when_later_candidate_times_out():
+    probe = _probe(duration=10.0)
+    seen: list[int] = []
+    linear = _linear_evaluator(intercept=108.0, slope=0.5, window_offset=2.0)
+
+    def evaluator(spec: vq.CandidateSpec) -> vq.PreviewEvaluation:
+        seen.append(spec.canonical_crf)
+        if spec.canonical_crf == 28:
+            raise TimeoutError("slow candidate")
+        return linear(spec)
+
+    decision = vq.select_video_target(
+        ToolSet(), "/unused.mp4", probe,
+        target_mode="custom", crf_range=(16, 32),
+        mean_threshold=95.0, min_window_threshold=93.0,
+        min_saving_ratio=0.0, evaluator=evaluator,
+    )
+    # CRF 24 通过后 CRF 28 超时：必须保留已验证的 CRF 24，而不是回退基线。
+    assert decision.fallback is False
+    assert decision.selected is True
+    assert decision.canonical_crf == 24
+    assert decision.value == 24
+    assert 24 in seen and 28 in seen
+    by_crf = {c.canonical_crf: c for c in decision.candidates}
+    assert by_crf[24].passed is True
+    assert "后续候选评估中止" in decision.reason
+    assert "保留已实测通过候选" in decision.reason
+
+
+def test_select_video_target_cancellation_after_verified_candidate_aborts():
+    probe = _probe(duration=10.0)
+    cancelled = {"flag": False}
+    linear = _linear_evaluator(intercept=108.0, slope=0.5, window_offset=2.0)
+
+    def evaluator(spec: vq.CandidateSpec) -> vq.PreviewEvaluation:
+        if spec.canonical_crf == 28:
+            cancelled["flag"] = True
+            raise vq.VideoQualityCancelled("已取消")
+        return linear(spec)
+
+    decision = vq.select_video_target(
+        ToolSet(), "/unused.mp4", probe,
+        target_mode="custom", crf_range=(16, 32),
+        mean_threshold=95.0, min_window_threshold=93.0,
+        min_saving_ratio=0.0, evaluator=evaluator,
+        cancel_check=lambda: cancelled["flag"],
+    )
+    # 取消必须中止并传播，不能返回已通过候选。
+    assert decision.fallback is True
+    assert decision.fallback_reason == "cancelled"
+    assert decision.cancelled is True
+    assert decision.selected is False
+
+
+def test_normalize_measured_metrics_accepts_ssim_summary_and_rejects_mismatch():
+    summary = vq.PreviewMetrics(
+        metric="ssim", mean=0.99, min_window=0.99, frames=0, fps=25.0,
+    )
+    normalized = vq._normalize_measured_metrics(summary, "ssim", 30)
+    assert normalized.frames == 30
+    assert normalized.mean == pytest.approx(0.99)
+    assert normalized.min_window == pytest.approx(0.99)
+
+    with pytest.raises(vq.VideoQualityEvaluationError) as exc_info:
+        vq._normalize_measured_metrics(summary, "vmaf", 30)
+    assert exc_info.value.reason == "metrics_failed"
+
+    mismatch = vq.PreviewMetrics(
+        metric="vmaf", mean=95.0, min_window=93.0, frames=29,
+    )
+    with pytest.raises(vq.VideoQualityEvaluationError) as mismatch_exc:
+        vq._normalize_measured_metrics(mismatch, "vmaf", 30)
+    assert mismatch_exc.value.reason == "metrics_failed"
+
+    invalid = vq.PreviewMetrics(
+        metric="ssim", mean=0.99, min_window=0.99, frames=-1,
+    )
+    with pytest.raises(vq.VideoQualityEvaluationError) as invalid_exc:
+        vq._normalize_measured_metrics(invalid, "ssim", 30)
+    assert invalid_exc.value.reason == "metrics_failed"
+
+
+def test_cancel_mid_extract_cleans_temp_workdir(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        vq, "detect_video_metrics_support",
+        lambda _tools: {"vmaf": True, "ssim": True},
+    )
+
+    def cancel_tool(cmd, timeout, **kwargs):
+        raise vq.VideoQualityCancelled("已取消")
+
+    monkeypatch.setattr(vq, "_run_tool_progress", cancel_tool)
+    created = _track_tempdirs(monkeypatch, str(tmp_path))
+    source = tmp_path / "source.mp4"
+    source.write_bytes(b"x")
+    probe = _probe(duration=10.0)
+    decision = vq.select_video_target(
+        ToolSet(ffmpeg="ffmpeg", ffprobe="ffprobe"), str(source), probe,
+        target_mode="lossless", backend="x265",
+        cancel_check=lambda: False,
+    )
+    assert decision.fallback is True
+    assert decision.fallback_reason == "cancelled"
+    assert decision.cancelled is True
+    assert created and all(not os.path.exists(path) for path in created)
+
+
+def test_real_vmaf_runtime_failure_switches_to_ssim(tmp_path, monkeypatch):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    if not vq.detect_video_metrics_support(tools)["ssim"]:
+        pytest.skip("ffmpeg lacks ssim")
+    monkeypatch.setattr(
+        vq, "detect_video_metrics_support",
+        lambda _tools: {"vmaf": True, "ssim": True},
+    )
+    source = tmp_path / "source.mp4"
+    _make_synthetic_source(tools, str(source))
+    probe = mediaprobe.probe_video(tools, str(source))
+
+    original_measure = vq.measure_preview_metrics
+    calls: list[str] = []
+
+    def fake_measure(tools_arg, reference_path, candidate_path, metric, **kwargs):
+        calls.append(metric)
+        if metric == "vmaf":
+            raise vq.VideoQualityEvaluationError("VMAF 模型缺失", reason="metrics_failed")
+        return original_measure(
+            tools_arg, reference_path, candidate_path, metric, **kwargs,
+        )
+
+    monkeypatch.setattr(vq, "measure_preview_metrics", fake_measure)
+    created = _track_tempdirs(monkeypatch, str(tmp_path))
+    decision = vq.select_video_target(
+        tools, str(source), probe,
+        target_mode="lossless", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    assert decision.fallback is False, decision.failed_reason
+    assert decision.selected is True
+    assert decision.used_metric == "ssim"
+    assert decision.metric_fallback is True
+    assert "VMAF" in decision.metric_fallback_reason
+    assert "SSIM" in decision.metric_fallback_reason
+    assert decision.metrics is not None
+    assert decision.metrics.metric == "ssim"
+    assert decision.metrics.frames > 0
+    assert calls and calls[0] == "vmaf" and "ssim" in calls
+    assert "SSIM" in decision.reason
+    assert created and all(not os.path.exists(path) for path in created)
+
+
+def test_real_vmaf_and_ssim_runtime_failure_falls_back(tmp_path, monkeypatch):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    monkeypatch.setattr(
+        vq, "detect_video_metrics_support",
+        lambda _tools: {"vmaf": True, "ssim": True},
+    )
+    source = tmp_path / "source.mp4"
+    _make_synthetic_source(tools, str(source))
+    probe = mediaprobe.probe_video(tools, str(source))
+    calls: list[str] = []
+
+    def fail_measure(tools_arg, reference_path, candidate_path, metric, **kwargs):
+        calls.append(metric)
+        raise vq.VideoQualityEvaluationError(
+            f"{metric.upper()} 指标运行失败", reason="metrics_failed",
+        )
+
+    monkeypatch.setattr(vq, "measure_preview_metrics", fail_measure)
+    created = _track_tempdirs(monkeypatch, str(tmp_path))
+    decision = vq.select_video_target(
+        tools, str(source), probe,
+        target_mode="lossless", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    assert decision.fallback is True
+    assert decision.fallback_reason == "metrics_failed"
+    assert decision.selected is False
+    # VMAF 运行失败后只重试一次 SSIM，不无限重试。
+    assert calls == ["vmaf", "ssim"]
+    assert created and all(not os.path.exists(path) for path in created)
+
+
+def test_real_vmaf_timeout_does_not_switch_to_ssim(tmp_path, monkeypatch):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    monkeypatch.setattr(
+        vq, "detect_video_metrics_support",
+        lambda _tools: {"vmaf": True, "ssim": True},
+    )
+    source = tmp_path / "source.mp4"
+    _make_synthetic_source(tools, str(source))
+    probe = mediaprobe.probe_video(tools, str(source))
+    calls: list[str] = []
+
+    def timeout_measure(tools_arg, reference_path, candidate_path, metric, **kwargs):
+        calls.append(metric)
+        raise vq.VideoQualityEvaluationError("VMAF 执行超时", reason="timeout")
+
+    monkeypatch.setattr(vq, "measure_preview_metrics", timeout_measure)
+    created = _track_tempdirs(monkeypatch, str(tmp_path))
+    decision = vq.select_video_target(
+        tools, str(source), probe,
+        target_mode="lossless", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    # 超时不属于指标计算失败：不切换 SSIM，避免重复耗时。
+    assert decision.fallback is True
+    assert decision.fallback_reason == "timeout"
+    assert calls == ["vmaf"]
+    assert created and all(not os.path.exists(path) for path in created)
+
+
+def test_real_ssim_summary_metrics_are_accepted_by_selection(tmp_path, monkeypatch):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    monkeypatch.setattr(
+        vq, "detect_video_metrics_support",
+        lambda _tools: {"vmaf": False, "ssim": True},
+    )
+    source = tmp_path / "source.mp4"
+    _make_synthetic_source(tools, str(source))
+    probe = mediaprobe.probe_video(tools, str(source))
+    source_frames = vq.count_video_frames(tools, str(source))
+
+    def summary_measure(tools_arg, reference_path, candidate_path, metric, **kwargs):
+        return vq.PreviewMetrics(
+            metric="ssim", mean=0.999, min_window=0.999, frames=0,
+            fps=float(kwargs.get("fps") or 25.0),
+            window_seconds=float(kwargs.get("window_seconds") or 1.0),
+        )
+
+    monkeypatch.setattr(vq, "measure_preview_metrics", summary_measure)
+    created = _track_tempdirs(monkeypatch, str(tmp_path))
+    decision = vq.select_video_target(
+        tools, str(source), probe,
+        target_mode="lossless", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    assert decision.fallback is False, decision.failed_reason
+    assert decision.selected is True
+    assert decision.used_metric == "ssim"
+    assert decision.metric_fallback is True
+    assert decision.metrics is not None
+    assert decision.metrics.frames == source_frames
+    assert decision.metrics.mean >= decision.mean_threshold
+    assert created and all(not os.path.exists(path) for path in created)
+
+
+def test_real_selection_uses_video_stream_duration_with_long_audio_tail(tmp_path, monkeypatch):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    support = vq.detect_video_metrics_support(tools)
+    if not (support["vmaf"] or support["ssim"]):
+        pytest.skip("ffmpeg lacks libvmaf and ssim")
+
+    source = tmp_path / "av.mp4"
+    r = subprocess.run([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1",
+        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=10",
+        "-map", "0:v:0", "-map", "1:a:0",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "10",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", str(source),
+    ], capture_output=True, text=True)
+    if r.returncode != 0 or not source.exists():
+        pytest.skip("cannot generate synthetic source: " + (r.stderr or "")[:300])
+
+    probe = mediaprobe.probe_video(tools, str(source))
+    assert probe.primary_video is not None
+    assert probe.duration_seconds >= 9.0
+    assert probe.primary_video.duration_seconds == pytest.approx(1.0, abs=0.1)
+
+    created = _track_tempdirs(monkeypatch, str(tmp_path))
+    decision = vq.select_video_target(
+        tools, str(source), probe,
+        target_mode="general", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    assert decision.fallback is False, decision.failed_reason
+    assert decision.selected is True
+    assert decision.source_duration_seconds == pytest.approx(1.0, abs=0.15)
+    assert len(decision.segments) == 1
+    assert decision.segments[0].end_seconds <= 1.05
+    assert decision.metrics is not None and decision.metrics.frames > 0
+    assert created and all(not os.path.exists(path) for path in created)
+
+
+def test_real_zero_frame_segment_is_skipped(tmp_path, monkeypatch):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    support = vq.detect_video_metrics_support(tools)
+    if not (support["vmaf"] or support["ssim"]):
+        pytest.skip("ffmpeg lacks libvmaf and ssim")
+
+    source = tmp_path / "source.mp4"
+    _make_synthetic_source(tools, str(source), duration=2.0)
+    probe = mediaprobe.probe_video(tools, str(source))
+    monkeypatch.setattr(
+        vq, "plan_preview_segments",
+        lambda *a, **k: [
+            vq.PreviewSegment(5.0, 0.5),
+            vq.PreviewSegment(0.0, 1.0),
+        ],
+    )
+    created = _track_tempdirs(monkeypatch, str(tmp_path))
+    decision = vq.select_video_target(
+        tools, str(source), probe,
+        target_mode="general", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    assert decision.fallback is False, decision.failed_reason
+    assert decision.segments == [vq.PreviewSegment(0.0, 1.0)]
+    assert decision.metrics is not None and decision.metrics.frames > 0
+
+    # 所有抽段均为 0 帧：安全回退 zero_frames，不抛异常、不残留临时目录。
+    monkeypatch.setattr(
+        vq, "plan_preview_segments",
+        lambda *a, **k: [vq.PreviewSegment(5.0, 0.5)],
+    )
+    decision_all_empty = vq.select_video_target(
+        tools, str(source), probe,
+        target_mode="general", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    assert decision_all_empty.fallback is True
+    assert decision_all_empty.fallback_reason == "zero_frames"
+    assert created and all(not os.path.exists(path) for path in created)
+
+
+def test_real_very_short_video_handled_gracefully(tmp_path):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    support = vq.detect_video_metrics_support(tools)
+    if not (support["vmaf"] or support["ssim"]):
+        pytest.skip("ffmpeg lacks libvmaf and ssim")
+    source = tmp_path / "tiny.mp4"
+    r = subprocess.run([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25:duration=0.04",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "10",
+        "-pix_fmt", "yuv420p", "-an", str(source),
+    ], capture_output=True, text=True)
+    if r.returncode != 0 or not source.exists():
+        pytest.skip("cannot generate synthetic source: " + (r.stderr or "")[:200])
+    probe = mediaprobe.probe_video(tools, str(source))
+    decision = vq.select_video_target(
+        tools, str(source), probe,
+        target_mode="general", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    if decision.fallback:
+        assert decision.fallback_reason in (
+            "zero_frames", "metrics_failed", "invalid_duration",
+        )
+    else:
+        assert decision.selected is True
+        assert decision.segments
+        assert decision.segments[0].duration_seconds <= 0.05
+        assert decision.metrics is not None and decision.metrics.frames > 0
+
+
+def test_real_explicit_vmaf_runtime_failure_does_not_switch_to_ssim(tmp_path, monkeypatch):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    monkeypatch.setattr(
+        vq, "detect_video_metrics_support",
+        lambda _tools: {"vmaf": True, "ssim": True},
+    )
+    source = tmp_path / "source.mp4"
+    _make_synthetic_source(tools, str(source))
+    probe = mediaprobe.probe_video(tools, str(source))
+    calls: list[str] = []
+
+    def fail_measure(tools_arg, reference_path, candidate_path, metric, **kwargs):
+        calls.append(metric)
+        raise vq.VideoQualityEvaluationError("VMAF 失败", reason="metrics_failed")
+
+    monkeypatch.setattr(vq, "measure_preview_metrics", fail_measure)
+    decision = vq.select_video_target(
+        tools, str(source), probe, metric="vmaf",
+        target_mode="lossless", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    assert decision.fallback is True
+    assert decision.fallback_reason == "metrics_failed"
+    assert calls == ["vmaf"]

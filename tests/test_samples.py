@@ -410,3 +410,71 @@ def test_video_sample_hardware_selection_uses_hardware_backend_and_native_params
     assert item.selection_fallback is False
     assert item.output_size > 0
     assert not any("改用软件 x265 预览" in w for w in result.warnings)
+
+
+def test_video_sample_cancel_check_propagates_and_cleans_sample_dir(tmp_path, monkeypatch):
+    import mediaslim.sample as sample_mod
+    tools = _tools_or_skip()
+    _require_x265(tools)
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_sample_video(tools, source)
+    cancelled = {"flag": False}
+    calls = []
+
+    def fake_select(tools_arg, source_path, probe, **kwargs):
+        calls.append(kwargs)
+        cancel_check = kwargs.get("cancel_check")
+        assert callable(cancel_check)
+        cancelled["flag"] = True
+        assert cancel_check() is True
+        raise sample_mod.video_quality.VideoQualityCancelled("已取消")
+
+    monkeypatch.setattr(sample_mod.video_quality, "select_video_target", fake_select)
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    with pytest.raises(sample_mod.SampleCancelled):
+        create_sample(
+            paths, create_filesystem(), tools, str(source), "video",
+            "general", None, True, cancel_check=lambda: cancelled["flag"],
+        )
+    assert len(calls) == 1
+    assert callable(calls[0]["cancel_check"])
+    samples_dir = os.path.join(paths.root, "samples")
+    assert not os.path.isdir(samples_dir) or os.listdir(samples_dir) == []
+    assert (source / "clip.mp4").exists()
+
+
+def test_video_sample_cancelled_decision_aborts_and_cleans_cache(tmp_path, monkeypatch):
+    import mediaslim.sample as sample_mod
+    tools = _tools_or_skip()
+    _require_x265(tools)
+    source = tmp_path / "src"
+    source.mkdir()
+    _make_sample_video(tools, source)
+    cancelled = {"flag": False}
+
+    def fake_select(tools_arg, source_path, probe, **kwargs):
+        assert callable(kwargs.get("cancel_check"))
+        cancelled["flag"] = True
+        return sample_mod.video_quality.VideoTargetDecision(
+            backend="x265",
+            target_mode="general",
+            fallback=True,
+            fallback_reason="cancelled",
+            failed_reason="已取消",
+            reason="已取消",
+            cancelled=True,
+        )
+
+    monkeypatch.setattr(sample_mod.video_quality, "select_video_target", fake_select)
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    with pytest.raises(sample_mod.SampleCancelled):
+        create_sample(
+            paths, create_filesystem(), tools, str(source), "video",
+            "general", None, True, cancel_check=lambda: cancelled["flag"],
+        )
+    samples_dir = os.path.join(paths.root, "samples")
+    assert not os.path.isdir(samples_dir) or os.listdir(samples_dir) == []
+    assert (source / "clip.mp4").exists()

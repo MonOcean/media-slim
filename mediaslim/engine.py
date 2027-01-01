@@ -36,7 +36,7 @@ from .core.state_machine import determine_terminal
 from .filelock import JobLockError, acquire_job_lock, acquire_root_lock
 from .oplog import get_logger
 from .probe import probe_root, result_to_dict
-from .scanner import scan_tree
+from .scanner import ScanCancelled, scan_tree
 from .store import JobStore, utcnow
 from .tools import (
     ToolCancelled, ToolSet, ToolStopped, run_tool, run_tool_bytes, run_tool_progress,
@@ -44,6 +44,12 @@ from .tools import (
 
 
 LOGGER = get_logger()
+
+
+class PreflightCancelled(RuntimeError):
+    """预检期间用户取消：中止扫描/分析/试编码并标记任务取消，不产生输出或清理。"""
+
+
 ALLOWED_AUDIO = {"aac", "mp3", "alac", "ac3", "eac3"}
 #: Generous ceiling for long videos on slow CPUs; old 1h cap aborted legitimate encodes.
 VIDEO_ENCODE_TIMEOUT_SECONDS = 24 * 60 * 60
@@ -54,6 +60,9 @@ LOW_GAIN_EARLY_STOP_MIN_SECONDS = 30.0
 LOW_GAIN_EARLY_STOP_MARGIN = 0.05
 ALLOWED_SUBTITLE = {"mov_text"}
 SKIPPED_GROUP_ITEM_LIMIT = 100
+#: 预检 JSON/API 中视频源质量自适应逐文件明细上限（完整逐文件记录仍在
+#: effective_params_json 与任务报告 manifest 中）；总计数保持完整。
+VIDEO_QUALITY_SELECTION_ITEM_LIMIT = 20
 #: 预检阶段视频源质量自适应试编码的进程内并发上限（避免多文件预检同时跑过多
 #: x265/VMAF 预览；硬件编码另有硬件编码锁串行，默认视频并发为 1）。
 VIDEO_PREVIEW_CONCURRENCY = 2
@@ -344,8 +353,12 @@ def _run_video_quality_selection(
     item: dict,
     probe: VideoProbe,
     hardware_capability: hardware.HardwareCapability | None = None,
+    cancel_check: Callable[[], bool] | None = None,
 ) -> video_quality.VideoTargetDecision:
-    """预检阶段调用视频源质量自适应选择器；任何失败/异常都转为可回退决策。"""
+    """预检阶段调用视频源质量自适应选择器；任何失败/异常都转为可回退决策。
+
+    用户取消是例外：向上抛出 :class:`PreflightCancelled`，由预检统一中止并标记任务取消。
+    """
     preset = str(job.get("preset") or "").strip().lower()
     min_saving = _job_min_saving_ratio(job, MediaMode.VIDEO)
     backend = video_quality.BACKEND_X265
@@ -379,7 +392,7 @@ def _run_video_quality_selection(
 
     try:
         with _VIDEO_PREVIEW_SEMAPHORE:
-            return video_quality.select_video_target(
+            decision = video_quality.select_video_target(
                 tools,
                 item["original_path"],
                 probe,
@@ -389,21 +402,21 @@ def _run_video_quality_selection(
                 nvenc_tune=nvenc_tune,
                 hwaccel=hwaccel,
                 min_saving_ratio=min_saving,
-                cancel_check=None,
+                cancel_check=cancel_check,
                 allow_fallback=True,
                 source_size_bytes=int(item["source_size"]),
             )
     except video_quality.VideoQualityCancelled as exc:
-        return _make_video_fallback_decision(
-            preset, backend, "cancelled", str(exc), min_saving_ratio=min_saving,
-            cancelled=True, x265_preset=x265_preset, nvenc_tune=nvenc_tune,
-        )
+        raise PreflightCancelled("预检已取消") from exc
     except Exception as exc:
         return _make_video_fallback_decision(
             preset, backend, "selector_error",
             f"视频源质量自适应选择异常：{type(exc).__name__}: {exc}",
             min_saving_ratio=min_saving, x265_preset=x265_preset, nvenc_tune=nvenc_tune,
         )
+    if decision.cancelled or (cancel_check is not None and cancel_check()):
+        raise PreflightCancelled("预检已取消")
+    return decision
 
 
 def _video_low_gain_message(
@@ -655,8 +668,11 @@ def _video_metadata_unsupported_reason(probe: VideoProbe) -> str | None:
 
 def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                   exif_pool: exiftool.ExifToolPool | None = None,
-                  hardware_capability: hardware.HardwareCapability | None = None) -> bool:
+                  hardware_capability: hardware.HardwareCapability | None = None,
+                  cancel_check: Callable[[], bool] | None = None) -> bool:
     """Fill source quality + effective params. Return True when the item stays a candidate."""
+    if cancel_check is not None and cancel_check():
+        raise PreflightCancelled("预检已取消")
     mode = job["mode"]
     # F0 conflict: target and same-name backup already exist. Never overwrite.
     if item["backup_path"]:
@@ -755,7 +771,8 @@ def _analyze_item(store: JobStore, fs, tools: ToolSet, job: dict, item: dict,
                     return False
             if adaptive_on and preset_key in VIDEO_ADAPTIVE_PRESETS:
                 decision = _run_video_quality_selection(
-                    tools, job, item, probe, hardware_capability
+                    tools, job, item, probe, hardware_capability,
+                    cancel_check=cancel_check,
                 )
                 selection_params = _video_selection_params(
                     decision, target_mode=preset_key
@@ -1013,12 +1030,19 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
     # Extreme folders can contain thousands of files with incompatible metadata;
     # cap the detail list and expose aggregated field counts instead.
     metadata_unsupported_items = metadata_unsupported_all[:20]
-    video_quality_selections = _collect_video_quality_selections(items)
+    video_quality_selections_all = _collect_video_quality_selections(items)
     selected_video = [
-        s for s in video_quality_selections if not s["fallback"] and not s["skipped"]
+        s for s in video_quality_selections_all if not s["fallback"] and not s["skipped"]
     ]
-    skipped_video = [s for s in video_quality_selections if s["skipped"]]
-    fallback_video = [s for s in video_quality_selections if s["fallback"]]
+    skipped_video = [s for s in video_quality_selections_all if s["skipped"]]
+    fallback_video = [s for s in video_quality_selections_all if s["fallback"]]
+    video_quality_selection_total = len(video_quality_selections_all)
+    video_quality_selections = video_quality_selections_all[
+        :VIDEO_QUALITY_SELECTION_ITEM_LIMIT
+    ]
+    video_quality_selections_truncated = (
+        video_quality_selection_total > VIDEO_QUALITY_SELECTION_ITEM_LIMIT
+    )
     if selected_video:
         warnings.append(
             f"视频源质量自适应：{len(selected_video)} 个文件已用抽段试编码选择目标参数；"
@@ -1038,6 +1062,11 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
         warnings.append(
             f"另有 {len(fallback_video) - 5} 个视频源质量自适应试编码回退，均已使用基线参数。"
         )
+    if video_quality_selections_truncated:
+        warnings.append(
+            f"视频源质量自适应明细仅展示前 {len(video_quality_selections)} 个，"
+            f"共 {video_quality_selection_total} 个；完整逐文件明细见逐文件有效参数与任务报告。"
+        )
     cleanup_description = path_policy.cleanup_mode_description(cleanup_enum(job["cleanup"]))
     if trash_root:
         cleanup_description += f" 当前回收站目录：{trash_root}"
@@ -1053,7 +1082,8 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
             sorted(metadata_unsupported_field_counts.items(), key=lambda kv: (-kv[1], kv[0]))
         ),
         "video_quality_selections": video_quality_selections,
-        "video_quality_selection_count": len(video_quality_selections),
+        "video_quality_selection_count": video_quality_selection_total,
+        "video_quality_selections_truncated": video_quality_selections_truncated,
         "video_quality_fallback_count": len(fallback_video),
         "video_quality_skipped_count": len(skipped_video),
         "allow_metadata_loss": bool(job.get("allow_metadata_loss")),
@@ -1087,6 +1117,23 @@ def _build_preflight(store: JobStore, fs, tools: ToolSet, job: dict, scan_skippe
     }
 
 
+def _cancel_preflight_job(store: JobStore, job_id: str) -> None:
+    """取消预检：标记任务/未开始项为 CANCELLED；预检从不产生输出、journal 或清理。"""
+    try:
+        for item in store.get_items(job_id):
+            if item["state"] == FileState.QUEUED.value:
+                store.update_item(
+                    item["id"], state=FileState.CANCELLED.value,
+                    error_code=ErrorCodes.CANCELLED, error_message="预检已取消",
+                )
+        store.update_job(
+            job_id, status="CANCELLED", finished_at=utcnow(),
+            error_message="预检已取消",
+        )
+    except Exception:
+        LOGGER.exception("标记预检取消失败 job=%s", job_id)
+
+
 def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str = "image",
                        cleanup: str = "after", preset: str = DEFAULT_PRESET,
                        baseline: int | None = None, adaptive: bool = True, extract: bool = False,
@@ -1094,8 +1141,14 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
                        min_saving_ratio: float | None = None,
                        x265_preset: str | None = None,
                        video_encoder: str = "software",
-                       progress_callback: Callable[[dict], None] | None = None) -> dict:
-    """Create a job, scan + analyse + preflight it, and return the job row."""
+                       progress_callback: Callable[[dict], None] | None = None,
+                       cancel_check: Callable[[], bool] | None = None) -> dict:
+    """Create a job, scan + analyse + preflight it, and return the job row.
+
+    ``cancel_check`` 提供时会在扫描、逐文件分析（含视频源质量自适应试编码）与收尾
+    阶段被轮询；取消后抛出 :class:`PreflightCancelled`，任务与未开始项标记为
+    CANCELLED，临时预览目录清理，不产生输出、journal、清理或删除源文件。
+    """
     mode = normalize_mode(mode)
     video_encoder = hardware.normalize_video_encoder(video_encoder)
     if video_encoder == hardware.VIDEO_ENCODER_HARDWARE and mode != "video":
@@ -1112,14 +1165,28 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
     root = fs.normalize(root)
     if not fs.is_dir(root):
         raise ValueError(f"源目录不存在或不可访问：{root}")
+    if cancel_check is not None and cancel_check():
+        raise PreflightCancelled("预检已取消")
 
     job = store.create_job(root, mode, cleanup, preset, baseline, adaptive, extract, concurrency,
                            allow_metadata_loss=allow_metadata_loss,
                            min_saving_ratio=min_saving_ratio,
                            x265_preset=x265_preset,
-                           video_encoder=video_encoder)
+                           video_encoder=video_encoder,
+                           status="PREFLIGHTING")
     job_id = job["id"]
-    store.update_job(job_id, status="PREFLIGHTING")
+    # 同时响应调用方 cancel_check（Web 异步预检任务取消）与任务级
+    # cancel_requested（/api/jobs/<id>/cancel、CLI cancel），与运行期取消语义一致。
+    job_cancel_check = _cancel_requested_checker(store, job_id)
+
+    def is_cancelled() -> bool:
+        if cancel_check is not None and cancel_check():
+            return True
+        return bool(job_cancel_check())
+
+    def check_cancel() -> None:
+        if is_cancelled():
+            raise PreflightCancelled("预检已取消")
 
     def emit(phase: str, completed: int, total: int, percent: float,
              current_path: str = "", message: str = "") -> None:
@@ -1139,13 +1206,16 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
 
     hw_capability: hardware.HardwareCapability | None = None
     try:
+        check_cancel()
         emit("scan", 0, 0, 0.0, root, "开始扫描目录")
         scan = scan_tree(
             fs, root, MediaMode.IMAGE if mode == "image" else MediaMode.VIDEO,
             progress_callback=lambda count, path: emit(
                 "scan", count, 0, 0.0, path, f"已扫描 {count} 项"
             ),
+            cancel_check=is_cancelled,
         )
+        check_cancel()
         store.add_items(job_id, scan.items)
         emit("scan", scan.scanned_entries, scan.scanned_entries, 15.0, root,
              f"扫描完成，共处理 {scan.scanned_entries} 项")
@@ -1159,38 +1229,61 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
         if mode == "video" and video_encoder == hardware.VIDEO_ENCODER_HARDWARE:
             # 预检分析阶段源质量自适应试编码与最终转换共用同一硬件能力判定结果。
             hw_capability = hardware.detect_hardware(tools)
+        cancelled_during_analyze = False
         if candidates:
             exif_pool = (
                 exiftool.ExifToolPool(tools)
                 if mode == "image" and tools.exiftool else None
             )
             analyze_workers = min(8, max(1, int(concurrency)))
+            pool = ThreadPoolExecutor(max_workers=analyze_workers)
             try:
                 def analyze_one(it):
                     try:
                         _analyze_item(
                             store, fs, tools, job, it, exif_pool,
                             hardware_capability=hw_capability,
+                            cancel_check=is_cancelled,
                         )
+                    except PreflightCancelled:
+                        raise
                     except Exception as exc:
+                        if is_cancelled():
+                            raise PreflightCancelled("预检已取消") from exc
                         _fail_item(store, it, ErrorCodes.SOURCE_UNREADABLE, f"分析失败：{exc}")
-                with ThreadPoolExecutor(max_workers=analyze_workers) as pool:
-                    future_map = {pool.submit(analyze_one, it): it for it in candidates}
-                    for done_count, future in enumerate(as_completed(future_map), 1):
-                        it = future_map[future]
-                        try:
-                            future.result()
-                        except Exception as exc:
-                            _fail_item(store, it, ErrorCodes.SOURCE_UNREADABLE, f"分析失败：{exc}")
-                        emit(
-                            "analyze", done_count, total_candidates,
-                            20.0 + 70.0 * done_count / total_candidates,
-                            it.get("relative_path") or "",
-                            f"已分析 {done_count}/{total_candidates}",
-                        )
+                future_map = {pool.submit(analyze_one, it): it for it in candidates}
+                for done_count, future in enumerate(as_completed(future_map), 1):
+                    it = future_map[future]
+                    try:
+                        future.result()
+                    except PreflightCancelled:
+                        cancelled_during_analyze = True
+                    except Exception as exc:
+                        if is_cancelled():
+                            cancelled_during_analyze = True
+                        else:
+                            _fail_item(
+                                store, it, ErrorCodes.SOURCE_UNREADABLE,
+                                f"分析失败：{exc}",
+                            )
+                    if cancelled_during_analyze or is_cancelled():
+                        cancelled_during_analyze = True
+                        for pending_future in future_map:
+                            pending_future.cancel()
+                        break
+                    emit(
+                        "analyze", done_count, total_candidates,
+                        20.0 + 70.0 * done_count / total_candidates,
+                        it.get("relative_path") or "",
+                        f"已分析 {done_count}/{total_candidates}",
+                    )
             finally:
+                pool.shutdown(wait=True, cancel_futures=True)
                 if exif_pool is not None:
                     exif_pool.close()
+        if cancelled_during_analyze:
+            raise PreflightCancelled("预检已取消")
+        check_cancel()
         emit("finalize", 0, 1, 92.0, "", "生成预检结果")
 
         reasons: list[str] = []
@@ -1201,6 +1294,7 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
         else:
             from .tool_selftests import validate_tools
             reasons.extend(validate_tools(tools, mode))
+        check_cancel()
         warnings.append("空间、数量均为估算，不是实际转换结果。")
         if len(scan.items) == 0:
             warnings.append("未找到可转换候选；任务仍可开始，结果将是全部跳过。")
@@ -1225,12 +1319,19 @@ def create_and_prepare(store: JobStore, fs, tools: ToolSet, root: str, mode: str
                 )
         preflight = _build_preflight(store, fs, tools, job, scan.skipped, scan.issues,
                                      reasons, warnings, probe_result, hw_capability)
+        check_cancel()
         preflight_json = _j(preflight)
         store.update_job(job_id, preflight_json=preflight_json,
                          status="READY" if preflight["passed"] else "DRAFT",
                          error_message=None if preflight["passed"] else "；".join(reasons))
         emit("done", 1, 1, 100.0, "", "预检完成")
         return store.get_job(job_id) or {}
+    except PreflightCancelled:
+        _cancel_preflight_job(store, job_id)
+        raise
+    except ScanCancelled as exc:
+        _cancel_preflight_job(store, job_id)
+        raise PreflightCancelled("预检已取消") from exc
     except Exception as exc:
         store.update_job(job_id, status="DRAFT", error_message=f"预检失败：{exc}")
         raise
@@ -1801,6 +1902,29 @@ def _persisted_hardware_native_params(
     return hardware_native_mode, hardware_native_value
 
 
+def _persisted_nvenc_tune(
+    effective_params: dict,
+    hardware_backend: str | None,
+) -> str | None:
+    """读取预检持久化的 NVENC tune，后端不匹配/旧任务/非法值时返回 None。
+
+    预检试编码与最终整片应使用同一 ``-tune`` 参数；仅当持久化值属于已知有效值
+    （``hq`` / ``uhq``）且预检后端与当前编码后端一致时采用，否则由调用方重新探测。
+    """
+    if hardware_backend != "nvenc":
+        return None
+    selected_backend = effective_params.get("video_backend")
+    if selected_backend not in (None, "", "nvenc"):
+        return None
+    raw = effective_params.get("video_nvenc_tune")
+    if not isinstance(raw, str):
+        return None
+    value = raw.strip().lower()
+    if value not in ("hq", "uhq"):
+        return None
+    return value
+
+
 def _resolve_hardware_quality_value(
     backend: str,
     effective: int,
@@ -1907,14 +2031,16 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
         hardware_decode = capability.hwaccel
         hardware_backend = capability.backend
         encoder_name = capability.encoder_name
-        if hardware_backend == "nvenc":
-            nvenc_tune_value = hardware.nvenc_tune(tools)
     original = item["original_path"]
     final = item["final_output_path"]
     backup = item.get("backup_path")
     source_size = int(item["source_size"])
     effective_params = _load_effective_params(item)
     effective = _load_effective(item)
+    if hardware_backend == "nvenc":
+        nvenc_tune_value = _persisted_nvenc_tune(effective_params, hardware_backend)
+        if nvenc_tune_value is None:
+            nvenc_tune_value = hardware.nvenc_tune(tools)
     # v10：预检试编码选中的硬件原生参数直接沿用，避免二次映射偏差；旧任务或
     # 自定义/低质量/自适应关闭/回退路径没有原生字段时继续使用映射。
     hardware_native_mode, hardware_native_value = _persisted_hardware_native_params(

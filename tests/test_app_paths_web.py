@@ -753,3 +753,73 @@ def test_bootstrap_selects_recovered_job_and_exposes_recovery_ids(tmp_path):
     assert any(job["id"] in m for m in body["recovery_messages"])
     assert body["active_job_id"] == job["id"]
     assert store.get_job(job["id"])["status"] == "PAUSED"
+
+
+def test_web_prepare_async_cancel_propagates(tmp_path, monkeypatch):
+    import time
+    import mediaslim.engine as engine_mod
+    src = tmp_path / "src"
+    src.mkdir()
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    entered = {"flag": False}
+
+    def slow_prepare(*args, **kwargs):
+        entered["flag"] = True
+        cancel_check = kwargs.get("cancel_check")
+        assert cancel_check is not None
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            if cancel_check():
+                raise engine_mod.PreflightCancelled("预检已取消")
+            time.sleep(0.02)
+        raise AssertionError("prepare was not cancelled")
+
+    monkeypatch.setattr(engine_mod, "create_and_prepare", slow_prepare)
+    client = create_app(paths).test_client()
+    started = client.post("/api/prepare", json={
+        "root_path": str(src), "mode": "image", "cleanup": "keep",
+        "preset": "general", "adaptive": True, "async": True,
+    })
+    assert started.status_code == 202, started.get_data(as_text=True)[:300]
+    task_id = started.get_json()["taskId"]
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not entered["flag"]:
+        time.sleep(0.02)
+    assert entered["flag"]
+    cancelled = client.post(f"/api/prepare/cancel/{task_id}")
+    assert cancelled.status_code == 200
+    assert cancelled.get_json()["cancelRequested"] is True
+    state = {}
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        state = client.get(f"/api/prepare/status/{task_id}").get_json()
+        if state["status"] in ("completed", "failed", "cancelled"):
+            break
+        time.sleep(0.03)
+    assert state["status"] == "cancelled", state
+    assert state["error"] is None
+    assert client.post("/api/prepare/cancel/unknown").status_code == 404
+    page = client.get("/")
+    assert b'id="prepareCancelBtn"' in page.data
+    js = client.get("/static/app.js")
+    assert b"/api/prepare/cancel/" in js.data
+
+
+def test_web_cancel_preflight_job_requests_cancel_flag(tmp_path):
+    from mediaslim.store import JobStore
+    paths = AppPaths(str(tmp_path / "data"))
+    paths.ensure()
+    store = JobStore(paths.jobs_db)
+    root = tmp_path / "src"
+    root.mkdir()
+    job = store.create_job(
+        str(root), "image", "keep", "general", 82, True, False, 1,
+        status="PREFLIGHTING",
+    )
+    client = create_app(paths).test_client()
+    r = client.post(f"/api/jobs/{job['id']}/cancel")
+    assert r.status_code == 200
+    current = store.get_job(job["id"])
+    assert bool(current["cancel_requested"]) is True
+    assert current["status"] == "PREFLIGHTING"

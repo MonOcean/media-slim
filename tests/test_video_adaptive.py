@@ -5,6 +5,8 @@ import dataclasses
 import json
 import os
 import subprocess
+import threading
+import time
 
 import pytest
 
@@ -149,7 +151,8 @@ def test_preflight_adaptive_selection_params_and_effective_persistence(
     assert call["nvenc_tune"] is None
     assert call["hwaccel"] is None
     assert call["min_saving_ratio"] == 0.0
-    assert call["cancel_check"] is None
+    assert callable(call["cancel_check"])
+    assert call["cancel_check"]() is False
     assert call["allow_fallback"] is True
     assert call["source_size_bytes"] == item["source_size"]
 
@@ -178,6 +181,7 @@ def test_preflight_adaptive_selection_params_and_effective_persistence(
 
     pf = json.loads(job["preflight_json"])
     assert pf["video_quality_selection_count"] == 1
+    assert pf["video_quality_selections_truncated"] is False
     assert pf["video_quality_fallback_count"] == 0
     selection = pf["video_quality_selections"][0]
     assert selection["relative_path"] == "clip.mp4"
@@ -422,7 +426,8 @@ def test_preflight_hardware_selection_passes_backend_and_persists_native_params(
     assert call["x265_preset"] is None
     assert call["nvenc_tune"] == ("hq" if backend == "nvenc" else None)
     assert call["min_saving_ratio"] == 0.0
-    assert call["cancel_check"] is None
+    assert callable(call["cancel_check"])
+    assert call["cancel_check"]() is False
 
     ep = json.loads(item["effective_params_json"])
     assert ep["effective"] == canonical_crf
@@ -547,13 +552,15 @@ def test_convert_video_uses_persisted_hardware_native_params(tmp_path, monkeypat
     assert ep["video_native_mode"] == native_mode
     out = run_job(store, fs, tools, job["id"])
     item = store.get_items(job["id"])[0]
-    if item["error_code"] in ("ENCODE_FAILED", "LOW_GAIN"):
-        pytest.skip(
-            "fixture produced no usable output: " + str(item["error_code"]) + " "
-            + str(item["error_message"])
-        )
-    assert out["status"] == "COMPLETED", item["error_message"]
-    assert item["state"] == "COMMITTED"
+    assert out["status"] == "COMPLETED", (
+        f"hardware conversion did not complete: state={item['state']} "
+        f"code={item['error_code']} error={item['error_message']} "
+        f"backend={backend} native={native_mode}={native_value}"
+    )
+    assert item["state"] == "COMMITTED", (
+        f"state={item['state']} code={item['error_code']} "
+        f"error={item['error_message']} backend={backend}"
+    )
     row = store._conn().execute(
         "SELECT encoder, actual_args_json FROM attempts WHERE item_id=?",
         (item["id"],),
@@ -723,3 +730,286 @@ def test_persisted_hardware_native_params_backend_mismatch_and_legacy_fallback()
          "video_native_value": "31"}, "nvenc"
     ) == ("cq", 31)
     assert _persisted_hardware_native_params(selected_nvenc, None) == (None, None)
+
+
+# ---------------------------------------------------------------------------
+# 审查修复回归：预检取消、明细上限、nvenc_tune 持久化用于最终编码
+# ---------------------------------------------------------------------------
+
+
+def test_preflight_caps_video_quality_selection_details(tmp_path, monkeypatch):
+    root = tmp_path / "src"
+    root.mkdir()
+    count = eng.VIDEO_QUALITY_SELECTION_ITEM_LIMIT + 5
+    for i in range(count):
+        (root / f"clip{i:02d}.mp4").write_bytes(_MP4_HEADER)
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(
+        eng.video_quality, "select_video_target",
+        lambda *a, **k: _selected_decision(),
+    )
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, ToolSet(), str(root), mode="video", cleanup="keep",
+        preset="lossless", adaptive=True, extract=False, concurrency=4,
+        min_saving_ratio=0.0,
+    )
+    pf = json.loads(job["preflight_json"])
+    assert pf["video_quality_selection_count"] == count
+    assert pf["video_quality_selections_truncated"] is True
+    assert len(pf["video_quality_selections"]) == eng.VIDEO_QUALITY_SELECTION_ITEM_LIMIT
+    assert pf["video_quality_fallback_count"] == 0
+    assert pf["video_quality_skipped_count"] == 0
+    assert any(
+        "明细仅展示前" in w and f"共 {count} 个" in w
+        for w in pf["warnings"]
+    )
+    # 逐文件完整选择结果仍保存在 effective_params_json。
+    items = store.get_items(job["id"])
+    assert len(items) == count
+    for it in items:
+        ep = json.loads(it["effective_params_json"])
+        assert ep["video_selection_fallback"] is False
+        assert ep["video_canonical_crf"] == 22
+
+
+def test_preflight_cancel_propagates_to_selector_and_leaves_no_artifacts(
+    tmp_path, monkeypatch
+):
+    root = _make_root(tmp_path)
+    source = os.path.join(root, "clip.mp4")
+    cancelled = threading.Event()
+    seen: list = []
+
+    def fake_select(tools, source_path, probe, **kwargs):
+        cancel_check = kwargs.get("cancel_check")
+        seen.append(cancel_check)
+        assert callable(cancel_check)
+        assert cancel_check() is False
+        cancelled.set()
+        assert cancel_check() is True
+        raise vq.VideoQualityCancelled("已取消")
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(eng.video_quality, "select_video_target", fake_select)
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    with pytest.raises(eng.PreflightCancelled):
+        create_and_prepare(
+            store, fs, ToolSet(), root, mode="video", cleanup="after",
+            preset="lossless", adaptive=True, extract=False, concurrency=1,
+            cancel_check=cancelled.is_set,
+        )
+    assert seen and callable(seen[0])
+    jobs = store.list_jobs(10)
+    assert len(jobs) == 1
+    job = store.get_job(jobs[0]["id"])
+    assert job["status"] == "CANCELLED"
+    assert job["error_message"] == "预检已取消"
+    assert job.get("preflight_json") in (None, "")
+    items = store.get_items(job["id"])
+    assert len(items) == 1
+    assert items[0]["state"] == "CANCELLED"
+    assert items[0]["error_code"] == "CANCELLED"
+    # 源文件保持不变，不产生输出、临时文件、journal 或 metadata proof。
+    assert os.path.isfile(source)
+    assert os.listdir(root) == ["clip.mp4"]
+    assert store._conn().execute("SELECT COUNT(*) FROM journal").fetchone()[0] == 0
+    assert store._conn().execute(
+        "SELECT COUNT(*) FROM metadata_checks"
+    ).fetchone()[0] == 0
+    assert not [p for p in os.listdir(tmp_path) if p.startswith("mediaslim-vq-")]
+
+
+def test_preflight_cancel_when_selector_returns_cancelled_decision(
+    tmp_path, monkeypatch
+):
+    root = _make_root(tmp_path)
+    source = os.path.join(root, "clip.mp4")
+    cancelled = threading.Event()
+
+    def fake_select(tools, source_path, probe, **kwargs):
+        cancel_check = kwargs.get("cancel_check")
+        assert callable(cancel_check)
+        cancelled.set()
+        return vq.VideoTargetDecision(
+            backend="x265",
+            target_mode="lossless",
+            fallback=True,
+            fallback_reason="cancelled",
+            failed_reason="已取消",
+            reason="已取消",
+            cancelled=True,
+        )
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(eng.video_quality, "select_video_target", fake_select)
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    with pytest.raises(eng.PreflightCancelled):
+        create_and_prepare(
+            store, fs, ToolSet(), root, mode="video", cleanup="after",
+            preset="lossless", adaptive=True, extract=False, concurrency=1,
+            cancel_check=cancelled.is_set,
+        )
+    job = store.list_jobs(1)[0]
+    assert job["status"] == "CANCELLED"
+    assert os.path.isfile(source) and os.listdir(root) == ["clip.mp4"]
+
+
+def test_preflight_passes_callable_cancel_check_without_cancelling(
+    tmp_path, monkeypatch
+):
+    root = _make_root(tmp_path)
+    calls: list[dict] = []
+
+    def fake_select(tools, source_path, probe, **kwargs):
+        calls.append(kwargs)
+        assert callable(kwargs.get("cancel_check"))
+        assert kwargs["cancel_check"]() is False
+        return _selected_decision()
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(eng.video_quality, "select_video_target", fake_select)
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, ToolSet(), root, mode="video", cleanup="keep",
+        preset="lossless", adaptive=True, extract=False, concurrency=1,
+        min_saving_ratio=0.0, cancel_check=lambda: False,
+    )
+    assert len(calls) == 1
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "QUEUED", item["error_message"]
+    assert json.loads(item["effective_params_json"])["video_selection_fallback"] is False
+
+
+def test_convert_video_uses_persisted_nvenc_tune(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    root = tmp_path / "src"
+    root.mkdir()
+    source = root / "clip.mp4"
+    source.write_bytes(_MP4_HEADER)
+    job = store.create_job(
+        str(root), "video", "keep", "general", 24, True, False, 1,
+        video_encoder="hardware",
+    )
+    store.add_items(job["id"], [{
+        "relative_path": "clip.mp4",
+        "original_path": str(source),
+        "final_output_path": str(source),
+        "backup_path": None,
+        "cleanup_target_path": str(source),
+        "kind": "VIDEO",
+        "source_size": len(_MP4_HEADER),
+        "source_mtime_ns": 1,
+    }])
+    item = store.get_items(job["id"])[0]
+    effective_params = {
+        "effective": 24,
+        "baseline": 24,
+        "video_backend": "nvenc",
+        "video_native_mode": "cq",
+        "video_native_value": 31,
+        "video_nvenc_tune": "hq",
+    }
+    store.update_item(
+        item["id"], effective_params_json=json.dumps(effective_params),
+    )
+    item = store.get_items(job["id"])[0]
+    probe = VideoProbe(
+        format_name="mp4", size_bytes=len(_MP4_HEADER), duration_seconds=10.0,
+        video_streams=[VideoStreamInfo(
+            index=0, codec_name="h264", width=1920, height=1080,
+            pixel_format="yuv420p", bit_depth=8,
+            average_frame_rate=30.0, real_frame_rate=30.0,
+        )],
+    )
+    capability = HardwareCapability(
+        platform="windows", available=True, backend="nvenc",
+        encoder_name="hevc_nvenc", decoder_name="nvdec", hwaccel="cuda",
+        gpu_name="RTX 4070", reason="",
+        conversion_ready=True, encode_ready=True,
+    )
+    tune_calls: list[int] = []
+    monkeypatch.setattr(eng.hardware, "detect_hardware", lambda tools: capability)
+    monkeypatch.setattr(
+        eng.hardware, "nvenc_tune",
+        lambda tools: (tune_calls.append(1), "uhq")[1],
+    )
+    captured: dict = {}
+
+    def fake_run_tool_progress(cmd, timeout=None, **kwargs):
+        captured["cmd"] = cmd
+        return SimpleNamespace(returncode=1, stderr="simulated failure", stdout="")
+
+    monkeypatch.setattr(eng, "run_tool_progress", fake_run_tool_progress)
+    temp = str(root / ".mediaslim.test.tmp")
+    eng._convert_video(
+        store, fs, ToolSet(ffmpeg="ffmpeg", ffprobe="ffprobe"),
+        store.get_job(job["id"]), item, temp, source_probe=probe,
+    )
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("-tune") + 1] == "hq"
+    assert tune_calls == []  # 已持久化 tune，不再重新探测
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "FAILED" and item["error_code"] == "ENCODE_FAILED"
+
+
+def test_persisted_nvenc_tune_validation_and_fallback():
+    assert eng._persisted_nvenc_tune(
+        {"video_backend": "nvenc", "video_nvenc_tune": "hq"}, "nvenc",
+    ) == "hq"
+    assert eng._persisted_nvenc_tune(
+        {"video_backend": "nvenc", "video_nvenc_tune": " UHQ "}, "nvenc",
+    ) == "uhq"
+    # 非 nvenc 后端 / 跨后端恢复 / 旧任务 / 非法值一律忽略，由调用方重新探测。
+    assert eng._persisted_nvenc_tune(
+        {"video_backend": "nvenc", "video_nvenc_tune": "hq"}, "videotoolbox",
+    ) is None
+    assert eng._persisted_nvenc_tune(
+        {"video_backend": "videotoolbox", "video_nvenc_tune": "hq"}, "nvenc",
+    ) is None
+    assert eng._persisted_nvenc_tune({}, "nvenc") is None
+    assert eng._persisted_nvenc_tune(
+        {"video_backend": "nvenc", "video_nvenc_tune": "fast"}, "nvenc",
+    ) is None
+    assert eng._persisted_nvenc_tune(
+        {"video_backend": "nvenc", "video_nvenc_tune": 123}, "nvenc",
+    ) is None
+
+
+def test_preflight_responds_to_job_cancel_requested(tmp_path, monkeypatch):
+    root = _make_root(tmp_path)
+    source = os.path.join(root, "clip.mp4")
+    store = _store(tmp_path)
+    fs = create_filesystem()
+
+    def fake_select(tools, source_path, probe, **kwargs):
+        cancel_check = kwargs.get("cancel_check")
+        assert callable(cancel_check)
+        job = store.list_jobs(1)[0]
+        assert job["status"] == "PREFLIGHTING"
+        store.set_cancel(job["id"], True)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if cancel_check():
+                raise vq.VideoQualityCancelled("已取消")
+            time.sleep(0.05)
+        raise AssertionError("job cancel_requested was not observed")
+
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(eng.video_quality, "select_video_target", fake_select)
+    with pytest.raises(eng.PreflightCancelled):
+        create_and_prepare(
+            store, fs, ToolSet(), root, mode="video", cleanup="after",
+            preset="lossless", adaptive=True, extract=False, concurrency=1,
+        )
+    job = store.list_jobs(1)[0]
+    assert job["status"] == "CANCELLED"
+    assert os.path.isfile(source) and os.listdir(root) == ["clip.mp4"]

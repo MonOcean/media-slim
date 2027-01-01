@@ -29,6 +29,8 @@
     sampleParams: null,
     sampleLoading: false,
     prepareSeq: 0,
+    prepareTaskId: null,
+    prepareCancelBusy: false,
     sampleSeq: 0,
     sampleTimer: null,
     followLatest: true,
@@ -265,6 +267,8 @@
     if (recoveryClose) recoveryClose.addEventListener("click", dismissRecoveryNotice);
     $("#refreshHistory").addEventListener("click", async () => { await refreshJobs(); if (S.view === "history") renderHistory(); });
     $("#prepareBtn").addEventListener("click", () => prepare());
+    const prepareCancelBtn = $("#prepareCancelBtn");
+    if (prepareCancelBtn) prepareCancelBtn.addEventListener("click", () => cancelPrepare());
     $("#sampleBtn").addEventListener("click", () => startSample());
     $("#pickFolder").addEventListener("click", () => pickFolder());
     $("#rootPath").addEventListener("input", () => invalidatePrepared());
@@ -534,6 +538,21 @@
     }
   }
 
+  async function cancelPrepare() {
+    const taskId = S.prepareTaskId;
+    const btn = $("#prepareCancelBtn");
+    if (!taskId || S.prepareCancelBusy) return;
+    S.prepareCancelBusy = true;
+    if (btn) { btn.disabled = true; btn.textContent = "正在取消…"; }
+    try {
+      await postJSON("/api/prepare/cancel/" + encodeURIComponent(taskId), {});
+    } catch (err) {
+      S.prepareCancelBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = "取消预检"; }
+      toast(err.message);
+    }
+  }
+
   async function prepare() {
     if (S.busy) return;
     const cfg = collectConfig();
@@ -541,14 +560,19 @@
     S.busy = true;
     S.preflightStale = false;
     S.preflightError = "";
+    S.prepareTaskId = null;
+    S.prepareCancelBusy = false;
     const seq = S.prepareSeq;
     const btn = $("#prepareBtn");
     btn.disabled = true;
     btn.innerHTML = "<span class=\"spin\"></span>正在扫描与预检…";
     const box = $("#prepareProgress"), fill = $("#prepareProgressFill");
     const percentEl = $("#prepareProgressPercent"), textEl = $("#prepareProgressText");
+    const cancelBtn = $("#prepareCancelBtn");
+    if (cancelBtn) { cancelBtn.hidden = false; cancelBtn.disabled = false; cancelBtn.textContent = "取消预检"; }
     const phaseLabels = {
       scan: "扫描目录", analyze: "预检分析", finalize: "生成预检结果", done: "预检完成",
+      cancelled: "已取消",
     };
     const setProgress = (pct, text, indeterminate) => {
       const value = Math.max(0, Math.min(100, Number(pct || 0)));
@@ -564,6 +588,7 @@
     try {
       const started = await postJSON("/api/prepare", Object.assign({}, cfg, { async: true }));
       const taskId = started.taskId;
+      S.prepareTaskId = taskId;
       let state = started;
       while (true) {
         state = await fetchJSON("/api/prepare/status/" + encodeURIComponent(taskId));
@@ -576,10 +601,15 @@
         const label = state.message || (phaseLabels[phase] || phase);
         const count = total > 0 ? (" " + completed + "/" + total) : "";
         setProgress(pct, label + count + (current ? " · " + current : ""), indeterminate);
-        if (state.status === "completed" || state.status === "failed") break;
+        if (state.cancelRequested && cancelBtn) {
+          cancelBtn.disabled = true;
+          cancelBtn.textContent = "正在取消…";
+        }
+        if (state.status === "completed" || state.status === "failed" || state.status === "cancelled") break;
         await new Promise((resolve) => setTimeout(resolve, 300));
       }
       if (seq !== S.prepareSeq) return;
+      if (state.status === "cancelled") throw new Error("预检已取消");
       if (state.status === "failed") throw new Error(state.error || "预检失败");
       const d = state.result;
       S.newDetail = d;
@@ -595,8 +625,11 @@
       }
     } finally {
       S.busy = false;
+      S.prepareTaskId = null;
+      S.prepareCancelBusy = false;
       updatePrepareButton();
       if (box) box.hidden = true;
+      if (cancelBtn) { cancelBtn.hidden = true; cancelBtn.disabled = false; cancelBtn.textContent = "取消预检"; }
       if (fill) fill.classList.remove("is-indeterminate");
     }
   }
@@ -692,9 +725,11 @@
       html += "<div class=\"panel-box\" style=\"background:var(--danger-soft);border-color:#f1c7be\"><h3>风险提醒</h3><p>" + esc(pf.preset_risk_warning) + "</p></div>";
     }
     const vqSelections = pf.video_quality_selections || [];
+    const vqTotal = Number(pf.video_quality_selection_count ?? vqSelections.length);
     if (vqSelections.length) {
+      const vqShown = vqSelections.slice(0, 20);
       html += '<div class="panel-box video-quality-box"><h3>视频源质量自适应</h3>';
-      html += vqSelections.slice(0, 20).map((s) => {
+      html += vqShown.map((s) => {
         let line = esc(s.relative_path || "");
         if (s.fallback) {
           line += "：回退基线（" + esc(s.fallback_reason || "preview_failed") + "）";
@@ -716,8 +751,9 @@
         }
         return '<div class="hint">' + line + '</div>';
       }).join("");
-      if (vqSelections.length > 20) {
-        html += '<p class="hint">仅显示前 20 个，共 ' + vqSelections.length + ' 个；完整明细见预检 JSON 与任务报告。</p>';
+      if (pf.video_quality_selections_truncated || vqTotal > vqShown.length) {
+        html += '<p class="hint">仅显示前 ' + vqShown.length + ' 个，共 ' + vqTotal +
+          ' 个；完整逐文件明细见逐文件有效参数与任务报告。</p>';
       }
       html += '</div>';
     }
@@ -1267,6 +1303,11 @@
               e.video_native_mode + "=" + e.video_native_value +
               (e.video_metric ? " · " + String(e.video_metric).toUpperCase() + " " + Number(e.video_metric_mean || 0).toFixed(3) : "") +
               (e.video_predicted_saving_ratio != null ? " · 预估节省 " + (Number(e.video_predicted_saving_ratio) * 100).toFixed(1) + "%" : "");
+          }
+          if (e.video_selection_skipped) {
+            const skipText = "预估低收益跳过" +
+              (e.video_selection_skip_reason ? "（" + e.video_selection_skip_reason + "）" : "");
+            vqHint = vqHint ? (vqHint + " · " + skipText) : skipText;
           }
         }
       } catch (_) { /* ignore */ }

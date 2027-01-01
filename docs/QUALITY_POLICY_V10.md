@@ -2,7 +2,7 @@
 
 实现：`mediaslim/core/quality.py`；视频源质量自适应：`mediaslim/video_quality.py`；测试：`tests/test_quality_policy.py`、`tests/test_video_quality.py`、`tests/test_video_adaptive.py` 与集成测试。
 
-版本字符串 `quality-policy-v10`（v10 在 v9 基础上更新视频源质量自适应：取消按像素数 / bppf 档位无条件把有效 CRF 压到 18/20 的旧规则，`low_quality` 与 `custom` 严格保持基线；`lossless` / `general` 开启源质量自适应时，预检阶段对当前源视频抽短片段使用与最终编码一致的编码器 / 硬件后端 / 原生参数做实际试编码与 VMAF/SSIM 测量，选择满足视觉阈值且体积最小的最高 CRF / 最低质量参数；预估节省不足门槛时在预检阶段直接 `SKIPPED LOW_GAIN`；试编码失败 / 超时 / 无指标支持 / 取消回退基线策略；硬件预览与最终编码共用同一真实硬件后端与原生参数（NVENC cq / VideoToolbox q:v）。图片路径、v9 细节查表、预设表、低收益默认 10%、x265 preset 与空间估算保持不变）。
+版本字符串 `quality-policy-v10`（v10 在 v9 基础上更新视频源质量自适应：取消按像素数 / bppf 档位无条件把有效 CRF 压到 18/20 的旧规则，`low_quality` 与 `custom` 严格保持基线；`lossless` / `general` 开启源质量自适应时，预检阶段对当前源视频抽短片段使用与最终编码一致的编码器 / 硬件后端 / 原生参数做实际试编码与 VMAF/SSIM 测量，选择满足视觉阈值且体积最小的最高 CRF / 最低质量参数；预估节省不足门槛时在预检阶段直接 `SKIPPED LOW_GAIN`；试编码失败 / 超时 / 无指标支持 / 取消回退基线策略；硬件预览与最终编码共用同一真实硬件后端与原生参数（NVENC cq / VideoToolbox q:v），并沿用预检持久化的 NVENC tune。图片路径、v9 细节查表、预设表、低收益默认 10%、x265 preset 与空间估算保持不变）。
 
 ## 图片
 
@@ -44,9 +44,9 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 目标：以当前源视频抽段实际试编码 + 客观指标验证，选择满足视觉阈值下**最高 CRF / 最低质量参数（码率最小）**，而不是无条件沿用固定 CRF；避免为低收益文件做慢速整片编码。
 
-- **抽段**：按分辨率确定性均匀抽取 720p 2×2s、1080p 3×1s、4K 2×1s（短视频按实际时长减少段数）；参考片段使用 FFV1 无损重编码抽取（帧精确，禁止 `-c copy`）。
+- **抽段**：按分辨率确定性均匀抽取 720p 2×2s、1080p 3×1s、4K 2×1s（短视频按实际时长减少段数）；以**视频流时长**（而非可能被尾部更长音频/字幕拉长的容器时长）规划抽段与体积外推，避免抽段落到视频流结束之后；抽不到有效帧（含 ffmpeg 成功退出但写出 0 帧损坏 MKV）的段跳过，若所有段均无有效帧则回退 `zero_frames`，无视频流则回退 `no_video_stream`。参考片段使用 FFV1 无损重编码抽取（帧精确，禁止 `-c copy`）。
 - **预览编码**：仅编码视频流（`-an -sn -dn`），使用与最终整片相同的编码器后端、x265 preset、硬件原生参数、HDR/10-bit `pix_fmt`、颜色参数与轨道名元数据语义；临时目录在分析结束后清理。
-- **指标**：优先 `libvmaf`（VMAF），当前 ffmpeg 不支持时回退 `ssim`；两侧先将时间基统一为 `AVTB` 再以帧序号 `setpts=N` 归一化时间戳（避免 Matroska 1/1000 与 MP4 1/12800 等不同 timebase 下 `N/FRAME_RATE/TB` 浮点取整差异导致 framesync 错帧/虚假低分），并校验参考/预览帧数一致；同时检查均值与 1s 滑动窗口最低值。
+- **指标**：优先 `libvmaf`（VMAF），当前 ffmpeg 不支持时回退 `ssim`；自动指标模式下若 VMAF 运行期计算失败（如滤镜存在但缺少默认模型/日志解析失败，reason=`metrics_failed`）且尚无已验证候选，切换 SSIM 从头重评（共享同一总预算，仅切换一次），SSIM 也不可用/失败才回退基线。显式指定 `metric="vmaf"` 时运行失败不静默切换；超时与预算耗尽不切换 SSIM（避免重复耗时），也不丢弃已实测通过的候选。两侧先将时间基统一为 `AVTB` 再以帧序号 `setpts=N` 归一化时间戳（避免 Matroska 1/1000 与 MP4 1/12800 等不同 timebase 下 `N/FRAME_RATE/TB` 浮点取整差异导致 framesync 错帧/虚假低分），并校验参考/预览帧数一致（指标比较帧数不一致按 `metrics_failed` 处理）；SSIM 仅有摘要行、无逐帧统计时以参考帧数补齐帧数（`min_window == mean`，无法细分 1s 窗），仍参与阈值判断与多段合并；同时检查均值与 1s 滑动窗口最低值。
 - **目标阈值与候选范围**（与 `VIDEO_ADAPTIVE_TARGET_PROFILES` / `video_quality.TARGET_PROFILES` 一致，进入策略快照）：
 
 | 目标模式 | VMAF 均值 / 1s 窗最低 | SSIM 均值 / 1s 窗最低 | canonical CRF 候选范围 |
@@ -54,11 +54,11 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 | `lossless` | 95.0 / 93.0 | 0.990 / 0.985 | 16–32 |
 | `general` | 93.0 / 91.0 | 0.985 / 0.980 | 18–34 |
 
-- **搜索**：对候选 CRF 二分查找满足阈值（均值与窗最低同时达标）的最高 CRF，并对边界候选做实测确认；候选评估结果缓存，硬映射同原生参数复用结果；质量单调性异常会记录到原因但不丢弃已实测通过候选。
+- **搜索**：对候选 CRF 二分查找满足阈值（均值与窗最低同时达标）的最高 CRF，并对边界候选做实测确认；候选评估结果缓存，硬映射同原生参数复用结果；质量单调性异常会记录到原因但不丢弃已实测通过候选。主循环或边界确认中后续候选超时/异常时保留已有已实测通过候选（仅尚未得到任何已验证候选时才回退；取消仍立即中止并传播）。
 - **体积估算**：`video_bitrate = 预览实际字节 * 8 / 预览时长`；视频体积按源时长外推，音频/字幕按源流码率单独估计，再加 0.5% 封装余量；结果标记 `estimate_is_estimate=True` 并附带“估算值，可能有误差”说明（`ESTIMATE_NOTE`）。估算用于预检提前跳过，不替代最终实际体积校验。
 - **预估低收益跳过**：为覆盖抽段预览码率的系统性高估（短片段每段关键帧、容器开销与码率控制起始开销；实测整片输出通常比预览外推低约 4%–6%），仅当预估节省率 `< max(0, min_saving_ratio - PREFLIGHT_LOW_GAIN_MARGIN)`（`PREFLIGHT_LOW_GAIN_MARGIN = 0.05`，即默认 10% 门槛下预检跳过线为 5%）时，决策 `skipped=True`、`skip_reason="LOW_GAIN"`；预检直接 `SKIPPED / LOW_GAIN`，中文 `error_message` 记录指标、选中参数、预估节省、误差余量与估算提示，删除的只有预览临时文件，源文件保留、不创建输出/不清理。预估节省介于保守跳过线与门槛之间时不做预检跳过，继续整片编码后按真实输出体积判定（仍可能最终 `SKIPPED LOW_GAIN`）。最终整片完成后仍按真实输出体积、元数据与清理安全规则判定。
-- **回退**：缺少工具、无 VMAF+SSIM 支持、抽段/预览编码/指标失败、超时、预算耗尽、无候选满足阈值、取消或选择器异常都回退到预设基线（`adaptive` 仍为 on 时记录 `video_selection_fallback=1`、`fallback_reason` 与中文原因），不使任务失败；`VideoQualityCancelled` 记为取消回退。
-- **并发与资源**：试编码使用独立临时目录与单候选/总时间预算（标准 45s/120s，4K 120s/240s）；硬件编码复用进程内硬件编码锁串行；预检试编码进程内并发上限 `VIDEO_PREVIEW_CONCURRENCY = 2`（默认视频并发为 1）。预检本身不创建正式输出、不改源媒体。
+- **回退**：缺少工具、无 VMAF+SSIM 支持、抽段/预览编码/指标失败（含 VMAF 运行失败后 SSIM 失败）、超时、预算耗尽、无候选满足阈值、取消或选择器异常都回退到预设基线（`adaptive` 仍为 on 时记录 `video_selection_fallback=1`、`fallback_reason` 与中文原因），不使任务失败；`VideoQualityCancelled` 记为取消回退。预检阶段的用户取消例外：`create_and_prepare` 将取消传播为 `PreflightCancelled`，任务与未开始项标记 `CANCELLED`，清理临时预览目录，不产生输出、journal 或清理，不删除源文件；Web 异步预检任务提供 `POST /api/prepare/cancel/<taskId>` 与界面取消按钮，同时复用任务级 `/api/jobs/<id>/cancel`（`cancel_requested`）。
+- **并发与资源**：试编码使用独立临时目录与单候选/总时间预算（标准 45s/120s，4K 120s/240s）；硬件编码复用进程内硬件编码锁串行；预检试编码进程内并发上限 `VIDEO_PREVIEW_CONCURRENCY = 2`（默认视频并发为 1）。预检本身不创建正式输出、不改源媒体；预检扫描、逐文件分析与视频试编码轮询取消检查（Web 异步预检任务取消事件与任务 `cancel_requested`），取消后等待在途预览子进程中止并清理临时目录。
 - **不改安全规则**：试编码结果只决定编码参数；F4–F8 元数据、解码、低收益、提交、清理与崩溃恢复规则不变。已选定的 CRF/原生参数不会为了通过低收益门槛再被降低。
 
 ### 视频码率的来源顺序
@@ -103,7 +103,7 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 硬件编码（高级选项“视频编码方式：硬件加速”，支持 Windows NVIDIA RTX 30 系及以上 / macOS Apple M1 及以上）的源质量自适应遵循与软件相同的原则：
 
-- 预检使用**真实硬件后端**（NVENC / VideoToolbox）与最终编码相同的原生参数做抽段试编码与 VMAF/SSIM 测量，候选通过 `hardware_quality_params(backend, canonical_crf)` 映射到原生参数（`cq` / `q:v`），选中结果持久化 `mode` / `value` / `canonical_crf`；最终整片直接使用该原生值，不再用 `hardware_quality_params(effective)` 二次映射，避免偏差。
+- 预检使用**真实硬件后端**（NVENC / VideoToolbox）与最终编码相同的原生参数做抽段试编码与 VMAF/SSIM 测量，候选通过 `hardware_quality_params(backend, canonical_crf)` 映射到原生参数（`cq` / `q:v`），选中结果持久化 `mode` / `value` / `canonical_crf`；最终整片直接使用该原生值，不再用 `hardware_quality_params(effective)` 二次映射，避免偏差。预检解析的 NVENC tune 持久化在 `video_nvenc_tune`，最终整片优先沿用该值（仅接受 `hq` / `uhq` 且后端一致；否则重新探测），保证预览与正式编码参数一致。
 - 硬件预览编码沿用最终编码的编码器与参数：NVENC `hevc_nvenc -profile:v main -preset p7 -tune uhq（不支持时 hq）-rc vbr -cq <值> -b:v 0 -pix_fmt yuv420p`；VideoToolbox `hevc_videotoolbox -profile:v main -q:v <值> -b:v 0 -allow_sw 0 -realtime 0 -prio_speed 0 -pix_fmt yuv420p`；硬件编码锁保证预览/正式编码串行。
 - `low_quality` / `custom` / `adaptive=False` / 试编码回退 / 旧任务仍使用 `community-hardware-v1` 的 CRF→原生参数映射（provisional / 社区经验基线，未完成真实设备矩阵标定）：standard `NVENC CQ = clamp(19, 51, 有效CRF + 3)`、`VideoToolbox q:v = clamp(45, 75, 82 - 有效CRF)`；lossless（有效 CRF <= 18）`NVENC CQ = clamp(19, 51, 有效CRF + 2)`、`VideoToolbox q:v = clamp(45, 75, 82 - 有效CRF + 4)`。
 - 硬件模式仅接受 H.264 / HEVC、8-bit 4:2:0 SDR 源；HDR、Dolby Vision、10-bit SDR、非 4:2:0 与其他源编码直接 `SKIPPED` 并保留源文件（`HARDWARE_HDR_UNSUPPORTED` / `HARDWARE_UNSUPPORTED_FORMAT`）；硬件不可用或未就绪不静默回退软件编码（预检阻断；试编码选择器记录回退基线并等待预检阻断）。硬件模式强制单任务并发 1；输出校验继续使用软件解码；元数据逐字段校验、低收益门槛、F0–F8 清理安全规则不变。
@@ -137,7 +137,7 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 - 视频试样继续截取 2–10 秒片段做对比，不创建 job/item/journal/proof，不写源目录。
 - `adaptive=False`、`low_quality`、`custom`：按 v10 基线（27 / 用户值 / 24），不做试编码选择。
 - `lossless` / `general` + `adaptive=True`：在试样片段上复用 `video_quality.select_video_target`（较小预算 `SAMPLE_VIDEO_PREVIEW_PER_CANDIDATE_TIMEOUT = 25s`、`SAMPLE_VIDEO_PREVIEW_TOTAL_BUDGET = 75s`）；软件路径的试编码与试样片段编码均使用 `x265_preset="ultrafast"`，硬件路径使用同一硬件后端与原生参数并直接用于试样片段编码；试编码失败/超时会回退基线并写入 warnings。
-- 试样 manifest / UI 展示 `effective`、`selection_reason`、指标（均值/最低窗/阈值）、选中参数与预估节省率/估算说明；试样预估节省基于试样片段的预览码率与片段体积估算。若预估节省低于预检保守跳过线（门槛 − 5% 估算误差余量），只提示“正式任务预检可能直接跳过”，试样仍生成对比片段。
+- 试样 manifest / UI 展示 `effective`、`selection_reason`、指标（均值/最低窗/阈值）、选中参数与预估节省率/估算说明；试样预估节省基于试样片段的预览码率与片段体积估算。若预估节省低于预检保守跳过线（门槛 − 5% 估算误差余量），只提示“正式任务预检可能直接跳过”，试样仍生成对比片段。`create_sample` / `_sample_video` 接受可选 `cancel_check` 并透传给扫描与 `select_video_target`；取消时抛出 `SampleCancelled` 并清理本次 `samples/<id>/` 缓存目录，不触碰源文件。
 - 硬件不可用时试样按原有逻辑提示并回退软件 x265 预览；M1 以下或非受支持 GPU 仍拒绝硬件任务。
 
 ## 预检空间估算（分段经验模型，未标定）
@@ -179,8 +179,8 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 - 体积估算：`video_predicted_output_bytes`、`video_predicted_saving_ratio`、`video_estimate_is_estimate`、`video_estimate_note`；
 - 回退/跳过与原因：`video_selection_fallback`、`video_selection_fallback_reason`、`video_selection_cancelled`、`video_selection_skipped`、`video_selection_skip_reason`、`video_selection_reason`、`video_selection_seconds`。
 
-预检 JSON 新增 `video_quality_selections`（逐文件选择/回退/跳过记录，含原因、指标、阈值、选中参数、预估字节/节省率与估算说明）、`video_quality_selection_count`、`video_quality_fallback_count`、`video_quality_skipped_count`，并在 warnings 中汇总成功选择、预检低收益跳过与回退原因。
+预检 JSON 新增 `video_quality_selections`（逐文件选择/回退/跳过记录明细，最多 20 条，含原因、指标、阈值、选中参数、预估字节/节省率与估算说明）、`video_quality_selection_count`（完整总数）、`video_quality_selections_truncated`（明细是否截断）、`video_quality_fallback_count`、`video_quality_skipped_count`，并在 warnings 中汇总成功选择、预检低收益跳过与回退原因；超过 20 个视频时预检 JSON/API 只保留前 20 条明细并给出截断提示，完整逐文件记录仍保存在每个 item 的 `effective_params_json` 与任务报告 manifest 中。
 
-任务报告每文件包含 `source_quality_json` 与 `effective_params_json`；预检 JSON / 任务报告包含完整逐文件视频选择详情，Web UI 预检面板展示视频源质量自适应选择/回退/低收益跳过摘要，结果表展示每文件状态、有效参数与视频选择/回退提示。
+任务报告每文件包含 `source_quality_json` 与 `effective_params_json`；预检 JSON 的 `video_quality_selections` 明细最多 20 条（完整逐文件记录见每个 item 的 `effective_params_json` 与任务报告 manifest），Web UI 预检面板展示视频源质量自适应选择/回退/低收益跳过摘要并在截断时提示总数，结果表展示每文件状态、有效参数与视频选择/回退/低收益跳过提示。
 
 修改这些常量必须同时更新本文件、快照测试并提升版本号，不能静默改变旧任务报告。

@@ -1,13 +1,14 @@
-"""视频源质量自适应（Phase 1）：预览抽段、VMAF/SSIM 度量与目标编码参数选择。
+"""视频源质量自适应：预览抽段、VMAF/SSIM 度量与目标编码参数选择。
 
-本模块只做独立分析与决策，不读写任务库、不改源文件、不集成到引擎流程
-（Phase 2 才接入 engine/sample 与策略）。设计要点：
+本模块由引擎预检（``engine._run_video_quality_selection``）与试样
+（``sample._sample_video``）调用；自身不读写任务库、不改源文件。设计要点：
 
 - 抽段：确定性均匀取 2–3 段，按分辨率控制预算，使用帧精确重编码抽取参考片段
-  （FFV1 无损，禁止 ``-c copy`` 关键帧不精确）。
+  （FFV1 无损，禁止 ``-c copy`` 关键帧不精确）；以视频流时长而非容器时长规划，
+  跳过抽不到有效帧的 0 帧段。
 - 预览编码：与最终编码器/后端/preset 保持一致，仅编码视频流（``-an -sn -dn``），
   沿用现有 HDR/10-bit/pix_fmt、颜色参数与轨道名元数据语义。
-- 指标：优先 VMAF（libvmaf），不可用时回退 SSIM；两侧先统一时间基
+- 指标：优先 VMAF（libvmaf），不可用或运行期计算失败时回退 SSIM；两侧先统一时间基
   ``settb=AVTB`` 再按帧序号 ``setpts=N`` 归一化时间戳（避免不同容器 timebase 下
   ``N/FRAME_RATE/TB`` 浮点取整误差导致 framesync 错帧）；校验源/预览帧数一致。
 - 体积估算：预览视频实际字节 / 时长外推视频码率，音频/字幕按源流码率单独估计，
@@ -25,7 +26,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Sequence
 
 from . import hardware
@@ -1316,8 +1317,17 @@ def estimate_output(
 
 
 def _source_duration(probe: VideoProbe) -> float:
-    for candidate in (probe.duration_seconds,
-                      getattr(probe.primary_video, "duration_seconds", None)):
+    """返回用于抽段/体积外推的源时长，优先视频流时长而非容器时长。
+
+    容器时长可能被尾部更长的音频/字幕流拉长（例如 1 秒视频 + 10 秒音频），
+    以容器时长规划抽段会落到视频结束之后，抽不出有效帧。
+    """
+    video = probe.primary_video
+    candidates = [
+        getattr(video, "duration_seconds", None) if video is not None else None,
+        probe.duration_seconds,
+    ]
+    for candidate in candidates:
         try:
             value = float(candidate) if candidate is not None else 0.0
         except (TypeError, ValueError):
@@ -1492,6 +1502,36 @@ def _validate_budget(value: Any, label: str) -> float:
     return number
 
 
+def _normalize_measured_metrics(
+    metrics: PreviewMetrics,
+    metric: str,
+    reference_frames: int,
+) -> PreviewMetrics:
+    """校验实测指标帧数并兼容 SSIM 摘要行路径。
+
+    ``parse_ssim_stats`` 在只有摘要行（无逐帧 ``n:`` 行）时返回 ``frames=0``，
+    此时无法细分滑动窗口（``min_window == mean``），但比较确实覆盖了参考片段
+    的全部帧；用参考帧数补齐后继续参与阈值判断与多段加权合并。
+    """
+    if not isinstance(metrics, PreviewMetrics):
+        raise VideoQualityEvaluationError(
+            "指标测量返回了无效结果", reason="invalid_preview_result",
+        )
+    if metrics.frames == 0 and metric == METRIC_SSIM and int(reference_frames) > 0:
+        return replace(metrics, frames=int(reference_frames))
+    if metrics.frames <= 0:
+        raise VideoQualityEvaluationError(
+            f"{metric.upper()} 指标帧数为 0", reason="metrics_failed",
+        )
+    if metrics.frames != reference_frames:
+        raise VideoQualityEvaluationError(
+            f"{metric.upper()} 比较帧数不一致（参考 {reference_frames}，"
+            f"指标 {metrics.frames}）",
+            reason="metrics_failed",
+        )
+    return metrics
+
+
 def select_video_target(
     tools: ToolSet,
     source_path: str,
@@ -1562,11 +1602,15 @@ def select_video_target(
             raise ValueError("min_window_threshold 必须是有限数值")
 
     video = probe.primary_video
-    if video is None:
-        raise ValueError("视频没有视频流")
-    duration = _source_duration(probe)
-    segments = plan_preview_segments(duration, video.width, video.height)
-    tier = _resolution_tier(video.width, video.height)
+    duration = _source_duration(probe) if video is not None else 0.0
+    segments = (
+        plan_preview_segments(duration, video.width, video.height)
+        if video is not None else []
+    )
+    tier = (
+        _resolution_tier(video.width, video.height)
+        if video is not None else "1080p"
+    )
     if per_candidate_timeout is None:
         per_candidate_timeout = (
             PER_CANDIDATE_TIMEOUT_4K_SECONDS
@@ -1654,6 +1698,25 @@ def select_video_target(
         decision.mean_threshold = mean_t
         decision.min_window_threshold = min_t
 
+    def switch_metric(metric_name: str, reason_text: str) -> None:
+        """在自动指标选择下切换指标并重置阈值（VMAF 运行期失败 -> SSIM）。"""
+        nonlocal used_metric, thresholds
+        normalized = str(metric_name or "").strip().lower()
+        if normalized not in SUPPORTED_METRICS:
+            raise VideoQualityEvaluationError(
+                f"不支持的视频质量指标：{metric_name!r}", reason="invalid_metric"
+            )
+        mean_t, min_t = _resolve_thresholds(
+            target_key, normalized, mean_threshold, min_window_threshold,
+        )
+        used_metric = normalized
+        thresholds = (mean_t, min_t)
+        decision.used_metric = normalized
+        decision.mean_threshold = mean_t
+        decision.min_window_threshold = min_t
+        decision.metric_fallback = True
+        decision.metric_fallback_reason = reason_text
+
     def fail(reason_code: str, message: str, *, cancelled: bool = False) -> VideoTargetDecision:
         _set_fallback(decision, reason_code, message, cancelled=cancelled)
         decision.elapsed_seconds = time.monotonic() - started
@@ -1664,11 +1727,15 @@ def select_video_target(
         return decision
 
     # 参数/输入合法性（不是可回退的预览失败）。
+    if video is None:
+        return fail("no_video_stream", "视频没有视频流，跳过源质量自适应预览")
     if duration <= 0 or not segments:
         return fail("invalid_duration", "无法确定有效的视频时长，跳过源质量自适应预览")
 
     injected = evaluator is not None
     selected_metric: str | None = None
+    auto_metric = requested_metric == ""
+    ssim_available = False
     work_dir: str | None = None
     ref_clips: list[tuple[PreviewSegment, str, int]] = []
     fps = _source_fps(probe)
@@ -1702,6 +1769,7 @@ def select_video_target(
                     "缺少 ffmpeg/ffprobe，无法进行视频质量预览与指标测量",
                 )
             support = detect_video_metrics_support(tools)
+            ssim_available = bool(support.get("ssim"))
             if requested_metric == METRIC_VMAF:
                 if not support["vmaf"]:
                     return fail(
@@ -1742,30 +1810,46 @@ def select_video_target(
                     extract_cmd, remaining, cwd=work_dir,
                     cancel_check=cancel_check, timeout_reason="timeout",
                 )
-                if (
-                    result.returncode != 0
-                    or not os.path.isfile(ref_path)
-                    or os.path.getsize(ref_path) <= 0
-                ):
+                if result.returncode != 0:
                     detail = (result.stderr or result.stdout or "").strip()[-500:]
                     raise VideoQualityEvaluationError(
                         "无法抽取预览参考片段：" + (detail or f"ffmpeg 退出码 {result.returncode}"),
                         reason="extract_failed",
                     )
+                if not os.path.isfile(ref_path) or os.path.getsize(ref_path) <= 0:
+                    # 段落在视频流实际结束之后时 ffmpeg 可能成功退出但无有效帧。
+                    continue
                 remaining = timeout_for(total_deadline, total_deadline, "统计参考片段帧数")
-                ref_frames = count_video_frames(
-                    tools, ref_path, timeout=min(30.0, remaining),
-                    cancel_check=cancel_check,
-                )
-                if ref_frames <= 0:
-                    raise VideoQualityEvaluationError(
-                        "抽取的参考片段没有有效视频帧", reason="zero_frames",
+                try:
+                    ref_frames = count_video_frames(
+                        tools, ref_path, timeout=min(30.0, remaining),
+                        cancel_check=cancel_check,
                     )
+                except VideoQualityEvaluationError as exc:
+                    if exc.reason == "frame_count_failed":
+                        # 损坏/空 MKV（0 帧段）按无有效帧跳过该段，而非整段回退。
+                        ref_frames = 0
+                    else:
+                        raise
+                if ref_frames <= 0:
+                    try:
+                        os.unlink(ref_path)
+                    except OSError:
+                        pass
+                    continue
                 ref_clips.append((segment, ref_path, ref_frames))
 
+            if not ref_clips:
+                raise VideoQualityEvaluationError(
+                    "抽取的参考片段没有有效视频帧", reason="zero_frames",
+                )
+            decision.segments = [segment for segment, _path, _frames in ref_clips]
             if fps <= 0:
                 total_ref_frames = sum(frames for _seg, _path, frames in ref_clips)
-                planned_seconds = sum(segment.duration_seconds for segment in segments)
+                planned_seconds = sum(
+                    segment.duration_seconds
+                    for segment, _path, _frames in ref_clips
+                )
                 fps = total_ref_frames / planned_seconds if planned_seconds > 0 else 30.0
                 if not math.isfinite(fps) or fps <= 0:
                     fps = 30.0
@@ -1840,16 +1924,9 @@ def select_video_target(
                         window_seconds=DEFAULT_WINDOW_SECONDS,
                         timeout=remaining, cancel_check=cancel_check,
                     )
-                    if metrics.frames <= 0:
-                        raise VideoQualityEvaluationError(
-                            f"{metric_name.upper()} 指标帧数为 0", reason="zero_frames",
-                        )
-                    if metrics.frames != ref_frames:
-                        raise VideoQualityEvaluationError(
-                            f"{metric_name.upper()} 比较帧数不一致（参考 {ref_frames}，"
-                            f"指标 {metrics.frames}）",
-                            reason="frame_count_mismatch",
-                        )
+                    metrics = _normalize_measured_metrics(
+                        metrics, metric_name, ref_frames,
+                    )
                     parts.append(metrics)
                     total_bytes += preview_bytes
                     clip_seconds = (
@@ -1987,27 +2064,67 @@ def select_video_target(
             return real_evaluate(spec, candidate_deadline, total_deadline)
 
         # 二分搜索：CRF 越大 = 质量越低、体积越小；寻找满足阈值的最高 CRF。
+        metric_switched = False
+        search_error: VideoQualityEvaluationError | None = None
+        restart_with_ssim = False
         low, high = resolved_range
-        while low <= high:
-            _check_cancel(cancel_check)
-            if time.monotonic() >= total_deadline:
-                # 预算耗尽：若已有通过候选则仍可返回已验证结果，否则回退。
-                if best is None:
-                    return fail(
-                        "budget_exhausted",
-                        f"预览总预算耗尽（{total_budget:.0f} 秒），未找到已验证候选，回退默认策略",
-                    )
-                break
-            middle = (low + high) // 2
-            record = evaluate_crf(middle)
-            if record.passed:
-                best = record
-                low = middle + 1
-            else:
-                high = middle - 1
+        while True:
+            while low <= high:
+                _check_cancel(cancel_check)
+                if time.monotonic() >= total_deadline:
+                    # 预算耗尽：若已有通过候选则仍可返回已验证结果，否则回退。
+                    if best is None:
+                        return fail(
+                            "budget_exhausted",
+                            f"预览总预算耗尽（{total_budget:.0f} 秒），未找到已验证候选，回退默认策略",
+                        )
+                    break
+                middle = (low + high) // 2
+                try:
+                    record = evaluate_crf(middle)
+                except VideoQualityCancelled:
+                    raise
+                except VideoQualityEvaluationError as exc:
+                    # 自动指标模式下，VMAF 运行期计算失败（如缺少默认模型）且尚无已验证
+                    # 候选时，切换到 SSIM 从头重评；超时/预算耗尽不切换（避免重复耗时），
+                    # 两者共享同一总预算。已实测通过的候选绝不因后续候选失败而丢弃。
+                    if (
+                        not injected
+                        and auto_metric
+                        and not metric_switched
+                        and ssim_available
+                        and used_metric == METRIC_VMAF
+                        and best is None
+                        and (exc.reason or "") == "metrics_failed"
+                    ):
+                        switch_metric(
+                            METRIC_SSIM,
+                            f"VMAF 运行期计算失败（{exc}），自动回退使用 SSIM 阈值",
+                        )
+                        decision.candidates.clear()
+                        cache.clear()
+                        best = None
+                        metric_switched = True
+                        restart_with_ssim = True
+                        low, high = resolved_range
+                        break
+                    if best is not None:
+                        search_error = exc
+                        break
+                    raise
+                if record.passed:
+                    best = record
+                    low = middle + 1
+                else:
+                    high = middle - 1
+            if restart_with_ssim:
+                restart_with_ssim = False
+                continue
+            break
 
         # 边界确认：确保 best+1 已实测失败；若单调性异常（更高 CRF 反而通过）则继续向上确认。
-        if best is not None:
+        # 主循环因超时/失败中止但已有通过候选时，直接保留该候选，不再追加边界评估。
+        if best is not None and search_error is None:
             while best.canonical_crf < resolved_range[1]:
                 next_crf = best.canonical_crf + 1
                 if time.monotonic() >= total_deadline:
@@ -2068,6 +2185,11 @@ def select_video_target(
         ]
         if decision.metric_fallback and decision.metric_fallback_reason:
             notes.append(decision.metric_fallback_reason)
+        if search_error is not None:
+            notes.append(
+                f"后续候选评估中止（{search_error.reason or 'preview_failed'}）："
+                f"{search_error}；保留已实测通过候选（canonical_crf={best.canonical_crf}）"
+            )
         if not decision.monotonicity_ok:
             notes.append("质量单调性检查发现波动；已选候选均通过实测阈值")
         skip_cutoff = max(0.0, min_saving - PREFLIGHT_LOW_GAIN_MARGIN)

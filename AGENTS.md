@@ -17,7 +17,7 @@
 ## 代码地图
 
 - `mediaslim/core/`：`quality-policy-v10`（预设表、视觉无损跳过规则、视频自适应目标阈值/候选范围）、路径角色与排除名、回收站路径、状态机、元数据比对。
-- `mediaslim/video_quality.py`：视频源质量自适应 Phase 1 模块（抽段、试编码参数构造、VMAF/SSIM 解析、体积估算、`select_video_target` 搜索）；Phase 2 由预检/试样调用，不读写任务库、不改源文件。
+- `mediaslim/video_quality.py`：视频源质量自适应模块（抽段、试编码参数构造、VMAF/SSIM 解析、体积估算、`select_video_target` 搜索）；由预检/试样调用，不读写任务库、不改源文件。
 - `mediaslim/ports.py` + `platforms/`：`Filesystem` 端口与 Windows / macOS 适配（Linux 已移除）。
 - `mediaslim/engine.py`：扫描预检（视频源质量自适应试编码选择与预检 `LOW_GAIN` 跳过）、F0–F8、暂停/取消/继续、并发。
 - `mediaslim/recovery.py`：journal 对账（F5 / F8 / 临时文件）。

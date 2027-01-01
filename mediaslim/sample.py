@@ -31,8 +31,17 @@ from .engine import (
     _video_metadata_unsupported_reason, _video_selection_params, baseline_for,
     normalize_mode, validate_options,
 )
-from .scanner import scan_tree
+from .scanner import ScanCancelled, scan_tree
 from .tools import ToolSet, run_tool, run_tool_bytes
+
+
+class SampleCancelled(RuntimeError):
+    """试样流程被取消：清理本次试样缓存目录，不触碰源文件与正式任务数据。"""
+
+
+def _raise_if_cancelled(cancel_check) -> None:
+    if cancel_check is not None and cancel_check():
+        raise SampleCancelled("用户已取消")
 
 
 @dataclass
@@ -229,15 +238,21 @@ def _extract_frame(tools: ToolSet, source: str, at: float, dest: str,
 
 
 def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
-                   adaptive: bool, sample_id: str, preset: str) -> tuple[list[SampleItem], list[str]]:
+                   adaptive: bool, sample_id: str, preset: str,
+                   cancel_check=None) -> tuple[list[SampleItem], list[str]]:
     warnings: list[str] = []
     items: list[SampleItem] = []
     sample_dir = os.path.join(samples_root(paths), sample_id)
-    scan = scan_tree(
-        fs, root, MediaMode.IMAGE,
-        max_entries=SAMPLE_SCAN_MAX_ENTRIES,
-        time_budget=SAMPLE_SCAN_TIME_BUDGET_SECONDS,
-    )
+    _raise_if_cancelled(cancel_check)
+    try:
+        scan = scan_tree(
+            fs, root, MediaMode.IMAGE,
+            max_entries=SAMPLE_SCAN_MAX_ENTRIES,
+            time_budget=SAMPLE_SCAN_TIME_BUDGET_SECONDS,
+            cancel_check=cancel_check,
+        )
+    except ScanCancelled as exc:
+        raise SampleCancelled("用户已取消") from exc
     if scan.truncated:
         warnings.append("目录较大，试样仅从部分已扫描的图片中选取")
     candidates = sorted(
@@ -246,6 +261,7 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
     )
     attempts = 0
     for candidate in candidates:
+        _raise_if_cancelled(cancel_check)
         if len(items) >= 5 or attempts >= SAMPLE_IMAGE_ATTEMPT_LIMIT:
             break
         if candidate.get("backup_path"):
@@ -366,14 +382,20 @@ def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int
 def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                   adaptive: bool, preset: str, sample_dir: str,
                   video_encoder: str = "software",
-                  hardware_capability: hardware.HardwareCapability | None = None
+                  hardware_capability: hardware.HardwareCapability | None = None,
+                  cancel_check=None
                   ) -> tuple[list[SampleItem], list[str], dict]:
     warnings: list[str] = []
-    scan = scan_tree(
-        fs, root, MediaMode.VIDEO,
-        max_entries=SAMPLE_SCAN_MAX_ENTRIES,
-        time_budget=SAMPLE_SCAN_TIME_BUDGET_SECONDS,
-    )
+    _raise_if_cancelled(cancel_check)
+    try:
+        scan = scan_tree(
+            fs, root, MediaMode.VIDEO,
+            max_entries=SAMPLE_SCAN_MAX_ENTRIES,
+            time_budget=SAMPLE_SCAN_TIME_BUDGET_SECONDS,
+            cancel_check=cancel_check,
+        )
+    except ScanCancelled as exc:
+        raise SampleCancelled("用户已取消") from exc
     if scan.truncated:
         warnings.append("目录较大，试样仅从部分已扫描的视频中选取")
     candidates = sorted(
@@ -384,6 +406,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
     chosen_probe: VideoProbe | None = None
     attempts = 0
     for candidate in candidates:
+        _raise_if_cancelled(cancel_check)
         if attempts >= SAMPLE_VIDEO_PROBE_LIMIT:
             break
         if candidate.get("backup_path"):
@@ -418,6 +441,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
         raise ValueError("没有可试样的视频")
 
     original = chosen["original_path"]
+    _raise_if_cancelled(cancel_check)
     duration = chosen_probe.duration_seconds
     if duration <= 0:
         raise ValueError("无法确定视频时长")
@@ -451,6 +475,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                              + (r2.stderr or r2.stdout or "").strip()[:300])
 
     clip_probe = mediaprobe.probe_video(tools, original_clip)
+    _raise_if_cancelled(cancel_check)
     signals = mediaprobe.video_quality_signals(chosen_probe)
     assessment = evaluate_video(signals)
     effective_obj = compute_effective_video(baseline, assessment.tier, bool(adaptive))
@@ -515,19 +540,14 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                     nvenc_tune=nvenc_tune if use_hardware else None,
                     hwaccel=hwaccel,
                     min_saving_ratio=min_saving,
-                    cancel_check=None,
+                    cancel_check=cancel_check,
                     allow_fallback=True,
                     per_candidate_timeout=SAMPLE_VIDEO_PREVIEW_PER_CANDIDATE_TIMEOUT,
                     total_budget=SAMPLE_VIDEO_PREVIEW_TOTAL_BUDGET,
                     source_size_bytes=clip_size,
                 )
         except video_quality.VideoQualityCancelled as exc:
-            decision = _make_video_fallback_decision(
-                preset_key, backend, "cancelled", str(exc),
-                min_saving_ratio=min_saving, cancelled=True,
-                x265_preset=x265_preset_for_preview,
-                nvenc_tune=nvenc_tune if use_hardware else None,
-            )
+            raise SampleCancelled("用户已取消") from exc
         except Exception as exc:
             decision = _make_video_fallback_decision(
                 preset_key, backend, "selector_error",
@@ -536,6 +556,10 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                 x265_preset=x265_preset_for_preview,
                 nvenc_tune=nvenc_tune if use_hardware else None,
             )
+        if decision.cancelled or (
+            cancel_check is not None and cancel_check()
+        ):
+            raise SampleCancelled("用户已取消")
         effective_params = _video_selection_params(decision, target_mode=preset_key)
         selection_fields = {
             "selection_reason": decision.reason or decision.failed_reason or "",
@@ -595,6 +619,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                     "正式任务预检可能直接跳过并保留源文件。"
                 )
     effective = int(effective_obj.effective)
+    _raise_if_cancelled(cancel_check)
     if use_hardware:
         assert hardware_capability is not None
         args = _video_encode_args(
@@ -655,17 +680,19 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
 
 def create_sample(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
                   preset: str = DEFAULT_PRESET, baseline: int | None = None,
-                  adaptive: bool = True, video_encoder: str = "software") -> SampleResult:
+                  adaptive: bool = True, video_encoder: str = "software",
+                  cancel_check=None) -> SampleResult:
     # Serialize cache cleanup + creation so concurrent requests cannot delete each
     # other's active sample directory.
     with _SAMPLE_LOCK:
         return _create_sample_locked(paths, fs, tools, root, mode, preset, baseline,
-                                     adaptive, video_encoder)
+                                     adaptive, video_encoder, cancel_check=cancel_check)
 
 
 def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
                           preset: str = DEFAULT_PRESET, baseline: int | None = None,
-                          adaptive: bool = True, video_encoder: str = "software") -> SampleResult:
+                          adaptive: bool = True, video_encoder: str = "software",
+                          cancel_check=None) -> SampleResult:
     mode = normalize_mode(mode)
     video_encoder = hardware.normalize_video_encoder(video_encoder)
     if video_encoder == hardware.VIDEO_ENCODER_HARDWARE and mode != "video":
@@ -686,6 +713,7 @@ def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: 
             missing.append("ffprobe")
     if missing:
         raise ValueError("缺少必需工具：" + ", ".join(missing))
+    _raise_if_cancelled(cancel_check)
     hardware_capability = None
     if mode == "video" and video_encoder == hardware.VIDEO_ENCODER_HARDWARE:
         hardware_capability = hardware.detect_hardware(tools)
@@ -708,13 +736,16 @@ def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: 
     )
     try:
         if mode == "image":
-            items, warnings = _sample_images(paths, fs, tools, root, baseline_value,
-                                             bool(adaptive), sample_id, preset)
+            items, warnings = _sample_images(
+                paths, fs, tools, root, baseline_value,
+                bool(adaptive), sample_id, preset, cancel_check=cancel_check,
+            )
         else:
             items, warnings, hardware_info = _sample_video(
                 paths, fs, tools, root, baseline_value, bool(adaptive), preset,
                 sample_dir, video_encoder=video_encoder,
                 hardware_capability=hardware_capability,
+                cancel_check=cancel_check,
             )
             result.video_encoder = hardware_info.get("video_encoder", "software")
             result.hardware_backend = hardware_info.get("hardware_backend", "")
