@@ -583,14 +583,16 @@ def test_root_lock_entry_layout_separates_content_and_lock_byte(tmp_path):
     lock = acquire_root_lock(lock_db, str(source))
     entry_path = Path(root_lock_path(lock_db, str(source)))
     try:
-        raw = entry_path.read_bytes()
-        assert len(raw) == filelock.ROOT_LOCK_SIZE
-        content = raw[: filelock.ROOT_LOCK_CONTENT_BYTES].split(b"\x00", 1)[0]
+        # Windows 字节锁为强制锁：只读取内容区，不触碰被锁定的偏移字节。
+        assert entry_path.stat().st_size == filelock.ROOT_LOCK_SIZE
+        with open(entry_path, "rb") as handle:
+            content_region = handle.read(filelock.ROOT_LOCK_CONTENT_BYTES)
+        assert len(content_region) == filelock.ROOT_LOCK_CONTENT_BYTES
+        content = content_region.split(b"\x00", 1)[0]
         expected = filelock._canonical_root(str(source)).encode("utf-8")
         assert content == expected
         # 锁字节位于内容区之外，内容区尾部为固定长度零填充。
-        assert raw[filelock.ROOT_LOCK_OFFSET:] == b"\x00"
-        assert raw[len(expected) : filelock.ROOT_LOCK_CONTENT_BYTES] == (
+        assert content_region[len(expected) :] == (
             b"\x00" * (filelock.ROOT_LOCK_CONTENT_BYTES - len(expected))
         )
         with pytest.raises(RootLockError):
