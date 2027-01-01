@@ -31,7 +31,7 @@
 
 ## 试样模式
 
-- `create_sample` 只读扫描源目录：图片按大小取 top5；视频取最大 1 个可处理视频，按分辨率自适应抽取 2–10 秒片段（流复制失败时回退 H.264 重编码片段），试样预览使用快速编码参数（同一 effective quality/CRF，更快的 x265/cwebp 预设）。v10 视频 `lossless`/`general` 自适应在试样片段上复用 `select_video_target`（较小预算；软件 `ultrafast` / 硬件同后端原生参数），manifest 记录选择原因、指标、阈值与回退/低收益提示。
+- `create_sample` 只读扫描源目录：图片按大小取 top5；视频取最大 1 个可处理视频，按分辨率自适应抽取 2–10 秒片段（流复制失败时回退 H.264 重编码片段），图片试样使用快速 cwebp 预览参数；视频试样与正式任务一致解析同一 x265 preset（`auto` → `lossless` 为 medium、其他为 fast，或用户显式选择），不再强制 `ultrafast`。v10 视频 `lossless`/`general` 自适应在试样片段上复用 `select_video_target`（较小预算；软件沿用正式任务 x265 preset / 硬件同后端原生参数），manifest 记录选择原因、指标、阈值与回退/低收益提示。视频对比帧按解码帧序号从原片与压缩片段配对抽取（而非按时间戳），避免流复制片段与重编码片段 `start_time` 差异导致抽到相邻不同帧。
 - 所有样例文件写在应用数据目录 `samples/<sampleId>/`，随新试样/启动清理；不创建 job/item/journal/metadata_checks，不触碰源目录、正式输出或清理流程。
 - 前端试样面板提供图片滑块对比、并排视频同步播放与静态帧对仗；调参可应用到新建任务表单，之后仍走正式预检与 F0–F8。
 

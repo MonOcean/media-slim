@@ -907,9 +907,11 @@ def create_app(paths: AppPaths | Runtime | None = None) -> Flask:
             )
             adaptive = bool(body.get("adaptive", True))
             video_encoder = str(body.get("video_encoder") or "software")
+            x265_preset = body.get("x265_preset")
             from ..sample import create_sample
             result = create_sample(r.paths, r.fs, r.tools, root, mode, preset,
-                                   baseline, adaptive, video_encoder=video_encoder)
+                                   baseline, adaptive, video_encoder=video_encoder,
+                                   x265_preset=x265_preset)
             return jsonify(dataclasses.asdict(result))
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400

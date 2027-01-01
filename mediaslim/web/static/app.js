@@ -849,6 +849,7 @@
       adaptive: $("#adaptive").checked,
       video_encoder: S.mode === "video"
         ? (($("#videoEncoder") && $("#videoEncoder").value) || "software") : "software",
+      x265_preset: ($("#x265Preset") && $("#x265Preset").value) || "auto",
     };
   }
 
@@ -899,6 +900,7 @@
         baseline: Number(p.baseline),
         adaptive: !!p.adaptive,
         video_encoder: p.video_encoder || "software",
+        x265_preset: p.x265_preset || "auto",
       });
       if (seq !== S.sampleSeq) return;
       S.sample = r;

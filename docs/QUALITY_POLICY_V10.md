@@ -95,7 +95,7 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 - 高级选项 / API `x265_preset` / CLI `--x265-preset` 可选 `auto`（默认）或 `veryslow`、`slower`、`slow`、`medium`、`fast`、`faster`、`veryfast`、`superfast`、`ultrafast`。
 - `auto` 按质量预设解析：`lossless` → `medium`，其他预设 → `fast`。创建任务时解析并冻结写入 `jobs.x265_preset`，预检与报告记录实际值。
-- 预检试编码与最终整片使用同一 `x265_preset`；试样对比使用快速预览 preset（`ultrafast`），其试编码与试样片段编码也使用同一 `ultrafast`，因此试样指标/体积可能与正式任务略有差异。
+- 预检试编码与最终整片使用同一 `x265_preset`；试样对比同样沿用正式任务解析后的 `x265_preset`（`auto` → `lossless` 为 medium、其他为 fast，或用户显式选择），视频试编码选择与试样片段编码使用同一 preset，不再强制 `ultrafast`，使对比图与正式成片画质一致（试样片段较短/随机抽取，指标与体积仍可能与整片略有差异）。
 - 修改 x265 preset 不改变低收益阈值，只改变编码速度与同等画质下的体积（更快 preset 体积略增）。
 - 旧任务迁移（v4 之前数据库）保持原默认映射：`lossless` → `slow`，其他 → `medium`，不会因升级改变行为。
 
@@ -136,7 +136,7 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 - 视频试样继续截取 2–10 秒片段做对比，不创建 job/item/journal/proof，不写源目录。
 - `adaptive=False`、`low_quality`、`custom`：按 v10 基线（27 / 用户值 / 24），不做试编码选择。
-- `lossless` / `general` + `adaptive=True`：在试样片段上复用 `video_quality.select_video_target`（较小预算 `SAMPLE_VIDEO_PREVIEW_PER_CANDIDATE_TIMEOUT = 25s`、`SAMPLE_VIDEO_PREVIEW_TOTAL_BUDGET = 75s`）；软件路径的试编码与试样片段编码均使用 `x265_preset="ultrafast"`，硬件路径使用同一硬件后端与原生参数并直接用于试样片段编码；试编码失败/超时会回退基线并写入 warnings。
+- `lossless` / `general` + `adaptive=True`：在试样片段上复用 `video_quality.select_video_target`（较小预算 `SAMPLE_VIDEO_PREVIEW_PER_CANDIDATE_TIMEOUT = 25s`、`SAMPLE_VIDEO_PREVIEW_TOTAL_BUDGET = 75s`）；软件路径的试编码与试样片段编码均使用与正式任务一致的解析后 `x265_preset`（`/api/samples` 接受 `x265_preset`，缺省/`auto` 按预设解析），硬件路径使用同一硬件后端与原生参数并直接用于试样片段编码；试编码失败/超时会回退基线并写入 warnings。视频对比帧按解码帧序号配对抽取原片与压缩片段（两片段帧数不一致时按共同帧序并写入 warning；帧数统计失败才回退时间戳抽帧并提示可能错帧），避免流复制片段（保留 B 帧起始偏移）与重编码片段 `start_time` 不同时按时间抽到相邻的不同帧。试样 manifest 记录解析后的 `x265_preset`。
 - 试样 manifest / UI 展示 `effective`、`selection_reason`、指标（均值/最低窗/阈值）、选中参数与预估节省率/估算说明；试样预估节省基于试样片段的预览码率与片段体积估算。若预估节省低于预检保守跳过线（门槛 − 5% 估算误差余量），只提示“正式任务预检可能直接跳过”，试样仍生成对比片段。`create_sample` / `_sample_video` 接受可选 `cancel_check` 并透传给扫描与 `select_video_target`；取消时抛出 `SampleCancelled` 并清理本次 `samples/<id>/` 缓存目录，不触碰源文件。
 - 硬件不可用时试样按原有逻辑提示并回退软件 x265 预览；M1 以下或非受支持 GPU 仍拒绝硬件任务。
 

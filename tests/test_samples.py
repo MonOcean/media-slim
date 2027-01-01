@@ -222,7 +222,7 @@ def _fake_sample_decision(**overrides):
         mode="crf",
         value=30,
         canonical_crf=30,
-        x265_preset="ultrafast",
+        x265_preset="fast",
         target_mode="general",
         used_metric="vmaf",
         mean_threshold=93.0,
@@ -267,7 +267,8 @@ def test_video_sample_adaptive_selection_persists_reason_and_metrics(tmp_path, m
     assert call["source_path"].endswith("video-original.mp4")
     assert call["target_mode"] == "general"
     assert call["backend"] == "x265"
-    assert call["x265_preset"] == "ultrafast"
+    assert call["x265_preset"] == "fast"
+    assert result.x265_preset == "fast"
     assert call["nvenc_tune"] is None and call["hwaccel"] is None
     assert call["min_saving_ratio"] == pytest.approx(0.10)
     assert call["cancel_check"] is None
@@ -478,3 +479,115 @@ def test_video_sample_cancelled_decision_aborts_and_cleans_cache(tmp_path, monke
     samples_dir = os.path.join(paths.root, "samples")
     assert not os.path.isdir(samples_dir) or os.listdir(samples_dir) == []
     assert (source / "clip.mp4").exists()
+
+
+def test_video_sample_uses_job_x265_preset_for_selection_and_encode(tmp_path, monkeypatch):
+    import mediaslim.sample as sample_mod
+    tools = _tools_or_skip()
+    _require_x265(tools)
+    source = tmp_path / "src"; source.mkdir()
+    low_bitrate = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=25",
+         "-t", "1", "-c:v", "libx264", "-b:v", "100k", "-pix_fmt", "yuv420p",
+         str(source / "clip.mp4")],
+        capture_output=True, text=True,
+    )
+    if low_bitrate.returncode != 0:
+        pytest.skip("fixture encode failed: " + low_bitrate.stderr[:200])
+    calls = []
+    decision = _fake_sample_decision(
+        x265_preset="medium", value=25, canonical_crf=25,
+    )
+
+    def fake_select(tools_arg, source_path, probe, **kwargs):
+        calls.append(kwargs)
+        return decision
+
+    encode_presets = []
+    original_encode_args = sample_mod._video_encode_args
+
+    def spy_encode_args(*args, **kwargs):
+        encode_presets.append(kwargs.get("x265_preset"))
+        return original_encode_args(*args, **kwargs)
+
+    monkeypatch.setattr(sample_mod.video_quality, "select_video_target", fake_select)
+    monkeypatch.setattr(sample_mod, "_video_encode_args", spy_encode_args)
+    paths = AppPaths(str(tmp_path / "data")); paths.ensure()
+    # lossless + auto 与正式任务一致解析为 medium，而不是试样的旧 ultrafast。
+    result = create_sample(paths, create_filesystem(), tools, str(source), "video",
+                           "lossless", None, True)
+    item = result.items[0]
+    assert result.x265_preset == "medium"
+    assert len(calls) == 1
+    assert calls[0]["x265_preset"] == "medium"
+    assert encode_presets and encode_presets[-1] == "medium"
+    assert item.effective == 25
+    loaded = load_sample(paths, result.id)
+    assert loaded.x265_preset == "medium"
+
+    with pytest.raises(ValueError):
+        create_sample(paths, create_filesystem(), tools, str(source), "video",
+                      "general", None, True, x265_preset="bogus")
+
+
+def test_sample_frame_pairs_match_frame_index_despite_start_time_offset(tmp_path):
+    import mediaslim.sample as sample_mod
+    from PIL import Image, ImageChops, ImageStat
+    import mediaslim.video_quality as vq
+
+    tools = _tools_or_skip()
+    _require_x265(tools)
+    source = tmp_path / "source.mp4"
+    r = subprocess.run([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30:duration=4",
+        "-f", "lavfi", "-i", "sine=frequency=440:duration=4",
+        "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-g", "120", "-bf", "3",
+        "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(source),
+    ], capture_output=True, text=True)
+    if r.returncode != 0 or not source.exists():
+        pytest.skip("cannot generate synthetic source: " + (r.stderr or "")[:200])
+    original_clip = tmp_path / "original.mp4"
+    converted_clip = tmp_path / "converted.mp4"
+    # 流复制片段保留 B 帧起始偏移，重编码片段会重新对齐 start_time；旧的时间戳抽帧
+    # 在边界处会选到相邻帧。按帧序号抽取必须配对同一帧。
+    subprocess.run([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", "2.37", "-i", str(source), "-t", "2.0", "-map", "0", "-c", "copy",
+        "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(original_clip),
+    ], check=True)
+    subprocess.run([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        "-i", str(original_clip), "-map", "0", "-map_metadata", "0",
+        "-c:v", "libx265", "-preset", "ultrafast", "-crf", "24",
+        "-pix_fmt", "yuv420p", "-tag:v", "hvc1", "-movflags", "+faststart",
+        "-c:a", "copy", "-max_muxing_queue_size", "4096",
+        "-fps_mode", "passthrough", "-f", "mp4", str(converted_clip),
+    ], check=True)
+
+    original_count = vq.count_video_frames(tools, str(original_clip))
+    converted_count = vq.count_video_frames(tools, str(converted_clip))
+    indices = sample_mod._sample_frame_indices(min(original_count, converted_count))
+    assert indices and indices == sorted(set(indices))
+    assert sample_mod._sample_frame_indices(25) == [6, 12, 18]
+    warnings: list[str] = []
+
+    def extract(clip, index, name):
+        dest = tmp_path / name
+        assert sample_mod._extract_frame_at_index(
+            tools, str(clip), index, str(dest), warnings
+        ), warnings
+        return Image.open(dest).convert("RGB")
+
+    def mean_diff(a, b):
+        return sum(ImageStat.Stat(ImageChops.difference(a, b)).mean) / 3.0
+
+    for index in indices[:1]:
+        orig = extract(original_clip, index, "orig.jpg")
+        conv = extract(converted_clip, index, "conv.jpg")
+        neighbor = extract(converted_clip, index + 1, "conv-next.jpg")
+        same_diff = mean_diff(orig, conv)
+        next_diff = mean_diff(orig, neighbor)
+        assert same_diff < 4.0, (same_diff, next_diff)
+        assert same_diff < next_diff * 0.75, (same_diff, next_diff)

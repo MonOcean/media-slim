@@ -23,7 +23,7 @@ from .core.models import BitrateSource, ErrorCodes, ImageQualitySignals, MediaMo
 from .core.quality import (
     DEFAULT_PRESET, LOSSLESS_IMAGE_MODES, VIDEO_ADAPTIVE_PRESETS, compute_effective_image,
     compute_effective_video, evaluate_image, evaluate_video, is_lossless_preset,
-    low_gain_threshold, video_lossless_skip_reason,
+    low_gain_threshold, resolve_x265_preset, video_lossless_skip_reason,
 )
 from .engine import (
     _VIDEO_PREVIEW_SEMAPHORE, _image_encode_args, _make_video_fallback_decision,
@@ -95,6 +95,7 @@ class SampleResult:
     video_encoder: str = "software"
     hardware_backend: str = ""
     hardware_gpu: str = ""
+    x265_preset: str = ""
 
 
 _SAMPLE_ID_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z_-]*$")
@@ -210,6 +211,7 @@ def load_sample(paths: AppPaths, sample_id: str) -> SampleResult:
         video_encoder=str(data.get("video_encoder") or "software"),
         hardware_backend=str(data.get("hardware_backend") or ""),
         hardware_gpu=str(data.get("hardware_gpu") or ""),
+        x265_preset=str(data.get("x265_preset") or ""),
     )
 
 
@@ -235,6 +237,43 @@ def _extract_frame(tools: ToolSet, source: str, at: float, dest: str,
             pass
         return False
     return True
+
+
+def _extract_frame_at_index(tools: ToolSet, source: str, frame_index: int,
+                            dest: str, warnings: list[str]) -> bool:
+    """按解码帧序号抽取对比帧，避免两侧容器 start_time 不同时抽到相邻帧。"""
+    try:
+        index = int(frame_index)
+    except (TypeError, ValueError):
+        index = -1
+    if index < 0:
+        warnings.append(f"抽取对比帧失败：非法帧序号（{os.path.basename(dest)}）")
+        return False
+    r = run_tool([
+        tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+        "-i", source, "-vf", f"select=eq(n\\,{index})", "-fps_mode", "passthrough",
+        "-frames:v", "1", "-q:v", "2", dest,
+    ], 120)
+    if r.returncode != 0 or not os.path.isfile(dest) or os.path.getsize(dest) == 0:
+        warnings.append(f"抽取对比帧失败：{os.path.basename(dest)}")
+        try:
+            if os.path.exists(dest):
+                os.unlink(dest)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _sample_frame_indices(total_frames: int) -> list[int]:
+    if total_frames <= 0:
+        return []
+    indices: list[int] = []
+    for fraction in (0.25, 0.5, 0.75):
+        index = min(total_frames - 1, max(0, int(total_frames * fraction)))
+        if index not in indices:
+            indices.append(index)
+    return indices
 
 
 def _sample_images(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
@@ -383,6 +422,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                   adaptive: bool, preset: str, sample_dir: str,
                   video_encoder: str = "software",
                   hardware_capability: hardware.HardwareCapability | None = None,
+                  x265_preset: str = "",
                   cancel_check=None
                   ) -> tuple[list[SampleItem], list[str], dict]:
     warnings: list[str] = []
@@ -513,8 +553,10 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
 
     # v10 视频试样参数：adaptive off / low_quality / custom 保持基线；
     # lossless / general 开启自适应时对同一试样片段运行与正式预检一致的
-    # select_video_target（试样使用较小预览预算与快速 x265 preset）。
+    # select_video_target（试样使用较小预览预算，软件路径沿用正式任务的
+    # x265 preset，避免 ultrafast 与正式成片画质不一致误导对比图）。
     preset_key = str(preset or "").strip().lower()
+    resolved_x265_preset = x265_preset or resolve_x265_preset(preset, None)
     selected_native_mode: str | None = None
     selected_native_value: int | None = None
     selection_fields: dict = {}
@@ -529,7 +571,7 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
         else:
             backend = video_quality.BACKEND_X265
             hwaccel = None
-            x265_preset_for_preview = "ultrafast"
+            x265_preset_for_preview = resolved_x265_preset
         try:
             with _VIDEO_PREVIEW_SEMAPHORE:
                 decision = video_quality.select_video_target(
@@ -631,28 +673,54 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
         )
     else:
         args = _video_encode_args(tools, original_clip, converted_clip, clip_probe,
-                                  effective, preset, x265_preset="ultrafast")
+                                  effective, preset, x265_preset=resolved_x265_preset)
     enc = run_tool(args, 3600)
     if enc.returncode != 0 or not os.path.isfile(converted_clip):
         raise ValueError("视频试样编码失败："
                          + (enc.stderr or enc.stdout or "").strip()[:300])
 
+    try:
+        original_frame_count = video_quality.count_video_frames(
+            tools, original_clip, timeout=120)
+        converted_frame_count = video_quality.count_video_frames(
+            tools, converted_clip, timeout=120)
+    except Exception as exc:
+        original_frame_count = 0
+        converted_frame_count = 0
+        warnings.append(
+            f"无法统计试样片段帧数，回退按时间抽帧（可能错帧）：{exc}"
+        )
+    if original_frame_count > 0 and converted_frame_count > 0:
+        common_frames = min(original_frame_count, converted_frame_count)
+        if original_frame_count != converted_frame_count:
+            warnings.append(
+                f"试样原片与压缩片段帧数不一致（{original_frame_count} vs "
+                f"{converted_frame_count}），对比帧按共同帧序抽取"
+            )
+        frame_targets = [
+            ("index", index) for index in _sample_frame_indices(common_frames)
+        ]
+    else:
+        frame_targets = [
+            ("time", length * fraction) for fraction in (0.25, 0.5, 0.75)
+        ]
+
     def extract_pair(args):
-        i, fraction = args
-        at = length * fraction
+        i, (mode, target) = args
         original_frame = f"video-frame-{i}-original.jpg"
         converted_frame = f"video-frame-{i}-converted.jpg"
-        ok_original = _extract_frame(tools, original_clip, at,
-                                     os.path.join(sample_dir, original_frame), warnings)
-        ok_converted = _extract_frame(tools, converted_clip, at,
-                                      os.path.join(sample_dir, converted_frame), warnings)
+        extractor = _extract_frame_at_index if mode == "index" else _extract_frame
+        ok_original = extractor(tools, original_clip, target,
+                                os.path.join(sample_dir, original_frame), warnings)
+        ok_converted = extractor(tools, converted_clip, target,
+                                 os.path.join(sample_dir, converted_frame), warnings)
         if ok_original and ok_converted:
             return {"original": original_frame, "converted": converted_frame}
         return None
 
     frames: list[dict[str, str]] = []
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for frame in pool.map(extract_pair, list(enumerate((0.25, 0.5, 0.75)))):
+        for frame in pool.map(extract_pair, enumerate(frame_targets)):
             if frame is not None:
                 frames.append(frame)
 
@@ -681,17 +749,20 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
 def create_sample(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
                   preset: str = DEFAULT_PRESET, baseline: int | None = None,
                   adaptive: bool = True, video_encoder: str = "software",
+                  x265_preset: str | None = None,
                   cancel_check=None) -> SampleResult:
     # Serialize cache cleanup + creation so concurrent requests cannot delete each
     # other's active sample directory.
     with _SAMPLE_LOCK:
         return _create_sample_locked(paths, fs, tools, root, mode, preset, baseline,
-                                     adaptive, video_encoder, cancel_check=cancel_check)
+                                     adaptive, video_encoder, x265_preset=x265_preset,
+                                     cancel_check=cancel_check)
 
 
 def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: str,
                           preset: str = DEFAULT_PRESET, baseline: int | None = None,
                           adaptive: bool = True, video_encoder: str = "software",
+                          x265_preset: str | None = None,
                           cancel_check=None) -> SampleResult:
     mode = normalize_mode(mode)
     video_encoder = hardware.normalize_video_encoder(video_encoder)
@@ -699,6 +770,9 @@ def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: 
         raise ValueError("硬件编码仅适用于视频任务")
     baseline_value = baseline_for(mode, preset, baseline)
     validate_options(mode, preset, baseline_value, 1)
+    resolved_x265_preset = (
+        resolve_x265_preset(preset, x265_preset) if mode == "video" else ""
+    )
     root = fs.normalize(root)
     if not fs.is_dir(root):
         raise ValueError(f"源目录不存在或不可访问：{root}")
@@ -745,11 +819,15 @@ def _create_sample_locked(paths: AppPaths, fs, tools: ToolSet, root: str, mode: 
                 paths, fs, tools, root, baseline_value, bool(adaptive), preset,
                 sample_dir, video_encoder=video_encoder,
                 hardware_capability=hardware_capability,
+                x265_preset=resolved_x265_preset,
                 cancel_check=cancel_check,
             )
             result.video_encoder = hardware_info.get("video_encoder", "software")
             result.hardware_backend = hardware_info.get("hardware_backend", "")
             result.hardware_gpu = hardware_info.get("hardware_gpu", "")
+            result.x265_preset = (
+                resolved_x265_preset if result.video_encoder == "software" else ""
+            )
         result.items = items
         result.warnings = warnings
         _write_manifest(paths, result)
