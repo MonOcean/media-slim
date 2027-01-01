@@ -136,10 +136,10 @@ python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
 
 ## 下载
 
-[v0.7.10 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.7.10)：
+[v0.7.11 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.7.11)：
 
-- `MediaSlim-0.7.10-windows-x64.zip`：Windows x64 便携包，内含 ffmpeg / ffprobe / no-WIC cwebp / ExifTool
-- `MediaSlim-0.7.10-macos-arm64.zip`：macOS arm64 `.app`
+- `MediaSlim-0.7.11-windows-x64.zip`：Windows x64 便携包，内含 ffmpeg / ffprobe / no-WIC cwebp / ExifTool
+- `MediaSlim-0.7.11-macos-arm64.zip`：macOS arm64 `.app`
 - `SHA256SUMS`：以上资产的 SHA-256
 
 Windows 包已内置所需外部工具；macOS 还需在系统中提供 `ffmpeg` / `ffprobe` / `cwebp` / `ExifTool`。
