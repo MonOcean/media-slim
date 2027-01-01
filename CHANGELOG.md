@@ -9,6 +9,10 @@
 
 ### Fixed
 
+- 修复视频源质量自适应 VMAF/SSIM 比较的时间戳归一化错帧：旧 `setpts=N/FRAME_RATE/TB` 在 Matroska 参考片段（timebase 1/1000）与 MP4 预览（1/12800）之间因浮点取整产生 1ms 级 PTS 差异，framesync 错配部分帧导致 VMAF 假性跌到 ~34（SSIM 同步偏低），使本可通过阈值的源被误回退基线；改为 `settb=AVTB,setpts=N` 按帧序号统一整数时间戳（新增真实 ffmpeg 回归测试）。
+- 预检低收益跳过增加 5 个百分点估算误差安全余量（`PREFLIGHT_LOW_GAIN_MARGIN = 0.05`，默认 10% 门槛下预检跳过线为 5%），避免抽段预览码率系统性偏高于整片实际（实测整片输出低约 4%–6%）时误跳过仍有收益的视频；介于保守线与门槛之间继续整片编码并按真实体积判定；示例/试样提示同步更新。
+- 视频自适应预览与指标比较支持相对源路径（先解析为绝对路径再切换临时工作目录），并抽出 `_persisted_hardware_native_params` 显式覆盖旧任务/跨后端不匹配回退路径。
+- Web UI 预检面板与结果表展示视频源质量自适应选择/回退/低收益跳过摘要；修正 `docs/DEVELOPMENT.md` 与 `hardware.py` 中“硬件编码未启用/仅检测”的过时说明。
 - PNG/TIFF 等源经 cwebp 编码丢失 EXIF/XMP 时，使用 ExifTool 将源元数据写入临时 WebP 并校验图像数据块摘要不变后再按原基线复核，修复 `METADATA_MISMATCH missing=[IFD0/ExifIFD...]`。
 - 新增 `MediaSlimData/logs/mediaslim.log` 运行日志（滚动文件 + faulthandler 崩溃栈 + 未捕获异常钩子），记录任务开始/结束、清理阶段及每个 F8 清理文件，便于崩溃/杀毒软件中断后定位。
 - 重复分析/特征提取支持异步任务取消（API 与界面取消按钮），并引入根目录级互斥锁协调压缩、特征提取与重复分析，按路径重叠（父子/子孙目录，如 A 与 A/B、A/B/C）阻断并发冲突；特征提取取消时回滚本次事务。

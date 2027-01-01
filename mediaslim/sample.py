@@ -590,7 +590,9 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                 saving_text = f"{saving * 100:.1f}%" if saving is not None else "未知"
                 warnings.append(
                     f"视频试样源质量自适应预估节省 {saving_text}（估算值，可能有误差）"
-                    f"低于门槛 {min_saving * 100:g}%；正式任务预检可能直接跳过并保留源文件。"
+                    f"低于门槛 {min_saving * 100:g}%"
+                    f"（已预留 {video_quality.PREFLIGHT_LOW_GAIN_MARGIN * 100:g}% 估算误差余量）；"
+                    "正式任务预检可能直接跳过并保留源文件。"
                 )
     effective = int(effective_obj.effective)
     if use_hardware:

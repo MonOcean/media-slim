@@ -46,7 +46,7 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 - **抽段**：按分辨率确定性均匀抽取 720p 2×2s、1080p 3×1s、4K 2×1s（短视频按实际时长减少段数）；参考片段使用 FFV1 无损重编码抽取（帧精确，禁止 `-c copy`）。
 - **预览编码**：仅编码视频流（`-an -sn -dn`），使用与最终整片相同的编码器后端、x265 preset、硬件原生参数、HDR/10-bit `pix_fmt`、颜色参数与轨道名元数据语义；临时目录在分析结束后清理。
-- **指标**：优先 `libvmaf`（VMAF），当前 ffmpeg 不支持时回退 `ssim`；两侧时间戳用 `setpts=N/FRAME_RATE/TB` 归一化并校验参考/预览帧数一致；同时检查均值与 1s 滑动窗口最低值。
+- **指标**：优先 `libvmaf`（VMAF），当前 ffmpeg 不支持时回退 `ssim`；两侧先将时间基统一为 `AVTB` 再以帧序号 `setpts=N` 归一化时间戳（避免 Matroska 1/1000 与 MP4 1/12800 等不同 timebase 下 `N/FRAME_RATE/TB` 浮点取整差异导致 framesync 错帧/虚假低分），并校验参考/预览帧数一致；同时检查均值与 1s 滑动窗口最低值。
 - **目标阈值与候选范围**（与 `VIDEO_ADAPTIVE_TARGET_PROFILES` / `video_quality.TARGET_PROFILES` 一致，进入策略快照）：
 
 | 目标模式 | VMAF 均值 / 1s 窗最低 | SSIM 均值 / 1s 窗最低 | canonical CRF 候选范围 |
@@ -56,7 +56,7 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 - **搜索**：对候选 CRF 二分查找满足阈值（均值与窗最低同时达标）的最高 CRF，并对边界候选做实测确认；候选评估结果缓存，硬映射同原生参数复用结果；质量单调性异常会记录到原因但不丢弃已实测通过候选。
 - **体积估算**：`video_bitrate = 预览实际字节 * 8 / 预览时长`；视频体积按源时长外推，音频/字幕按源流码率单独估计，再加 0.5% 封装余量；结果标记 `estimate_is_estimate=True` 并附带“估算值，可能有误差”说明（`ESTIMATE_NOTE`）。估算用于预检提前跳过，不替代最终实际体积校验。
-- **预估低收益跳过**：若预估节省率 `< min_saving_ratio`，决策 `skipped=True`、`skip_reason="LOW_GAIN"`；预检直接 `SKIPPED / LOW_GAIN`，中文 `error_message` 记录指标、选中参数、预估节省与估算提示，删除的只有预览临时文件，源文件保留、不创建输出/不清理。最终整片完成后仍按真实输出体积、元数据与清理安全规则判定。
+- **预估低收益跳过**：为覆盖抽段预览码率的系统性高估（短片段每段关键帧、容器开销与码率控制起始开销；实测整片输出通常比预览外推低约 4%–6%），仅当预估节省率 `< max(0, min_saving_ratio - PREFLIGHT_LOW_GAIN_MARGIN)`（`PREFLIGHT_LOW_GAIN_MARGIN = 0.05`，即默认 10% 门槛下预检跳过线为 5%）时，决策 `skipped=True`、`skip_reason="LOW_GAIN"`；预检直接 `SKIPPED / LOW_GAIN`，中文 `error_message` 记录指标、选中参数、预估节省、误差余量与估算提示，删除的只有预览临时文件，源文件保留、不创建输出/不清理。预估节省介于保守跳过线与门槛之间时不做预检跳过，继续整片编码后按真实输出体积判定（仍可能最终 `SKIPPED LOW_GAIN`）。最终整片完成后仍按真实输出体积、元数据与清理安全规则判定。
 - **回退**：缺少工具、无 VMAF+SSIM 支持、抽段/预览编码/指标失败、超时、预算耗尽、无候选满足阈值、取消或选择器异常都回退到预设基线（`adaptive` 仍为 on 时记录 `video_selection_fallback=1`、`fallback_reason` 与中文原因），不使任务失败；`VideoQualityCancelled` 记为取消回退。
 - **并发与资源**：试编码使用独立临时目录与单候选/总时间预算（标准 45s/120s，4K 120s/240s）；硬件编码复用进程内硬件编码锁串行；预检试编码进程内并发上限 `VIDEO_PREVIEW_CONCURRENCY = 2`（默认视频并发为 1）。预检本身不创建正式输出、不改源媒体。
 - **不改安全规则**：试编码结果只决定编码参数；F4–F8 元数据、解码、低收益、提交、清理与崩溃恢复规则不变。已选定的 CRF/原生参数不会为了通过低收益门槛再被降低。
@@ -130,14 +130,14 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 ### 视频自适应阈值标定说明
 
 - `lossless` / `general` 的 VMAF/SSIM 阈值与 CRF 范围来自 Phase 0 合成样本实测（见 `mediaslim/video_quality.py`），尚未用大量真实业务视频校准；阈值通过 `VIDEO_ADAPTIVE_TARGET_PROFILES`（`quality.py`）与 `TARGET_PROFILES`（`video_quality.py`）保持同步（测试校验）。
-- 抽段预算（720p 2×2s / 1080p 3×1s / 4K 2×1s）、单候选与总预算（标准 45s/120s、4K 120s/240s）、封装开销 0.5% 均为保守经验常量，后续可用真实样本调整。
+- 抽段预算（720p 2×2s / 1080p 3×1s / 4K 2×1s）、单候选与总预算（标准 45s/120s、4K 120s/240s）、封装开销 0.5%、预检低收益跳过保守余量 5 个百分点（`PREFLIGHT_LOW_GAIN_MARGIN`，与中途早停 `LOW_GAIN_EARLY_STOP_MARGIN = 0.05` 一致）均为保守经验常量，后续可用真实样本调整。
 
 ## 试样（sample）
 
 - 视频试样继续截取 2–10 秒片段做对比，不创建 job/item/journal/proof，不写源目录。
 - `adaptive=False`、`low_quality`、`custom`：按 v10 基线（27 / 用户值 / 24），不做试编码选择。
 - `lossless` / `general` + `adaptive=True`：在试样片段上复用 `video_quality.select_video_target`（较小预算 `SAMPLE_VIDEO_PREVIEW_PER_CANDIDATE_TIMEOUT = 25s`、`SAMPLE_VIDEO_PREVIEW_TOTAL_BUDGET = 75s`）；软件路径的试编码与试样片段编码均使用 `x265_preset="ultrafast"`，硬件路径使用同一硬件后端与原生参数并直接用于试样片段编码；试编码失败/超时会回退基线并写入 warnings。
-- 试样 manifest / UI 展示 `effective`、`selection_reason`、指标（均值/最低窗/阈值）、选中参数与预估节省率/估算说明；预估节省低于门槛时只提示“正式任务预检可能直接跳过”，试样仍生成对比片段。
+- 试样 manifest / UI 展示 `effective`、`selection_reason`、指标（均值/最低窗/阈值）、选中参数与预估节省率/估算说明；试样预估节省基于试样片段的预览码率与片段体积估算。若预估节省低于预检保守跳过线（门槛 − 5% 估算误差余量），只提示“正式任务预检可能直接跳过”，试样仍生成对比片段。
 - 硬件不可用时试样按原有逻辑提示并回退软件 x265 预览；M1 以下或非受支持 GPU 仍拒绝硬件任务。
 
 ## 预检空间估算（分段经验模型，未标定）
@@ -162,7 +162,7 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 - `saving = (sourceSize - outputSize) / sourceSize`
 - 每个任务可配置 `jobs.min_saving_ratio`，默认 `0.10`（10%，图片与视频相同）；CLI `--min-saving-percent`、API `min_saving_percent`、UI“最小节省 %”。
 - 要求 `sourceSize > outputSize` 且 `saving >= min_saving_ratio`；不达标 → `SKIPPED LOW_GAIN`（删临时输出、不提交、保留源）。
-- v10 视频：预检试编码估算输出体积，若预估节省率 `< min_saving_ratio`，在预检阶段直接 `SKIPPED LOW_GAIN`（中文原因包含指标、选中参数、预估节省与“估算值，可能有误差”提示；保留源文件，不启动整片编码）。最终整片完成后仍使用真实临时输出大小与同一门槛执行现有判定；中途早停规则不变（见下）。
+- v10 视频：预检试编码估算输出体积，若预估节省率 `< max(0, min_saving_ratio - 0.05)`（预留 5 个百分点估算误差余量），在预检阶段直接 `SKIPPED LOW_GAIN`（中文原因包含指标、选中参数、预估节省、误差余量与“估算值，可能有误差”提示；保留源文件，不启动整片编码）。预估节省介于保守跳过线与门槛之间时不做预检跳过，整片编码后仍以真实临时输出大小与同一门槛执行现有判定；中途早停规则不变（见下）。
 - 自适应提高质量后若变成低收益，仍跳过；**不能为通过阈值降低已经计算的有效 quality / CRF**，也不能回退到更低基线。唯一例外是 `quality-policy-v6` 起为 `lossless` 预设 JPEG 引入的源画质上限（v8 加 15 跨编码器余量、v7 下限为基线 - 20、v9 改为内容细节保守查表）：它只依据源 JPEG 质量估算降低目标 quality，使其贴合“视觉相对源无损”，不是为了达到节省阈值。v10 视频试编码按视觉阈值选择目标 CRF 是实现“相对源质量”的策略本身，选中后同样不得再为通过低收益门槛下调。
 - 阈值可调低（例如默认 10%），但降低门槛只影响是否提交/预检跳过，不会改变有效 quality/CRF。
 - 长视频编码中途早停：当编码进度 ≥ 10% 且已编码 ≥ 30 秒后，按当前临时输出大小与进度预测最终大小；若预测节省率低于 `min_saving_ratio - 0.05`（预留 5 个百分点安全余量，避免片头场景差异误判），中止 ffmpeg、删除临时文件、记录尝试并标记 `SKIPPED LOW_GAIN`，保留源文件且不提交/不清理。未触发早停的继续完整编码，最终仍以真实输出大小判定；早停不改变有效 quality/CRF。常量：`LOW_GAIN_EARLY_STOP_MIN_PROGRESS = 0.10`、`LOW_GAIN_EARLY_STOP_MIN_SECONDS = 30.0`、`LOW_GAIN_EARLY_STOP_MARGIN = 0.05`（`engine.py`）。
@@ -181,6 +181,6 @@ PNG / BMP / TIFF 等无损图**不用文件大小 / bpp 推画质**，只用分�
 
 预检 JSON 新增 `video_quality_selections`（逐文件选择/回退/跳过记录，含原因、指标、阈值、选中参数、预估字节/节省率与估算说明）、`video_quality_selection_count`、`video_quality_fallback_count`、`video_quality_skipped_count`，并在 warnings 中汇总成功选择、预检低收益跳过与回退原因。
 
-任务报告每文件包含 `source_quality_json` 与 `effective_params_json`；预检 / 结果页按档位汇总数量和有效参数范围，并可在预检 JSON / 报告 / Web UI 结果表查看逐文件原因与视频选择详情。
+任务报告每文件包含 `source_quality_json` 与 `effective_params_json`；预检 JSON / 任务报告包含完整逐文件视频选择详情，Web UI 预检面板展示视频源质量自适应选择/回退/低收益跳过摘要，结果表展示每文件状态、有效参数与视频选择/回退提示。
 
 修改这些常量必须同时更新本文件、快照测试并提升版本号，不能静默改变旧任务报告。

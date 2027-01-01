@@ -691,6 +691,36 @@
     if (pf.preset_risk_warning) {
       html += "<div class=\"panel-box\" style=\"background:var(--danger-soft);border-color:#f1c7be\"><h3>风险提醒</h3><p>" + esc(pf.preset_risk_warning) + "</p></div>";
     }
+    const vqSelections = pf.video_quality_selections || [];
+    if (vqSelections.length) {
+      html += '<div class="panel-box video-quality-box"><h3>视频源质量自适应</h3>';
+      html += vqSelections.slice(0, 20).map((s) => {
+        let line = esc(s.relative_path || "");
+        if (s.fallback) {
+          line += "：回退基线（" + esc(s.fallback_reason || "preview_failed") + "）";
+        } else if (s.mode) {
+          line += "：选中 " + esc((s.backend || "") + " " + s.mode + "=" + s.value) +
+            (s.canonical_crf != null ? "（canonical CRF " + esc(s.canonical_crf) + "）" : "");
+        }
+        if (s.metric && s.mean != null) {
+          line += " · " + esc(String(s.metric).toUpperCase()) + " 均值 " + Number(s.mean).toFixed(3) +
+            " / 1s 窗 " + Number(s.min_window).toFixed(3);
+          if (s.mean_threshold != null) {
+            line += "（阈值 " + esc(s.mean_threshold) + " / " + esc(s.min_window_threshold) + "）";
+          }
+        }
+        if (s.skipped) {
+          line += " · 预估低收益跳过" + (s.skip_reason ? "（" + esc(s.skip_reason) + "）" : "");
+        } else if (s.predicted_saving_ratio != null) {
+          line += " · 预估节省 " + (Number(s.predicted_saving_ratio) * 100).toFixed(1) + "%（估算）";
+        }
+        return '<div class="hint">' + line + '</div>';
+      }).join("");
+      if (vqSelections.length > 20) {
+        html += '<p class="hint">仅显示前 20 个，共 ' + vqSelections.length + ' 个；完整明细见预检 JSON 与任务报告。</p>';
+      }
+      html += '</div>';
+    }
     const skipGroups = pf.skipped_groups || [];
     if (skipGroups.length) {
       html += "<div class=\"panel-box skipped-groups\"><h3>已跳过文件（按原因分类）</h3>";
@@ -1224,10 +1254,21 @@
 
   function itemRowHTML(it) {
     let extra = "";
+    let vqHint = "";
     if (it.effective_params_json) {
       try {
         const e = JSON.parse(it.effective_params_json);
         if (e && e.effective != null) extra = (it.kind && it.kind !== "JPEG" && it.kind !== "PNG" && it.kind !== "TIFF" && it.kind !== "BMP" ? "CRF " : "quality ") + e.effective;
+        if (e && e.video_target_mode) {
+          if (e.video_selection_fallback) {
+            vqHint = "视频源质量自适应回退：" + (e.video_selection_fallback_reason || "preview_failed");
+          } else if (e.video_native_mode != null && e.video_native_value != null) {
+            vqHint = "源质量自适应 " + String(e.video_backend || "") + " " +
+              e.video_native_mode + "=" + e.video_native_value +
+              (e.video_metric ? " · " + String(e.video_metric).toUpperCase() + " " + Number(e.video_metric_mean || 0).toFixed(3) : "") +
+              (e.video_predicted_saving_ratio != null ? " · 预估节省 " + (Number(e.video_predicted_saving_ratio) * 100).toFixed(1) + "%" : "");
+          }
+        }
       } catch (_) { /* ignore */ }
     }
     const reason = [it.error_code, it.error_message].filter(Boolean).join(" · ");
@@ -1238,7 +1279,8 @@
     }
     const rowClass = ["ENCODING", "VERIFYING", "COMMITTING", "CLEANING"].includes(it.state) ? ' class="is-active-row"' : "";
     return '<tr' + rowClass + '><td><div class="file-name">' + esc(it.relative_path || it.file_name) + '</div>' +
-      (reason ? '<div class="file-reason">' + esc(reason) + '</div>' : "") + '</td>' +
+      (reason ? '<div class="file-reason">' + esc(reason) + '</div>' : "") +
+      (vqHint ? '<div class="file-reason">' + esc(vqHint) + '</div>' : "") + '</td>' +
       '<td><span class="status-badge ' + esc(it.tone || "muted") + '">' + esc(stateLabel) + '</span>' +
       (extra ? '<div class="file-reason">' + esc(extra) + '</div>' : "") + '</td></tr>';
   }

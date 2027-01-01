@@ -7,8 +7,9 @@
   （FFV1 无损，禁止 ``-c copy`` 关键帧不精确）。
 - 预览编码：与最终编码器/后端/preset 保持一致，仅编码视频流（``-an -sn -dn``），
   沿用现有 HDR/10-bit/pix_fmt、颜色参数与轨道名元数据语义。
-- 指标：优先 VMAF（libvmaf），不可用时回退 SSIM；两侧时间戳统一用
-  ``setpts=N/FRAME_RATE/TB`` 归一化，避免 framesync 错帧；校验源/预览帧数一致。
+- 指标：优先 VMAF（libvmaf），不可用时回退 SSIM；两侧先统一时间基
+  ``settb=AVTB`` 再按帧序号 ``setpts=N`` 归一化时间戳（避免不同容器 timebase 下
+  ``N/FRAME_RATE/TB`` 浮点取整误差导致 framesync 错帧）；校验源/预览帧数一致。
 - 体积估算：预览视频实际字节 / 时长外推视频码率，音频/字幕按源流码率单独估计，
   再加小比例封装开销；结果明确标记为估算值（可能有误差）。
 """
@@ -55,6 +56,12 @@ VMAF_N_THREADS = 8
 
 #: 体积估算的封装开销比例（视频 + 透传流体积之上的小比例余量）。
 CONTAINER_OVERHEAD_RATIO = 0.005
+#: 预检低收益跳过的估算误差安全余量（比例）。抽段预览码率通常因每段关键帧、
+#: 容器开销与短片段码率控制而略高于整片实际码率，且抽段不一定覆盖全部场景；
+#: 仅当预估节省率低于 ``min_saving_ratio - PREFLIGHT_LOW_GAIN_MARGIN`` 时才在
+#: 预检阶段跳过，避免把仍有收益的视频误跳过。最终整片完成后仍按真实输出体积
+#: 与同一门槛判定（未在预检跳过的低收益视频会在终检时跳过并保留源文件）。
+PREFLIGHT_LOW_GAIN_MARGIN = 0.05
 ESTIMATE_NOTE = (
     "体积与节省率为基于抽段预览码率外推的估算值，"
     "实际输出可能因场景复杂度、码率波动与封装差异存在误差"
@@ -990,8 +997,11 @@ def build_metric_filter_graph(
 ) -> str:
     """构造带时间戳归一化的 VMAF/SSIM filter_complex 图。
 
-    两侧时间戳/时间基不同会导致 framesync 错帧；统一用
-    ``setpts=N/FRAME_RATE/TB`` 把帧按序号重排到同一时间基。
+    参考片段（Matroska，常见 timebase 1/1000）与预览文件（MP4，常见 timebase
+    1/12800 等）时间基不同：直接用 ``setpts=N/FRAME_RATE/TB`` 时浮点除法取整会
+    让个别帧的 PTS 相差 1ms 左右（如 35/25/0.001 => 1399），导致 framesync 错帧、
+    VMAF/SSIM 出现虚假低分。这里先把两侧时间基统一为 ``AVTB`` 再以帧序号
+    ``setpts=N`` 设置 PTS，两个输入的第 n 帧 PTS 完全一致，与容器/帧率无关。
     """
     name = str(metric or "").strip().lower()
     if name not in SUPPORTED_METRICS:
@@ -999,7 +1009,9 @@ def build_metric_filter_graph(
     log_text = str(log_path or "").strip()
     if not log_text:
         raise ValueError("指标日志路径不能为空")
-    normalized = "[0:v]setpts=N/FRAME_RATE/TB[a];[1:v]setpts=N/FRAME_RATE/TB[b];"
+    normalized = (
+        "[0:v]settb=AVTB,setpts=N[a];[1:v]settb=AVTB,setpts=N[b];"
+    )
     if name == METRIC_VMAF:
         options = ["log_fmt=json", f"log_path={log_text}"]
         threads = int(n_threads) if n_threads is not None else 0
@@ -1125,6 +1137,12 @@ def measure_preview_metrics(
         raise ValueError(f"不支持的视频质量指标：{metric!r}")
     if not tools.ffmpeg:
         raise VideoQualityEvaluationError("缺少 ffmpeg，无法计算视频质量指标", reason="missing_tools")
+
+    # ffmpeg runs with ``cwd=work_dir``; callers may pass relative paths, so
+    # resolve all paths against the caller's cwd before changing directory.
+    reference_path = os.path.abspath(reference_path)
+    candidate_path = os.path.abspath(candidate_path)
+    work_dir = os.path.abspath(work_dir)
 
     token = uuid.uuid4().hex
     if log_name is None:
@@ -1514,6 +1532,10 @@ def select_video_target(
     """
     started = time.monotonic()
     normalized_backend = _normalize_backend(backend)
+    try:
+        source_path = os.path.abspath(os.fspath(source_path))
+    except TypeError as exc:
+        raise ValueError("source_path 必须是文件路径") from exc
     target_key = str(target_mode or "").strip().lower()
     if target_key not in TARGET_PROFILES and (
         crf_range is None or mean_threshold is None or min_window_threshold is None
@@ -2048,15 +2070,28 @@ def select_video_target(
             notes.append(decision.metric_fallback_reason)
         if not decision.monotonicity_ok:
             notes.append("质量单调性检查发现波动；已选候选均通过实测阈值")
+        skip_cutoff = max(0.0, min_saving - PREFLIGHT_LOW_GAIN_MARGIN)
         if (
             decision.predicted_saving_ratio is not None
-            and decision.predicted_saving_ratio < min_saving
+            and decision.predicted_saving_ratio < skip_cutoff
         ):
             decision.skipped = True
             decision.skip_reason = "LOW_GAIN"
             notes.append(
-                f"预估节省 {saving_text} 低于阈值 {min_saving * 100:g}%，"
+                f"预估节省 {saving_text} 低于阈值 {min_saving * 100:g}%"
+                f"（预留 {PREFLIGHT_LOW_GAIN_MARGIN * 100:g}% 估算误差余量后"
+                f"预检跳过线为 {skip_cutoff * 100:g}%），"
                 "标记为低收益跳过（估算值，可能有误差）"
+            )
+        elif (
+            decision.predicted_saving_ratio is not None
+            and decision.predicted_saving_ratio < min_saving
+        ):
+            notes.append(
+                f"预估节省 {saving_text} 低于阈值 {min_saving * 100:g}%，"
+                f"但未低于预检保守跳过线 {skip_cutoff * 100:g}%"
+                f"（预留 {PREFLIGHT_LOW_GAIN_MARGIN * 100:g}% 估算误差余量），"
+                "继续整片编码后按真实体积判定（估算值，可能有误差）"
             )
         else:
             notes.append(f"预估节省 {saving_text}（估算值，可能有误差）")

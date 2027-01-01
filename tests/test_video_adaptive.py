@@ -12,7 +12,9 @@ import mediaslim.engine as eng
 import mediaslim.video_quality as vq
 from mediaslim.app_paths import AppPaths
 from mediaslim.core.models import VideoProbe, VideoStreamInfo
-from mediaslim.engine import _video_encode_args, create_and_prepare, run_job
+from mediaslim.engine import (
+    _persisted_hardware_native_params, _video_encode_args, create_and_prepare, run_job,
+)
 from mediaslim.hardware import HardwareCapability, hardware_quality_params
 from mediaslim.platforms import create_filesystem
 from mediaslim.store import JobStore
@@ -269,6 +271,7 @@ def test_preflight_low_gain_estimate_skips_item_and_keeps_source(tmp_path, monke
     assert "预估节省 3.0%" in message
     assert "估算值" in message
     assert "低于门槛 10%" in message
+    assert "估算误差余量" in message
     assert "VMAF 均值 95.500" in message
     assert "保留源文件" in message
     assert os.path.isfile(source)
@@ -633,3 +636,90 @@ def test_real_software_preflight_selection_flows_into_final_encode(tmp_path):
     assert actual_args[actual_args.index("-crf") + 1] == str(selected)
     assert actual_args[actual_args.index("-preset") + 1] == "ultrafast"
     assert clip.exists() and (source / "clip.mp4").exists()
+
+
+def test_preflight_hardware_preview_fallback_uses_baseline_and_legacy_mapping(
+    tmp_path, monkeypatch
+):
+    """硬件试编码失败回退基线：不持久化原生参数，最终编码按映射从基线推导。"""
+    root = _make_root(tmp_path)
+    capability = HardwareCapability(
+        platform="macos", available=True, backend="videotoolbox",
+        encoder_name="hevc_videotoolbox", decoder_name="videotoolbox",
+        hwaccel="videotoolbox", gpu_name="Test GPU", reason="",
+        conversion_ready=True, encode_ready=True,
+    )
+    fallback = vq.VideoTargetDecision(
+        backend="videotoolbox",
+        target_mode="general",
+        fallback=True,
+        fallback_reason="preview_encode_failed",
+        failed_reason="预览编码失败：硬件编码器错误",
+        reason="预览编码失败：硬件编码器错误",
+    )
+    monkeypatch.setattr(eng.mediaprobe, "probe_video", _fake_video_probe)
+    monkeypatch.setattr(eng.hardware, "detect_hardware", lambda tools: capability)
+    monkeypatch.setattr(
+        eng.video_quality, "select_video_target", lambda *a, **k: fallback
+    )
+    store = _store(tmp_path)
+    fs = create_filesystem()
+    job = create_and_prepare(
+        store, fs, ToolSet(), root, mode="video", cleanup="keep", preset="general",
+        adaptive=True, extract=False, concurrency=1, min_saving_ratio=0.0,
+        video_encoder="hardware",
+    )
+    pf = json.loads(job["preflight_json"])
+    item = store.get_items(job["id"])[0]
+    assert item["state"] == "QUEUED", item["error_message"]
+    ep = json.loads(item["effective_params_json"])
+    assert ep["effective"] == 24  # 回退基线
+    assert ep["baseline"] == 24
+    assert ep["video_backend"] == "videotoolbox"
+    assert ep["video_native_mode"] is None
+    assert ep["video_native_value"] is None
+    assert ep["video_selection_fallback"] is True
+    assert ep["video_selection_fallback_reason"] == "preview_encode_failed"
+    assert "基线 CRF 24" in ep["reason"]
+    assert pf["video_quality_fallback_count"] == 1
+    assert pf["video_quality_selections"][0]["fallback_reason"] == "preview_encode_failed"
+
+    # 回退路径最终编码回退 community-hardware-v1 映射（baseline 24 -> q:v 58）。
+    assert _persisted_hardware_native_params(ep, "videotoolbox") == (None, None)
+    probe = _fake_video_probe(None, None)
+    args = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 24, "general",
+        hardware_backend="videotoolbox", nvenc_tune=None,
+    )
+    assert args[args.index("-q:v") + 1] == str(
+        hardware_quality_params("videotoolbox", 24)["value"]
+    )
+
+
+def test_persisted_hardware_native_params_backend_mismatch_and_legacy_fallback():
+    selected_nvenc = {
+        "video_backend": "nvenc", "video_native_mode": "cq",
+        "video_native_value": 31,
+    }
+    assert _persisted_hardware_native_params(selected_nvenc, "nvenc") == ("cq", 31)
+    # 跨后端恢复/后端不匹配：忽略另一种后端的原生参数，交由映射重新推导。
+    assert _persisted_hardware_native_params(selected_nvenc, "videotoolbox") == (
+        None, None,
+    )
+    # 旧任务 / low_quality / custom / adaptive off：无原生字段。
+    assert _persisted_hardware_native_params({}, "nvenc") == (None, None)
+    assert _persisted_hardware_native_params(
+        {"video_select_fallback": True}, "videotoolbox"
+    ) == (None, None)
+    # 损坏/非法值不抛异常，回退映射。
+    assert _persisted_hardware_native_params(
+        {"video_backend": "nvenc", "video_native_value": True}, "nvenc"
+    ) == (None, None)
+    assert _persisted_hardware_native_params(
+        {"video_backend": "nvenc", "video_native_value": "bad"}, "nvenc"
+    ) == (None, None)
+    assert _persisted_hardware_native_params(
+        {"video_backend": "nvenc", "video_native_mode": "cq",
+         "video_native_value": "31"}, "nvenc"
+    ) == ("cq", 31)
+    assert _persisted_hardware_native_params(selected_nvenc, None) == (None, None)

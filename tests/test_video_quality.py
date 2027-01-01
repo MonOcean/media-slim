@@ -477,7 +477,7 @@ def test_metric_command_normalizes_timestamps_and_uses_relative_log():
     )
     graph = cmd[cmd.index("-filter_complex") + 1]
     assert graph.startswith(
-        "[0:v]setpts=N/FRAME_RATE/TB[a];[1:v]setpts=N/FRAME_RATE/TB[b];[a][b]libvmaf="
+        "[0:v]settb=AVTB,setpts=N[a];[1:v]settb=AVTB,setpts=N[b];[a][b]libvmaf="
     )
     assert "log_fmt=json" in graph
     assert "log_path=vmaf-check.json" in graph
@@ -493,7 +493,7 @@ def test_metric_command_normalizes_timestamps_and_uses_relative_log():
     )
     ssim_graph = ssim_cmd[ssim_cmd.index("-filter_complex") + 1]
     assert ssim_graph == (
-        "[0:v]setpts=N/FRAME_RATE/TB[a];[1:v]setpts=N/FRAME_RATE/TB[b];"
+        "[0:v]settb=AVTB,setpts=N[a];[1:v]settb=AVTB,setpts=N[b];"
         "[a][b]ssim=stats_file=ssim-check.log"
     )
     with pytest.raises(ValueError):
@@ -657,6 +657,63 @@ def test_select_video_target_low_gain_marks_skipped():
     assert decision.predicted_saving_ratio is not None
     assert decision.predicted_saving_ratio < 0.10
     assert "低收益" in decision.reason
+    assert "估算误差余量" in decision.reason
+
+
+def test_select_video_target_preflight_skip_keeps_safety_margin():
+    """预估节省略低于门槛但高于保守跳过线时不预检跳过，避免抽段高估码率误跳过。"""
+    probe = _probe(
+        duration=10.0, size_bytes=10_000_000, audio_bit_rate=None,
+        total_bit_rate=None,
+    )
+    # preview_seconds=4、duration=10：video_bytes = preview_bytes * 2.5，
+    # 输出再乘 1.005 封装余量。3.75MB -> 预估节省约 5.8%；3.85MB -> 约 3.3%。
+    near_threshold = vq.select_video_target(
+        ToolSet(), "/unused.mp4", probe,
+        target_mode="lossless", backend="x265", min_saving_ratio=0.10,
+        evaluator=_linear_evaluator(
+            preview_bytes_base=3_750_000, preview_bytes_slope=0,
+            preview_seconds=4.0,
+        ),
+        source_size_bytes=10_000_000,
+    )
+    assert vq.PREFLIGHT_LOW_GAIN_MARGIN == pytest.approx(0.05)
+    assert near_threshold.fallback is False
+    assert near_threshold.predicted_saving_ratio == pytest.approx(0.0578125)
+    assert near_threshold.skipped is False
+    assert near_threshold.skip_reason == ""
+    assert "保守跳过线" in near_threshold.reason
+    assert "继续整片编码" in near_threshold.reason
+
+    clearly_low = vq.select_video_target(
+        ToolSet(), "/unused.mp4", probe,
+        target_mode="lossless", backend="x265", min_saving_ratio=0.10,
+        evaluator=_linear_evaluator(
+            preview_bytes_base=3_850_000, preview_bytes_slope=0,
+            preview_seconds=4.0,
+        ),
+        source_size_bytes=10_000_000,
+    )
+    assert clearly_low.fallback is False
+    assert clearly_low.predicted_saving_ratio == pytest.approx(0.0326875)
+    assert clearly_low.skipped is True
+    assert clearly_low.skip_reason == "LOW_GAIN"
+    assert "预检跳过线为 5%" in clearly_low.reason
+    assert "低收益" in clearly_low.reason
+
+    # 门槛低于安全余量时预检跳过线为 0：仅预估负节省在预检阶段跳过。
+    tiny_threshold = vq.select_video_target(
+        ToolSet(), "/unused.mp4", probe,
+        target_mode="lossless", backend="x265", min_saving_ratio=0.02,
+        evaluator=_linear_evaluator(
+            preview_bytes_base=3_900_000, preview_bytes_slope=0,
+            preview_seconds=4.0,
+        ),
+        source_size_bytes=10_000_000,
+    )
+    assert tiny_threshold.predicted_saving_ratio is not None
+    assert tiny_threshold.predicted_saving_ratio > 0
+    assert tiny_threshold.skipped is False
 
 
 def test_select_video_target_hardware_backends_map_native_params():
@@ -1174,3 +1231,75 @@ def test_select_video_target_auto_preset_matches_engine_defaults():
         crf_range=(20, 20),
     )
     assert general.x265_preset == "fast"
+
+
+def test_real_reference_vs_source_timestamp_normalization_has_no_framefail(tmp_path):
+    """FFV1 参考片段与原视频逐帧像素一致；不同容器 timebase 下 VMAF/SSIM 不得错帧。
+
+    回归：旧图 ``setpts=N/FRAME_RATE/TB`` 在 Matroska 1/1000 与 MP4 1/12800 之间
+    产生 1ms 级浮点取整差异，framesync 会错配部分帧，VMAF 假性跌到 ~34。
+    """
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    support = vq.detect_video_metrics_support(tools)
+    if not (support["vmaf"] or support["ssim"]):
+        pytest.skip("ffmpeg lacks libvmaf and ssim")
+
+    source = tmp_path / "source.mp4"
+    _make_synthetic_source(
+        tools, str(source), width=640, height=360, duration=2.0, rate=25,
+    )
+    probe = mediaprobe.probe_video(tools, str(source))
+    ref = tmp_path / "ref.mkv"
+    seg = vq.plan_preview_segments(probe.duration_seconds, 640, 360)[0]
+    result = subprocess.run(
+        vq.build_reference_extract_args(tools, str(source), str(ref), seg, probe),
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0 and ref.is_file(), result.stderr[:300]
+    frames = vq.count_video_frames(tools, str(ref))
+    assert frames >= 25
+
+    if support["vmaf"]:
+        metrics = vq.measure_preview_metrics(
+            tools, str(ref), str(source), "vmaf",
+            work_dir=str(tmp_path), fps=25.0,
+        )
+        assert metrics.frames == frames
+        assert metrics.mean >= 99.0, metrics
+        assert metrics.min_window >= 95.0, metrics
+    if support["ssim"]:
+        metrics = vq.measure_preview_metrics(
+            tools, str(ref), str(source), "ssim",
+            work_dir=str(tmp_path), fps=25.0,
+        )
+        assert metrics.frames == frames
+        assert metrics.mean >= 0.998, metrics
+        assert metrics.min_window >= 0.998, metrics
+
+
+def test_real_selection_accepts_relative_source_path(tmp_path):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    support = vq.detect_video_metrics_support(tools)
+    if not (support["vmaf"] or support["ssim"]):
+        pytest.skip("ffmpeg lacks libvmaf and ssim")
+
+    source = tmp_path / "source.mp4"
+    _make_synthetic_source(
+        tools, str(source), width=640, height=360, duration=2.0, rate=25,
+    )
+    relative = os.path.relpath(str(source), os.getcwd())
+    assert not os.path.isabs(relative)
+    probe = mediaprobe.probe_video(tools, str(source))
+    decision = vq.select_video_target(
+        tools, relative, probe,
+        target_mode="lossless", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0, per_candidate_timeout=30.0, total_budget=90.0,
+    )
+    assert decision.fallback is False, decision.failed_reason
+    assert decision.selected is True
+    assert decision.metrics is not None
+    assert decision.metrics.frames == vq.count_video_frames(tools, str(source))
+    assert decision.metrics.min_window >= decision.min_window_threshold

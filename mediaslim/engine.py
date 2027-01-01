@@ -425,7 +425,9 @@ def _video_low_gain_message(
     middle = ("；" + "；".join(details)) if details else ""
     return (
         f"视频源质量自适应预估节省 {saving_text}（估算值，可能有误差）"
-        f"低于门槛 {min_saving * 100:g}%{middle}；预检跳过并保留源文件"
+        f"低于门槛 {min_saving * 100:g}%"
+        f"（已预留 {video_quality.PREFLIGHT_LOW_GAIN_MARGIN * 100:g}% 估算误差余量）"
+        f"{middle}；预检跳过并保留源文件"
     )
 
 
@@ -1772,6 +1774,33 @@ def _stream_name_metadata_args(probe: VideoProbe) -> list[str]:
     return args
 
 
+def _persisted_hardware_native_params(
+    effective_params: dict,
+    hardware_backend: str | None,
+) -> tuple[str | None, int | None]:
+    """读取预检持久化的硬件原生质量参数，后端不匹配/旧任务时返回 (None, None)。
+
+    旧任务或 low_quality/custom/adaptive off/回退路径没有原生字段；若预检选中的
+    后端与当前正式编码后端不一致（例如跨设备恢复任务），同样忽略原生值，由
+    调用方按当前后端从有效 CRF 重新映射，避免把另一种后端的分值直接套用。
+    """
+    if not hardware_backend:
+        return None, None
+    selected_backend = effective_params.get("video_backend")
+    if selected_backend not in (None, "", hardware_backend):
+        return None, None
+    raw_value = effective_params.get("video_native_value")
+    if raw_value is None or isinstance(raw_value, bool):
+        return None, None
+    try:
+        hardware_native_value = int(raw_value)
+    except (TypeError, ValueError):
+        return None, None
+    raw_mode = effective_params.get("video_native_mode")
+    hardware_native_mode = str(raw_mode) if raw_mode else None
+    return hardware_native_mode, hardware_native_value
+
+
 def _resolve_hardware_quality_value(
     backend: str,
     effective: int,
@@ -1888,20 +1917,9 @@ def _convert_video(store: JobStore, fs, tools: ToolSet, job: dict, item: dict, t
     effective = _load_effective(item)
     # v10：预检试编码选中的硬件原生参数直接沿用，避免二次映射偏差；旧任务或
     # 自定义/低质量/自适应关闭/回退路径没有原生字段时继续使用映射。
-    hardware_native_mode: str | None = None
-    hardware_native_value: int | None = None
-    if hardware_backend:
-        selected_backend = effective_params.get("video_backend")
-        if selected_backend in (None, "", hardware_backend):
-            raw_value = effective_params.get("video_native_value")
-            if raw_value is not None and not isinstance(raw_value, bool):
-                try:
-                    hardware_native_value = int(raw_value)
-                except (TypeError, ValueError):
-                    hardware_native_value = None
-                if hardware_native_value is not None:
-                    raw_mode = effective_params.get("video_native_mode")
-                    hardware_native_mode = str(raw_mode) if raw_mode else None
+    hardware_native_mode, hardware_native_value = _persisted_hardware_native_params(
+        effective_params, hardware_backend
+    )
     if source_digest is not None:
         item["source_digest"] = source_digest
     if source_probe is None:

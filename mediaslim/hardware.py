@@ -1,12 +1,14 @@
-"""Hardware codec capability detection (Phase 1: detection and option plumbing).
+"""Hardware codec capability detection and quality parameter mapping.
 
 Supported hardware list:
 - Windows x64: NVIDIA GeForce RTX 30 / 40 / 50 series (NVENC + NVDEC)
 - macOS arm64: Apple Silicon M1 and later (VideoToolbox)
 
-Phase 1 only detects capabilities and exposes the job option.  The actual hardware
-decode/encode backends are enabled in later phases; until then preflight blocks
-hardware jobs with a clear reason instead of silently falling back to software.
+Hardware decode/encode backends are enabled when capability detection and the
+encoder self-test pass; otherwise preflight blocks hardware jobs with a clear
+reason instead of silently falling back to software.  The quality mapping below
+(``community-hardware-v1``) remains provisional until a real-device matrix is
+calibrated.
 """
 from __future__ import annotations
 

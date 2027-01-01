@@ -86,6 +86,6 @@ Python 任务库：`jobs-python.db`。报告：`reports/<job>/manifest.{json,csv
 
 - Windows 可执行包/签名尚未验收；仅 macOS arm64 在本地完成 PyInstaller 构建与启动冒烟，Windows 的 pywebview 原生窗口尚未验收（需 WebView2 运行时）。Linux 支持已移除。
 - Windows 真机长路径、SMB 断线、文件占用、托盘/通知未验收；当前没有托盘或系统通知。
-- 视频硬件编码未启用；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等安全跳过。
+- 视频硬件编码已启用（Windows NVIDIA NVENC / macOS Apple VideoToolbox，仅 8-bit H.264/HEVC 4:2:0 SDR）；`community-hardware-v1` 质量映射与视频自适应阈值尚未完成跨设备矩阵标定，Windows NVIDIA 实机尚未验收；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等安全跳过。
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；仍未与转换 lineage 回填联动。
 - `quality-policy-v10` 阈值（含视频自适应 VMAF/SSIM 阈值与 CRF 候选范围）尚未用大量真实相机/业务视频样本校准。
