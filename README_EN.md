@@ -136,10 +136,10 @@ Advanced options also support hardware encoding (Windows NVIDIA RTX 30 series an
 
 ## Download
 
-[v0.7.12 Release](https://github.com/MonOcean/media-slim/releases/tag/v0.7.12):
+[v1.0.0 Release](https://github.com/MonOcean/media-slim/releases/tag/v1.0.0):
 
-- `MediaSlim-0.7.12-windows-x64.zip`: Windows x64 portable package bundled with ffmpeg / ffprobe / no-WIC cwebp / ExifTool
-- `MediaSlim-0.7.12-macos-arm64.zip`: macOS arm64 `.app`
+- `MediaSlim-1.0.0-windows-x64.zip`: Windows x64 portable package bundled with ffmpeg / ffprobe / no-WIC cwebp / ExifTool
+- `MediaSlim-1.0.0-macos-arm64.zip`: macOS arm64 `.app`
 - `SHA256SUMS`: SHA-256 checksums for the assets above
 
 The Windows package bundles the required external tools; on macOS, `ffmpeg` / `ffprobe` / `cwebp` / `ExifTool` must be available on the system.
