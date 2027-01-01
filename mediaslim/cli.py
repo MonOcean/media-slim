@@ -29,11 +29,15 @@ def _job_line(j: dict) -> str:
 
 
 def cmd_tools(args) -> int:
+    from .tool_selftests import video_metrics_selftest
+
     tools = discover_tools()
     capability = hardware.detect_hardware(tools)
+    metrics_report = video_metrics_selftest(tools)
     if args.json:
         _json({"tools": tools.to_dict(), "versions": tool_versions(tools),
-               "hardware": capability.to_dict()})
+               "hardware": capability.to_dict(),
+               "video_metrics": metrics_report})
     else:
         print("ffmpeg:  ", tools.ffmpeg or "未找到")
         print("ffprobe: ", tools.ffprobe or "未找到")
@@ -43,6 +47,10 @@ def cmd_tools(args) -> int:
             print(f"硬件加速: 可用（{capability.gpu_name} / {capability.backend_label}）")
         else:
             print(f"硬件加速: 不可用（{capability.reason}）")
+        print("视频质量指标:", metrics_report.get("detail") or "")
+        for metric_name in ("vmaf", "ssim"):
+            entry = metrics_report.get(metric_name) or {}
+            print(f"  {metric_name.upper()}: {entry.get('detail') or ''}")
         print("工具齐全。" if tools.is_complete else "有工具缺失；可用 MEDIASLIM_* 环境变量指定路径。")
     return 0 if tools.is_complete else 4
 

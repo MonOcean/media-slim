@@ -131,10 +131,11 @@ def discover_tools() -> ToolSet:
     return ToolSet(**found)
 
 
-def run_tool(cmd: list[str], timeout: float = 120.0, *, env: dict | None = None) -> subprocess.CompletedProcess:
+def run_tool(cmd: list[str], timeout: float = 120.0, *, env: dict | None = None,
+             cwd: str | None = None) -> subprocess.CompletedProcess:
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        encoding="utf-8", errors="replace", env=env,
+        encoding="utf-8", errors="replace", env=env, cwd=cwd,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
     )
     register_process(proc)
@@ -174,16 +175,20 @@ class ToolStopped(RuntimeError):
 
 def run_tool_progress(cmd: list[str], timeout: float | None = 120.0, *,
                       on_progress=None, cancel_check=None, stop_check=None,
-                      env: dict | None = None) -> subprocess.CompletedProcess:
+                      env: dict | None = None,
+                      cwd: str | None = None) -> subprocess.CompletedProcess:
     """Run a tool while reading ``key=value`` progress blocks from stdout.
 
     ffmpeg's ``-progress pipe:1`` writes a block ending in ``progress=continue|end``.
     Each completed block is passed to ``on_progress`` as a dict. Stdout is still
     collected and returned in the CompletedProcess result.
+
+    ``cwd`` lets callers run a tool in a private temporary directory so relative
+    filter log paths (VMAF/SSIM stats) stay free of platform path-escaping issues.
     """
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        encoding="utf-8", errors="replace", env=env,
+        encoding="utf-8", errors="replace", env=env, cwd=cwd,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0,
     )
     register_process(proc)
