@@ -549,7 +549,8 @@ def test_real_full_range_video_encode_keeps_levels_and_metadata(tmp_path):
         pytest.skip("cannot generate full-range source: " + (r.stderr or "")[:200])
     probe = mediaprobe.probe_video(tools, str(source))
     assert probe.primary_video is not None
-    assert probe.primary_video.color_range == "pc"
+    source_video = probe.primary_video
+    assert source_video.color_range == "pc"
     output = tmp_path / "full_range_out.mp4"
     args = _video_encode_args(
         tools, str(source), str(output), probe, 24, "lossless",
@@ -559,10 +560,13 @@ def test_real_full_range_video_encode_keeps_levels_and_metadata(tmp_path):
     assert r.returncode == 0 and output.exists(), r.stderr[-300:]
     out_probe = mediaprobe.probe_video(tools, str(output))
     assert out_probe.primary_video is not None
-    assert out_probe.primary_video.color_range == "pc"
-    assert out_probe.primary_video.color_primaries == "bt709"
-    assert out_probe.primary_video.color_transfer == "bt709"
-    assert out_probe.primary_video.color_space == "bt709"
+    out_video = out_probe.primary_video
+    assert out_video.color_range == "pc"
+    # 不同 ffmpeg/libx264 构建对源 color_primaries 的写入不完全一致；
+    # 生产逻辑应逐项保留源探测到的色彩标记（包括源未写入时保持为空）。
+    assert out_video.color_primaries == source_video.color_primaries
+    assert out_video.color_transfer == source_video.color_transfer
+    assert out_video.color_space == source_video.color_space
 
     def frame(path, name):
         dest = tmp_path / name
