@@ -74,6 +74,11 @@ class SampleItem:
     selection_metric_min_window: float | None = None
     selection_mean_threshold: float | None = None
     selection_min_window_threshold: float | None = None
+    selection_secondary_metric: str = ""
+    selection_secondary_metric_mean: float | None = None
+    selection_secondary_metric_min_window: float | None = None
+    selection_secondary_mean_threshold: float | None = None
+    selection_secondary_min_window_threshold: float | None = None
     selection_predicted_output_bytes: int | None = None
     selection_predicted_saving_ratio: float | None = None
     selection_estimate_note: str = ""
@@ -503,13 +508,21 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
                 os.unlink(original_clip)
         except OSError:
             pass
-        r2 = run_tool([
+        fallback_video = chosen_probe.primary_video
+        fallback_args = [
             tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
             "-ss", f"{start:.3f}", "-i", original, "-t", f"{length:.3f}",
+        ]
+        if fallback_video is not None:
+            fallback_args += video_quality._range_filter_args(fallback_video)
+        fallback_args += [
             "-map", "0", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
             "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart", original_clip,
-        ], 1800)
+        ]
+        if fallback_video is not None:
+            fallback_args += video_quality._color_args(fallback_video)
+        fallback_args += ["-movflags", "+faststart", original_clip]
+        r2 = run_tool(fallback_args, 1800)
         if r2.returncode != 0 or not os.path.isfile(original_clip):
             raise ValueError("无法生成视频试样片段："
                              + (r2.stderr or r2.stdout or "").strip()[:300])
@@ -615,6 +628,17 @@ def _sample_video(paths: AppPaths, fs, tools: ToolSet, root: str, baseline: int,
             "selection_metric_min_window": effective_params.get("video_metric_min_window"),
             "selection_mean_threshold": decision.mean_threshold,
             "selection_min_window_threshold": decision.min_window_threshold,
+            "selection_secondary_metric": effective_params.get("video_secondary_metric") or "",
+            "selection_secondary_metric_mean": effective_params.get(
+                "video_secondary_metric_mean"
+            ),
+            "selection_secondary_metric_min_window": effective_params.get(
+                "video_secondary_metric_min_window"
+            ),
+            "selection_secondary_mean_threshold": decision.secondary_mean_threshold,
+            "selection_secondary_min_window_threshold": (
+                decision.secondary_min_window_threshold
+            ),
             "selection_predicted_output_bytes": effective_params.get(
                 "video_predicted_output_bytes"
             ),

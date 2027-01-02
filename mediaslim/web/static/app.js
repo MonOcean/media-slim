@@ -1304,6 +1304,7 @@
             vqHint = "源质量自适应 " + String(e.video_backend || "") + " " +
               e.video_native_mode + "=" + e.video_native_value +
               (e.video_metric ? " · " + String(e.video_metric).toUpperCase() + " " + Number(e.video_metric_mean || 0).toFixed(3) : "") +
+              (e.video_secondary_metric ? " · " + String(e.video_secondary_metric).toUpperCase() + " " + Number(e.video_secondary_metric_mean || 0).toFixed(3) : "") +
               (e.video_predicted_saving_ratio != null ? " · 预估节省 " + (Number(e.video_predicted_saving_ratio) * 100).toFixed(1) + "%" : "");
           }
           if (e.video_selection_skipped) {

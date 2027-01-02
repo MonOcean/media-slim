@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.1 — 2027-01-02
+
+### Changed
+
+- `quality-policy-v11`：在 720p 公开照片（高运动）、细文字/彩线、合成皮肤+痣、平滑渐变+噪点与 testsrc2 语料上重新标定视频源质量自适应参数，收紧阈值并收窄 CRF 范围：`lossless` 由 VMAF 95/93、SSIM 0.990/0.985、CRF 16–32 调整为 VMAF 96/94、SSIM 0.992/0.990、CRF 16–24；`general` 由 VMAF 93/91、SSIM 0.985/0.980、CRF 18–34 调整为 VMAF 95/93、SSIM 0.988/0.985、CRF 18–28。自动指标模式下同时要求 VMAF 与 SSIM 达标（显式指定单指标时仍按单指标），补足 VMAF 在高运动场景饱和、对细纹理/色带/色度不敏感的盲区；持久化与试样 manifest/UI 增加第二指标字段。
+- 更新 `docs/QUALITY_POLICY_V11.md`、README/README_EN 质量预设说明与 CLAUDE/AGENTS/ARCHITECTURE/DEVELOPMENT 策略引用。
+
+### Fixed
+
+- 修复视频编码/播放的整体色阶偏移：源为 full range（`color_range=pc` 或 `yuvj*` 像素格式）时，FFmpeg 将 yuvj420p 隐式转换为 limited range 后又按 `-color_range pc` 标成 full，播放端按 full range 解码导致对比度/亮度偏移（解码 RGB 平均绝对误差约 9–10）。编码（最终整片/预览/参考片段/硬件）现显式加入 `-vf scale=in_range=full:out_range=full` 并输出 `-color_range pc`，电平与元数据保持一致。
+- 修复 VMAF/SSIM 比较输入顺序颠倒：`build_metric_command` 旧实现把参考视频放第一个输入、预览输出放第二个，而 libvmaf/ssim 要求失真视频在前、参考在后；顺序颠倒会把 VMAF 分数抬高约 0.5–1.0（实测同一 pan 样本 CRF24：95.01 vs 94.15），导致选中过高的 CRF 并误判质量达标。现按正确顺序传参并新增回归测试。
+
 ## 1.0.0 — 2027-01-02
 
 ### Fixed

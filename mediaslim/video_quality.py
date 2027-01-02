@@ -71,14 +71,14 @@ ESTIMATE_NOTE = (
 #: 目标质量档位（Phase 0 实测阈值）：(VMAF 均值, VMAF 1s 窗最低) / (SSIM 均值, SSIM 1s 窗最低)
 TARGET_PROFILES: dict[str, dict[str, Any]] = {
     "lossless": {
-        "vmaf": (95.0, 93.0),
-        "ssim": (0.990, 0.985),
-        "crf_range": (16, 32),
+        "vmaf": (96.0, 94.0),
+        "ssim": (0.992, 0.990),
+        "crf_range": (16, 24),
     },
     "general": {
-        "vmaf": (93.0, 91.0),
-        "ssim": (0.985, 0.980),
-        "crf_range": (18, 34),
+        "vmaf": (95.0, 93.0),
+        "ssim": (0.988, 0.985),
+        "crf_range": (18, 28),
     },
 }
 
@@ -153,6 +153,7 @@ class PreviewEvaluation:
     metrics: PreviewMetrics
     preview_bytes: int
     preview_seconds: float
+    secondary_metrics: PreviewMetrics | None = None
 
 
 @dataclass(frozen=True)
@@ -168,6 +169,7 @@ class CandidateEvaluation:
     preview_bytes: int = 0
     preview_seconds: float = 0.0
     error: str = ""
+    secondary_metrics: PreviewMetrics | None = None
 
 
 @dataclass(frozen=True)
@@ -206,6 +208,10 @@ class VideoTargetDecision:
     min_window_threshold: float | None = None
     window_seconds: float = DEFAULT_WINDOW_SECONDS
     metrics: PreviewMetrics | None = None
+    secondary_metric: str = ""
+    secondary_mean_threshold: float | None = None
+    secondary_min_window_threshold: float | None = None
+    secondary_metrics: PreviewMetrics | None = None
     segments: list[PreviewSegment] = field(default_factory=list)
     preview_bytes: int = 0
     preview_seconds: float = 0.0
@@ -860,6 +866,32 @@ def _video_stream(probe_or_video: VideoProbe | VideoStreamInfo) -> VideoStreamIn
     raise TypeError("需要 VideoProbe 或 VideoStreamInfo")
 
 
+def _is_full_range_video(video: VideoStreamInfo) -> bool:
+    """源视频是否为 full range（显式 pc，或 yuvj* 像素格式但缺少 range 标记）。
+
+    yuvj420p / yuvj422p 等 JPEG range 像素格式本身即 full range；部分容器会省略
+    color_range 元数据，此时仍需按 full range 处理，否则 FFmpeg 会把它压到
+    limited range 后仍标为 full，播放时出现整体色阶/对比度偏移。
+    """
+    color_range = str(getattr(video, "color_range", "") or "").strip().lower()
+    if color_range == "pc":
+        return True
+    pixel_format = str(getattr(video, "pixel_format", "") or "").strip().lower()
+    return color_range in ("", "unknown") and pixel_format.startswith("yuvj")
+
+
+def _range_filter_args(video: VideoStreamInfo) -> list[str]:
+    """full-range 源在编码/抽段时显式保持 full range，避免隐式转 limited。
+
+    FFmpeg 对 yuvj420p 输入自动选择 yuv420p 输出编码器时会做 full→limited
+    转换，随后 -color_range pc 仍把结果标成 full range，导致解码色阶偏移。
+    显式 scale=in_range=full:out_range=full 保持像素范围与元数据一致。
+    """
+    if not _is_full_range_video(video):
+        return []
+    return ["-vf", "scale=in_range=full:out_range=full"]
+
+
 def _color_args(video: VideoStreamInfo) -> list[str]:
     args: list[str] = []
     for flag, value in (
@@ -871,6 +903,10 @@ def _color_args(video: VideoStreamInfo) -> list[str]:
         text = str(value or "").strip()
         if text and text.lower() != "unknown":
             args += [flag, text]
+    if _is_full_range_video(video) and not any(
+        arg == "-color_range" for arg in args
+    ):
+        args += ["-color_range", "pc"]
     return args
 
 
@@ -925,6 +961,9 @@ def build_reference_extract_args(
         "-t", f"{segment.duration_seconds:.6f}",
         "-map", "0:v:0", "-an", "-sn", "-dn",
         "-map_metadata", "-1", "-map_chapters", "-1",
+    ]
+    args += _range_filter_args(video)
+    args += [
         "-c:v", "ffv1", "-level", "3", "-g", "1",
         "-pix_fmt", pixel_format,
         "-fps_mode", "passthrough",
@@ -969,6 +1008,7 @@ def build_preview_encode_args(
         "-map_metadata", "0", "-map_chapters", "0",
     ]
     args += _stream_name_metadata_args(probe)
+    args += _range_filter_args(video)
 
     if normalized_backend == BACKEND_X265:
         preset = _resolve_preset_for_args(x265_preset, default="medium")
@@ -1055,11 +1095,13 @@ def build_metric_command(
         raise ValueError(f"不支持的视频质量指标：{metric!r}")
     graph = build_metric_filter_graph(name, log_path=log_path, n_threads=n_threads)
     loglevel = "error" if name == METRIC_VMAF else "info"
+    # libvmaf / ssim 滤镜约定：第一个输入是待评估的失真视频，第二个输入是参考视频。
+    # 反过来会把参考视频当作失真侧，VMAF 的运动/失真特征不对称，分数被抬高。
     return [
         tools.ffmpeg or "ffmpeg", "-hide_banner", "-loglevel", loglevel,
         "-nostdin", "-y",
-        "-i", reference_path,
         "-i", candidate_path,
+        "-i", reference_path,
         "-filter_complex", graph,
         "-an", "-sn", "-dn",
         "-f", "null", "-",
@@ -1467,23 +1509,28 @@ def _normalize_metric_name(value: Any) -> str:
 def _metrics_monotonic(
     candidates: Sequence[CandidateEvaluation],
     metric: str,
+    *,
+    secondary: bool = False,
 ) -> bool:
     tolerance = (
         MONOTONICITY_TOLERANCE_VMAF
         if metric == METRIC_VMAF else MONOTONICITY_TOLERANCE_SSIM
     )
+    attribute = "secondary_metrics" if secondary else "metrics"
     measured = [
         candidate for candidate in candidates
-        if candidate.metrics is not None
+        if getattr(candidate, attribute) is not None
     ]
     measured.sort(key=lambda item: item.canonical_crf)
     previous: CandidateEvaluation | None = None
     for candidate in measured:
-        assert candidate.metrics is not None
-        if previous is not None and previous.metrics is not None:
+        current = getattr(candidate, attribute)
+        assert current is not None
+        if previous is not None:
+            before = getattr(previous, attribute)
             if (
-                candidate.metrics.mean > previous.metrics.mean + tolerance
-                or candidate.metrics.min_window > previous.metrics.min_window + tolerance
+                current.mean > before.mean + tolerance
+                or current.min_window > before.min_window + tolerance
             ):
                 return False
         previous = candidate
@@ -1505,6 +1552,7 @@ def _set_fallback(
     decision.value = None
     decision.canonical_crf = None
     decision.metrics = None
+    decision.secondary_metrics = None
     decision.reason = message
 
 
@@ -1692,6 +1740,35 @@ def select_video_target(
 
     used_metric: str | None = None
     thresholds: tuple[float, float] | None = None
+    secondary_metric_name: str | None = None
+    secondary_thresholds: tuple[float, float] | None = None
+
+    def clear_secondary_metric() -> None:
+        nonlocal secondary_metric_name, secondary_thresholds
+        secondary_metric_name = None
+        secondary_thresholds = None
+        decision.secondary_metric = ""
+        decision.secondary_mean_threshold = None
+        decision.secondary_min_window_threshold = None
+        decision.secondary_metrics = None
+
+    def set_secondary_metric(metric_name: str, primary: str) -> None:
+        """自动指标模式下追加第二指标门槛（VMAF 对高运动/细纹理/色带不敏感）。"""
+        nonlocal secondary_metric_name, secondary_thresholds
+        normalized = str(metric_name or "").strip().lower()
+        clear_secondary_metric()
+        if (
+            normalized not in SUPPORTED_METRICS
+            or normalized == primary
+            or target_key not in TARGET_PROFILES
+        ):
+            return
+        mean_t, min_t = _resolve_thresholds(target_key, normalized, None, None)
+        secondary_metric_name = normalized
+        secondary_thresholds = (mean_t, min_t)
+        decision.secondary_metric = normalized
+        decision.secondary_mean_threshold = mean_t
+        decision.secondary_min_window_threshold = min_t
 
     def apply_metric(metric_name: str) -> None:
         nonlocal used_metric, thresholds
@@ -1727,6 +1804,7 @@ def select_video_target(
         mean_t, min_t = _resolve_thresholds(
             target_key, normalized, mean_threshold, min_window_threshold,
         )
+        clear_secondary_metric()
         used_metric = normalized
         thresholds = (mean_t, min_t)
         decision.used_metric = normalized
@@ -1815,6 +1893,8 @@ def select_video_target(
                 )
             assert selected_metric is not None
             apply_metric(selected_metric)
+            if auto_metric and selected_metric == METRIC_VMAF and ssim_available:
+                set_secondary_metric(METRIC_SSIM, selected_metric)
 
             work_dir = tempfile.mkdtemp(prefix="mediaslim-vq-")
             for index, segment in enumerate(segments):
@@ -1880,7 +1960,9 @@ def select_video_target(
             assert work_dir is not None
             assert used_metric is not None
             metric_name = used_metric
+            secondary_name = secondary_metric_name
             parts: list[PreviewMetrics] = []
+            parts_secondary: list[PreviewMetrics] = []
             total_bytes = 0
             total_seconds = 0.0
             preview_paths: list[str] = []
@@ -1946,6 +2028,30 @@ def select_video_target(
                         metrics, metric_name, ref_frames,
                     )
                     parts.append(metrics)
+                    if secondary_name:
+                        try:
+                            remaining = timeout_for(
+                                candidate_deadline, total_limit, "计算第二视频质量指标",
+                            )
+                            secondary_raw = measure_preview_metrics(
+                                tools, ref_path, preview_path, secondary_name,
+                                work_dir=work_dir, fps=fps,
+                                window_seconds=DEFAULT_WINDOW_SECONDS,
+                                timeout=remaining, cancel_check=cancel_check,
+                            )
+                            secondary_metrics = _normalize_measured_metrics(
+                                secondary_raw, secondary_name, ref_frames,
+                            )
+                        except VideoQualityCancelled:
+                            raise
+                        except VideoQualityEvaluationError as exc:
+                            if exc.reason in ("timeout", "budget_exhausted"):
+                                raise
+                            raise VideoQualityEvaluationError(
+                                f"{secondary_name.upper()} 指标计算失败：{exc}",
+                                reason="secondary_metrics_failed",
+                            ) from exc
+                        parts_secondary.append(secondary_metrics)
                     total_bytes += preview_bytes
                     clip_seconds = (
                         preview_frames / fps if fps > 0
@@ -1956,10 +2062,19 @@ def select_video_target(
                     parts, metric=metric_name, fps=fps,
                     window_seconds=DEFAULT_WINDOW_SECONDS,
                 )
+                aggregated_secondary = (
+                    aggregate_metrics(
+                        parts_secondary, metric=secondary_name, fps=fps,
+                        window_seconds=DEFAULT_WINDOW_SECONDS,
+                    )
+                    if secondary_name and parts_secondary
+                    else None
+                )
                 return PreviewEvaluation(
                     metrics=aggregated,
                     preview_bytes=total_bytes,
                     preview_seconds=total_seconds,
+                    secondary_metrics=aggregated_secondary,
                 )
             finally:
                 for preview_path in preview_paths:
@@ -1983,6 +2098,7 @@ def select_video_target(
                             metrics=existing.metrics,
                             preview_bytes=existing.preview_bytes,
                             preview_seconds=existing.preview_seconds,
+                            secondary_metrics=existing.secondary_metrics,
                         )
                         break
                 else:
@@ -2040,6 +2156,38 @@ def select_video_target(
             assert thresholds is not None
             mean_t, min_t = thresholds
             passed = metrics.mean >= mean_t and metrics.min_window >= min_t
+            secondary_metrics = evaluation.secondary_metrics
+            if secondary_metric_name:
+                if not isinstance(secondary_metrics, PreviewMetrics):
+                    raise VideoQualityEvaluationError(
+                        "预览评估缺少第二质量指标", reason="invalid_preview_result",
+                    )
+                secondary_name = str(secondary_metrics.metric or "").strip().lower()
+                if secondary_name != secondary_metric_name:
+                    raise VideoQualityEvaluationError(
+                        f"第二评估指标不一致：期望 {secondary_metric_name}，收到 {secondary_name}",
+                        reason="invalid_metric",
+                    )
+                if (
+                    not isinstance(secondary_metrics.frames, int)
+                    or isinstance(secondary_metrics.frames, bool)
+                    or secondary_metrics.frames <= 0
+                    or not math.isfinite(float(secondary_metrics.mean))
+                    or not math.isfinite(float(secondary_metrics.min_window))
+                ):
+                    raise VideoQualityEvaluationError(
+                        "第二质量指标包含无效帧数或非有限值",
+                        reason="invalid_preview_result",
+                    )
+                assert secondary_thresholds is not None
+                sec_mean_t, sec_min_t = secondary_thresholds
+                passed = (
+                    passed
+                    and secondary_metrics.mean >= sec_mean_t
+                    and secondary_metrics.min_window >= sec_min_t
+                )
+            else:
+                secondary_metrics = None
             record = CandidateEvaluation(
                 canonical_crf=spec.canonical_crf,
                 backend=spec.backend,
@@ -2049,6 +2197,7 @@ def select_video_target(
                 metrics=metrics,
                 preview_bytes=preview_bytes,
                 preview_seconds=preview_seconds,
+                secondary_metrics=secondary_metrics,
             )
             cache[canonical_crf] = record
             decision.candidates.append(record)
@@ -2160,6 +2309,12 @@ def select_video_target(
 
         decision.monotonicity_ok = (
             _metrics_monotonic(decision.candidates, used_metric or METRIC_VMAF)
+            and (
+                not secondary_metric_name
+                or _metrics_monotonic(
+                    decision.candidates, secondary_metric_name, secondary=True,
+                )
+            )
             if decision.candidates else True
         )
 
@@ -2177,6 +2332,9 @@ def select_video_target(
         decision.value = best.value
         decision.canonical_crf = best.canonical_crf
         decision.metrics = best.metrics
+        decision.secondary_metrics = (
+            best.secondary_metrics if secondary_metric_name else None
+        )
         decision.preview_bytes = best.preview_bytes
         decision.preview_seconds = best.preview_seconds
         video_bitrate = int(round(best.preview_bytes * 8.0 / best.preview_seconds))
@@ -2195,11 +2353,28 @@ def select_video_target(
             f"{decision.predicted_saving_ratio * 100:.1f}%"
             if decision.predicted_saving_ratio is not None else "未知"
         )
+        def _fmt_metric_value(metric_key: str, value: float) -> str:
+            return f"{value:.4f}" if metric_key == METRIC_SSIM else f"{value:.3f}"
+
+        metric_text = (
+            f"{used_metric.upper()} 均值 "
+            f"{_fmt_metric_value(used_metric, decision.metrics.mean)} ≥ {mean_t:g}，"
+            f"1s 窗最低 {_fmt_metric_value(used_metric, decision.metrics.min_window)} ≥ "
+            f"{min_t:g}"
+        )
+        if decision.secondary_metric and decision.secondary_metrics is not None:
+            assert secondary_thresholds is not None
+            sec_mean_t, sec_min_t = secondary_thresholds
+            metric_text += (
+                f"；{decision.secondary_metric.upper()} 均值 "
+                f"{_fmt_metric_value(decision.secondary_metric, decision.secondary_metrics.mean)}"
+                f" ≥ {sec_mean_t:g}，1s 窗最低 "
+                f"{_fmt_metric_value(decision.secondary_metric, decision.secondary_metrics.min_window)}"
+                f" ≥ {sec_min_t:g}"
+            )
         notes: list[str] = [
             f"选中 {decision.backend} {decision.mode}={decision.value}"
-            f"（canonical_crf={decision.canonical_crf}）："
-            f"{used_metric.upper()} 均值 {decision.metrics.mean:.3f} ≥ {mean_t:g}，"
-            f"1s 窗最低 {decision.metrics.min_window:.3f} ≥ {min_t:g}",
+            f"（canonical_crf={decision.canonical_crf}）：{metric_text}",
         ]
         if decision.metric_fallback and decision.metric_fallback_reason:
             notes.append(decision.metric_fallback_reason)

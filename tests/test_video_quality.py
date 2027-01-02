@@ -460,6 +460,32 @@ def test_preview_encode_args_x265_sdr_and_hdr_metadata():
     assert hdr_args[hdr_args.index("-color_range") + 1] == "tv"
 
 
+def test_full_range_video_args_keep_full_range_filter_and_metadata():
+    tools = ToolSet(ffmpeg="/bin/ffmpeg")
+    probe = _probe(
+        pixel_format="yuvj420p", color_range="pc",
+        color_primaries="bt709", color_transfer="bt709", color_space="bt709",
+    )
+    ref_args = vq.build_reference_extract_args(
+        tools, "/src/full.mp4", "/tmp/ref.mkv", vq.PreviewSegment(0.0, 1.0), probe,
+    )
+    assert ref_args[ref_args.index("-vf") + 1] == "scale=in_range=full:out_range=full"
+    assert ref_args[ref_args.index("-color_range") + 1] == "pc"
+    preview_args = vq.build_preview_encode_args(
+        tools, "/tmp/ref.mkv", "/tmp/preview.mp4", probe,
+        backend="x265", x265_preset="medium", value=18,
+    )
+    assert preview_args[preview_args.index("-vf") + 1] == "scale=in_range=full:out_range=full"
+    assert preview_args[preview_args.index("-color_range") + 1] == "pc"
+    # 显式 tv 源不插入 full-range 滤镜。
+    tv_probe = _probe(pixel_format="yuv420p", color_range="tv")
+    tv_args = vq.build_preview_encode_args(
+        tools, "/tmp/ref.mkv", "/tmp/preview.mp4", tv_probe,
+        backend="x265", x265_preset="medium", value=18,
+    )
+    assert "-vf" not in tv_args
+
+
 def test_preview_encode_args_hardware_backends_and_hwaccel():
     tools = ToolSet(ffmpeg="/bin/ffmpeg")
     probe = _probe(width=1920, height=1080)
@@ -523,8 +549,10 @@ def test_metric_command_normalizes_timestamps_and_uses_relative_log():
     assert "log_fmt=json" in graph
     assert "log_path=vmaf-check.json" in graph
     assert "n_threads=4" in graph
-    # 两侧输入 + null 输出；没有流复制。
+    # 两侧输入 + null 输出；没有流复制。libvmaf/ssim 要求失真视频在前、参考在后。
     assert cmd.count("-i") == 2
+    assert cmd[cmd.index("-i") + 1] == "/tmp/preview.mp4"
+    assert cmd[cmd.index("-i", cmd.index("-i") + 1) + 1] == "/tmp/ref.mkv"
     assert "copy" not in cmd
     assert cmd[cmd.index("-f") + 1] == "null"
 
@@ -646,16 +674,16 @@ def test_select_video_target_binary_search_and_estimates_with_fake_evaluator(tmp
     assert decision.target_mode == "lossless"
     assert decision.backend == "x265"
     assert decision.mode == "crf"
-    # mean = 105 - 0.5*crf >= 95 -> crf <= 20；window = mean-2 >= 93 -> crf <= 20。
-    assert decision.canonical_crf == 20
-    assert decision.value == 20
+    # mean = 105 - 0.5*crf >= 96 -> crf <= 18；window = mean-2 >= 94 -> crf <= 18。
+    assert decision.canonical_crf == 18
+    assert decision.value == 18
     assert decision.used_metric == "vmaf"
-    assert decision.mean_threshold == pytest.approx(95.0)
-    assert decision.min_window_threshold == pytest.approx(93.0)
+    assert decision.mean_threshold == pytest.approx(96.0)
+    assert decision.min_window_threshold == pytest.approx(94.0)
     assert decision.metrics is not None
-    assert decision.metrics.mean == pytest.approx(95.0)
-    assert decision.metrics.min_window == pytest.approx(93.0)
-    assert decision.preview_bytes == 1_000_000 - 10_000 * 20
+    assert decision.metrics.mean == pytest.approx(96.0)
+    assert decision.metrics.min_window == pytest.approx(94.0)
+    assert decision.preview_bytes == 1_000_000 - 10_000 * 18
     assert decision.preview_seconds == pytest.approx(4.0)
     assert decision.preview_video_bitrate_bps == int(round(decision.preview_bytes * 8.0 / 4.0))
     assert decision.segments == vq.plan_preview_segments(10.0, 1920, 1080)
@@ -674,11 +702,11 @@ def test_select_video_target_binary_search_and_estimates_with_fake_evaluator(tmp
     evaluated_crfs = [spec.canonical_crf for spec in calls]
     assert len(evaluated_crfs) == len(set(evaluated_crfs))
     assert len(evaluated_crfs) <= 6
-    assert all(16 <= crf <= 32 for crf in evaluated_crfs)
-    # 二分边界：20 通过，21 必须实测失败。
+    assert all(16 <= crf <= 24 for crf in evaluated_crfs)
+    # 二分边界：18 通过，19 必须实测失败。
     by_crf = {c.canonical_crf: c for c in decision.candidates}
-    assert by_crf[20].passed is True
-    assert by_crf[21].passed is False
+    assert by_crf[18].passed is True
+    assert by_crf[19].passed is False
 
 
 def test_select_video_target_low_gain_marks_skipped():
@@ -694,7 +722,7 @@ def test_select_video_target_low_gain_marks_skipped():
     )
     assert decision.fallback is False and decision.skipped is True
     assert decision.skip_reason == "LOW_GAIN"
-    assert decision.canonical_crf == 20
+    assert decision.canonical_crf == 18
     assert decision.predicted_saving_ratio is not None
     assert decision.predicted_saving_ratio < 0.10
     assert "低收益" in decision.reason
@@ -771,9 +799,9 @@ def test_select_video_target_hardware_backends_map_native_params():
         )
         assert decision.fallback is False
         assert decision.backend == backend
-        assert decision.canonical_crf == 20
+        assert decision.canonical_crf == 18
         assert decision.mode == expected_mode
-        expected = hardware_quality_params(backend, 20)
+        expected = hardware_quality_params(backend, 18)
         assert decision.value == expected["value"]
         assert all(spec.mode == expected_mode for spec in calls)
         assert all(spec.backend == backend for spec in calls)
@@ -826,8 +854,8 @@ def test_select_video_target_explicit_thresholds_range_and_custom_mode():
 
 def test_select_video_target_ssim_profile_thresholds_with_fake_evaluator():
     probe = _probe(duration=10.0)
-    # lossless ssim 阈值 (0.990, 0.985)
-    # mean = 1.02 - 0.0012*crf -> crf 25: 0.99；window=mean-0.005 -> 0.985；crf 26 失败。
+    # lossless ssim 阈值 (0.992, 0.990)
+    # mean = 1.02 - 0.0012*crf -> crf 20: 0.996；window=mean-0.005 -> 0.991；crf 21: mean 0.9948，window 0.9898 失败。
     evaluator = _linear_evaluator(
         metric="ssim", intercept=1.02, slope=0.0012,
         window_offset=0.005, preview_bytes_base=900_000, preview_bytes_slope=5_000,
@@ -839,12 +867,12 @@ def test_select_video_target_ssim_profile_thresholds_with_fake_evaluator():
     )
     assert decision.fallback is False
     assert decision.used_metric == "ssim"
-    assert decision.mean_threshold == pytest.approx(0.990)
-    assert decision.min_window_threshold == pytest.approx(0.985)
-    assert decision.canonical_crf == 25
+    assert decision.mean_threshold == pytest.approx(0.992)
+    assert decision.min_window_threshold == pytest.approx(0.990)
+    assert decision.canonical_crf == 20
     assert decision.metrics is not None
-    assert decision.metrics.mean >= 0.990 - 1e-9
-    assert decision.metrics.min_window >= 0.985 - 1e-9
+    assert decision.metrics.mean >= 0.992 - 1e-9
+    assert decision.metrics.min_window >= 0.990 - 1e-9
 
 
 def test_select_video_target_invalid_duration_falls_back_without_evaluating():
@@ -1058,12 +1086,20 @@ def test_real_vmaf_selection_on_synthetic_video_and_temp_cleanup(tmp_path, monke
     assert decision.selected is True
     assert decision.used_metric == "vmaf"
     assert decision.mode == "crf" and decision.value == decision.canonical_crf
-    assert 16 <= decision.canonical_crf <= 32
+    assert 16 <= decision.canonical_crf <= 24
     assert decision.metrics is not None
     assert decision.metrics.metric == "vmaf"
     assert decision.metrics.frames > 0
     assert decision.metrics.mean >= decision.mean_threshold
     assert decision.metrics.min_window >= decision.min_window_threshold
+    assert "SSIM" in decision.reason
+    # 自动指标模式同时要求 SSIM，避免 VMAF 高运动/细纹理盲区。
+    assert decision.secondary_metric == "ssim"
+    assert decision.secondary_metrics is not None
+    assert decision.secondary_metrics.metric == "ssim"
+    assert decision.secondary_metrics.frames > 0
+    assert decision.secondary_metrics.mean >= decision.secondary_mean_threshold
+    assert decision.secondary_metrics.min_window >= decision.secondary_min_window_threshold
     assert decision.segments == vq.plan_preview_segments(
         probe.duration_seconds,
         probe.primary_video.width, probe.primary_video.height,
@@ -1076,7 +1112,7 @@ def test_real_vmaf_selection_on_synthetic_video_and_temp_cleanup(tmp_path, monke
     assert "估算值" in decision.reason
 
     # 二分边界：若非上限候选，则更高一档 CRF 已实测失败。
-    if decision.canonical_crf < 32:
+    if decision.canonical_crf < 24:
         by_crf = {c.canonical_crf: c for c in decision.candidates}
         assert decision.canonical_crf + 1 in by_crf
         assert by_crf[decision.canonical_crf + 1].passed is False
@@ -1085,6 +1121,42 @@ def test_real_vmaf_selection_on_synthetic_video_and_temp_cleanup(tmp_path, monke
     assert created and all(not os.path.exists(path) for path in created)
     leftovers = [p for p in os.listdir(tmp_path) if p.startswith("mediaslim-vq-")]
     assert leftovers == []
+
+
+def test_auto_dual_metric_rejects_candidate_that_only_passes_vmaf(tmp_path, monkeypatch):
+    tools = _tools_or_skip()
+    _require_encoder(tools, "libx264")
+    _require_encoder(tools, "libx265")
+    source = tmp_path / "source.mp4"
+    _make_synthetic_source(tools, str(source))
+    probe = mediaprobe.probe_video(tools, str(source))
+    monkeypatch.setattr(
+        vq, "detect_video_metrics_support",
+        lambda _tools: {"vmaf": True, "ssim": True},
+    )
+
+    def fake_measure(tools, reference_path, candidate_path, metric, **kwargs):
+        if metric == "vmaf":
+            return vq.PreviewMetrics(
+                metric="vmaf", mean=99.0, min_window=98.0, frames=30, fps=25.0,
+            )
+        return vq.PreviewMetrics(
+            metric="ssim", mean=0.980, min_window=0.979, frames=30, fps=25.0,
+        )
+
+    monkeypatch.setattr(vq, "measure_preview_metrics", fake_measure)
+    decision = vq.select_video_target(
+        tools, str(source), probe,
+        target_mode="lossless", backend="x265", x265_preset="ultrafast",
+        min_saving_ratio=0.0,
+    )
+    # VMAF 全部通过，但 SSIM 未达 lossless 阈值：候选不得通过，回退基线。
+    assert decision.fallback is True
+    assert decision.fallback_reason == "quality_threshold_unmet"
+    assert decision.used_metric == "vmaf"
+    assert decision.secondary_metric == "ssim"
+    assert decision.candidates and all(not c.passed for c in decision.candidates)
+    assert all(c.secondary_metrics is not None for c in decision.candidates)
 
 
 def test_real_ssim_fallback_when_vmaf_unavailable(tmp_path, monkeypatch):
@@ -1113,13 +1185,13 @@ def test_real_ssim_fallback_when_vmaf_unavailable(tmp_path, monkeypatch):
     assert decision.used_metric == "ssim"
     assert decision.metric_fallback is True
     assert decision.metric_fallback_reason
-    assert decision.mean_threshold == pytest.approx(0.990)
-    assert decision.min_window_threshold == pytest.approx(0.985)
+    assert decision.mean_threshold == pytest.approx(0.992)
+    assert decision.min_window_threshold == pytest.approx(0.990)
     assert decision.metrics is not None
     assert decision.metrics.metric == "ssim"
     assert decision.metrics.frames > 0
-    assert decision.metrics.mean >= 0.990
-    assert decision.metrics.min_window >= 0.985
+    assert decision.metrics.mean >= 0.992
+    assert decision.metrics.min_window >= 0.990
     assert "SSIM" in decision.reason
     assert created and all(not os.path.exists(path) for path in created)
 

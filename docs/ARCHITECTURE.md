@@ -6,7 +6,7 @@
 
 | 模块 | 职责 |
 |---|---|
-| `mediaslim/core/` | 纯领域规则：`quality-policy-v10`（含视频自适应目标阈值与候选范围）、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
+| `mediaslim/core/` | 纯领域规则：`quality-policy-v11`（含视频自适应目标阈值与候选范围）、路径/清理目标、状态机、元数据比对、空间估算。无 UI / 外部进程依赖。 |
 | `mediaslim/video_quality.py` | 视频源质量自适应：抽段、试编码参数构造、VMAF/SSIM 解析、输出体积估算与 `select_video_target` 搜索（预检/试样调用）。 |
 | `mediaslim/ports.py` + `platforms/` | `Filesystem` 端口；Windows / macOS 适配器（共享 POSIX 基类）处理属性、reparse/junction、大小写与 Unicode 差异；其他平台明确拒绝。 |
 | `mediaslim/store.py` | SQLite `jobs-python.db`：jobs、items、attempts、metadata_checks、journal。 |
@@ -19,7 +19,7 @@
 
 ## 运行流程
 
-1. `create_and_prepare` 扫描目录，执行写删探针与工具能力自检（cwebp 元数据往返、ffmpeg HDR10 10-bit HEVC 编解码），分析质量与元数据基线，并写入 `READY` 或 `DRAFT` 状态。预检创建任务时即标记 `PREFLIGHTING`，扫描、逐文件分析与视频试编码轮询取消检查（Web 异步预检任务取消事件与任务 `cancel_requested`）；取消后抛出 `PreflightCancelled`，任务与未开始项标记 `CANCELLED`，清理临时预览目录，不产生输出、journal、清理或删除源。图片候选在预扫时用 ExifTool 计算 WebP 不兼容字段并写入 `items.extra_json`，预检 JSON 返回 `metadata_unsupported_count/items` 与 `allow_metadata_loss`。视频 `lossless`/`general` 且 adaptive 开启时，预检对源视频抽短片段做真实试编码 + VMAF/SSIM 选择目标 CRF / 硬件原生参数（以视频流时长抽段、跳过 0 帧段；VMAF 运行期计算失败且尚无已验证候选时自动切换 SSIM；后续候选出错保留已通过候选；预估低收益直接 `SKIPPED LOW_GAIN`，失败/超时回退基线），结果写入 `effective_params_json` 与预检 `video_quality_selections`（明细最多 20 条，`video_quality_selection_count` 保留完整计数并带 `video_quality_selections_truncated` 标记）；`low_quality`/`custom`/adaptive off 保持基线。
+1. `create_and_prepare` 扫描目录，执行写删探针与工具能力自检（cwebp 元数据往返、ffmpeg HDR10 10-bit HEVC 编解码），分析质量与元数据基线，并写入 `READY` 或 `DRAFT` 状态。预检创建任务时即标记 `PREFLIGHTING`，扫描、逐文件分析与视频试编码轮询取消检查（Web 异步预检任务取消事件与任务 `cancel_requested`）；取消后抛出 `PreflightCancelled`，任务与未开始项标记 `CANCELLED`，清理临时预览目录，不产生输出、journal、清理或删除源。图片候选在预扫时用 ExifTool 计算 WebP 不兼容字段并写入 `items.extra_json`，预检 JSON 返回 `metadata_unsupported_count/items` 与 `allow_metadata_loss`。视频 `lossless`/`general` 且 adaptive 开启时，预检对源视频抽短片段做真实试编码 + VMAF/SSIM 选择目标 CRF / 硬件原生参数（以视频流时长抽段、跳过 0 帧段；自动指标模式同时校验 VMAF 与 SSIM，输入顺序失真在前、参考在后；VMAF 运行期计算失败且尚无已验证候选时自动切换 SSIM；后续候选出错保留已通过候选；预估低收益直接 `SKIPPED LOW_GAIN`，失败/超时回退基线），结果写入 `effective_params_json` 与预检 `video_quality_selections`（明细最多 20 条，`video_quality_selection_count` 保留完整计数并带 `video_quality_selections_truncated` 标记）；full-range（`pc`/`yuvj`）源编码、预览与参考片段使用 `scale=in_range=full:out_range=full` 保持电平与 `color_range` 一致；`low_quality`/`custom`/adaptive off 保持基线。
 2. `run_job` 先取得跨进程 job 锁，再以有界线程池并发处理 `QUEUED` item。每个文件独立执行完整转换与复核流程；同一 job 内使用线程安全的 `ExifToolPool` 常驻会话，并对源/输出摘要、元数据/probe 做文件内并行。
 3. 提交前写入 F5 journal，清理前写入 F8 journal。终态由 `determine_terminal` 根据 item 状态计算。
 
@@ -31,7 +31,7 @@
 
 ## 试样模式
 
-- `create_sample` 只读扫描源目录：图片按大小取 top5；视频取最大 1 个可处理视频，按分辨率自适应抽取 2–10 秒片段（流复制失败时回退 H.264 重编码片段），图片试样使用快速 cwebp 预览参数；视频试样与正式任务一致解析同一 x265 preset（`auto` → `lossless` 为 medium、其他为 fast，或用户显式选择），不再强制 `ultrafast`。v10 视频 `lossless`/`general` 自适应在试样片段上复用 `select_video_target`（较小预算；软件沿用正式任务 x265 preset / 硬件同后端原生参数），manifest 记录选择原因、指标、阈值与回退/低收益提示。视频对比帧按解码帧序号从原片与压缩片段配对抽取（而非按时间戳），避免流复制片段与重编码片段 `start_time` 差异导致抽到相邻不同帧。
+- `create_sample` 只读扫描源目录：图片按大小取 top5；视频取最大 1 个可处理视频，按分辨率自适应抽取 2–10 秒片段（流复制失败时回退 H.264 重编码片段），图片试样使用快速 cwebp 预览参数；视频试样与正式任务一致解析同一 x265 preset（`auto` → `lossless` 为 medium、其他为 fast，或用户显式选择），不再强制 `ultrafast`。视频 `lossless`/`general` 自适应在试样片段上复用 `select_video_target`（较小预算；软件沿用正式任务 x265 preset / 硬件同后端原生参数；自动模式 VMAF+SSIM 双指标；full-range 源保持 full range），manifest 记录选择原因、主/第二指标、阈值与回退/低收益提示。视频对比帧按解码帧序号从原片与压缩片段配对抽取（而非按时间戳），避免流复制片段与重编码片段 `start_time` 差异导致抽到相邻不同帧。
 - 所有样例文件写在应用数据目录 `samples/<sampleId>/`，随新试样/启动清理；不创建 job/item/journal/metadata_checks，不触碰源目录、正式输出或清理流程。
 - 前端试样面板提供图片滑块对比、并排视频同步播放与静态帧对仗；调参可应用到新建任务表单，之后仍走正式预检与 F0–F8。
 

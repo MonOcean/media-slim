@@ -1,4 +1,4 @@
-"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v10)."""
+"""Python port of tests/MediaSlim.Tests/QualityPolicyTests.cs (quality-policy-v11)."""
 
 import pytest
 
@@ -387,7 +387,7 @@ def test_video_adaptive_off_and_on_without_preview_keep_preset_baseline():
     on = compute_effective_video(21, SourceQualityTier.NORMAL, True)
     assert on.effective == 21
     assert on.tier_bound is None
-    assert "quality-policy-v10" in on.reason
+    assert "quality-policy-v11" in on.reason
     assert "tier CRF caps" in on.reason
     assert "preview" in on.reason
 
@@ -416,7 +416,7 @@ def test_low_gain_defaults_to_ten_percent_and_can_be_overridden():
 
 def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     snap = create_snapshot()
-    assert snap.version == "quality-policy-v10"
+    assert snap.version == "quality-policy-v11"
     assert snap.image_floors["very_low"] == 93
     assert snap.image_floors["low"] == 90
     # v10 保留历史快照字段；这些上限不再应用于有效 CRF（仅记录/兼容旧报告）。
@@ -429,25 +429,25 @@ def test_quality_policy_snapshot_contains_version_thresholds_and_bounds():
     assert "lossless.skipJpegQuality" not in snap.thresholds
     assert snap.thresholds["lossless.skipVideoBppf"] == 0.15
     # v10 视频源质量自适应阈值与 CRF 候选范围进入策略快照。
-    assert snap.thresholds["video.adaptive.lossless.vmafMean"] == 95.0
-    assert snap.thresholds["video.adaptive.lossless.vmafMinWindow"] == 93.0
-    assert snap.thresholds["video.adaptive.lossless.ssimMean"] == 0.990
-    assert snap.thresholds["video.adaptive.lossless.ssimMinWindow"] == 0.985
+    assert snap.thresholds["video.adaptive.lossless.vmafMean"] == 96.0
+    assert snap.thresholds["video.adaptive.lossless.vmafMinWindow"] == 94.0
+    assert snap.thresholds["video.adaptive.lossless.ssimMean"] == 0.992
+    assert snap.thresholds["video.adaptive.lossless.ssimMinWindow"] == 0.990
     assert snap.thresholds["video.adaptive.lossless.crfMin"] == 16
-    assert snap.thresholds["video.adaptive.lossless.crfMax"] == 32
-    assert snap.thresholds["video.adaptive.general.vmafMean"] == 93.0
-    assert snap.thresholds["video.adaptive.general.vmafMinWindow"] == 91.0
-    assert snap.thresholds["video.adaptive.general.ssimMean"] == 0.985
-    assert snap.thresholds["video.adaptive.general.ssimMinWindow"] == 0.980
+    assert snap.thresholds["video.adaptive.lossless.crfMax"] == 24
+    assert snap.thresholds["video.adaptive.general.vmafMean"] == 95.0
+    assert snap.thresholds["video.adaptive.general.vmafMinWindow"] == 93.0
+    assert snap.thresholds["video.adaptive.general.ssimMean"] == 0.988
+    assert snap.thresholds["video.adaptive.general.ssimMinWindow"] == 0.985
     assert snap.thresholds["video.adaptive.general.crfMin"] == 18
-    assert snap.thresholds["video.adaptive.general.crfMax"] == 34
+    assert snap.thresholds["video.adaptive.general.crfMax"] == 28
     assert snap.presets["lossless"] == {"image": 95, "video": 18}
     assert snap.presets["general"] == {"image": 82, "video": 24}
     assert snap.presets["low_quality"] == {"image": 75, "video": 27}
     assert len(snap.thresholds) == 25
     assert "strict less-than" in snap.notes
     assert "can never prove tier=normal" in snap.notes
-    assert "quality-policy-v10" in snap.notes
+    assert "quality-policy-v11" in snap.notes
     assert "not applied" in snap.notes
     assert "VMAF" in snap.notes and "SSIM" in snap.notes
     # The snapshot is a fresh copy: callers cannot mutate policy state.
@@ -465,7 +465,7 @@ def test_video_adaptive_profiles_match_video_quality_module():
 
 
 def test_quality_policy_constant_surface_and_csharp_aliases():
-    assert QualityPolicy.Version == "quality-policy-v10"
+    assert QualityPolicy.Version == "quality-policy-v11"
     assert QualityPolicy.DefaultImageQuality == 82
     assert QualityPolicy.DefaultVideoCrf == 24
     assert QualityPolicy.VeryLowImageQualityFloor == 93
@@ -480,14 +480,14 @@ def test_quality_policy_constant_surface_and_csharp_aliases():
     assert a.tier == SourceQualityTier.VERY_LOW
     assert QualityPolicy.TierName(SourceQualityTier.VERY_LOW) == "very_low"
     assert QualityPolicy.LowGainThreshold(MediaMode.VIDEO) == 0.10
-    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v10"
+    assert QualityPolicy.CreateSnapshot().version == "quality-policy-v11"
     # snake_case functions also exist as class attributes.
     assert QualityPolicy.evaluate_image is evaluate_image
     # Default policy version is stamped on assessments and effective params.
-    assert a.policy_version == "quality-policy-v10"
+    assert a.policy_version == "quality-policy-v11"
     assert (
         compute_effective(MediaMode.IMAGE, 82, SourceQualityTier.LOW, True).policy_version
-        == "quality-policy-v10"
+        == "quality-policy-v11"
     )
 
 

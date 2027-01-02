@@ -1,12 +1,14 @@
-"""Port of ``src/MediaSlim.Core/QualityPolicy.cs`` (quality-policy-v10).
+"""Port of ``src/MediaSlim.Core/QualityPolicy.cs`` (quality-policy-v11).
 
 Thresholds, precedence, strict less-than comparisons and the image adaptive rules
 are reproduced exactly.  v2 added the user-facing preset table (``lossless`` /
-``general`` / ``low_quality`` / ``custom``); v10 removes the video tier CRF caps
-from effective params and moves lossless/general video source-quality adaptation
+``general`` / ``low_quality`` / ``custom``); v10 removed the video tier CRF caps
+from effective params and moved lossless/general video source-quality adaptation
 to real preview encoding + VMAF/SSIM selection (``mediaslim/video_quality.py``).
-The public API is snake_case, with PascalCase names exposed on
-:class:`QualityPolicy` for parity with the C# code.
+v11 re-calibrates those video target thresholds/CRF ranges, requires both VMAF
+and SSIM (when available) in automatic selection, fixes VMAF/SSIM input order and
+preserves full-range color levels.  The public API is snake_case, with PascalCase
+names exposed on :class:`QualityPolicy` for parity with the C# code.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from .models import (
 )
 
 
-VERSION = "quality-policy-v10"
+VERSION = "quality-policy-v11"
 
 DEFAULT_IMAGE_QUALITY = 82
 DEFAULT_VIDEO_CRF = 24
@@ -101,19 +103,19 @@ LOW_IMAGE_QUALITY_FLOOR = 90
 VERY_LOW_VIDEO_CRF_CAP = 18
 LOW_VIDEO_CRF_CAP = 20
 
-#: v10 视频源质量自适应目标档位（与 ``mediaslim.video_quality.TARGET_PROFILES``
+#: v11 视频源质量自适应目标档位（与 ``mediaslim.video_quality.TARGET_PROFILES``
 #: 保持一致；这里定义纯数据常量，供策略快照与测试引用，避免 core 依赖外部工具层）。
 #: 值分别为 (VMAF 均值, VMAF 1s 窗最低) / (SSIM 均值, SSIM 1s 窗最低) 与候选 CRF 范围。
 VIDEO_ADAPTIVE_TARGET_PROFILES: dict[str, dict[str, Any]] = {
     "lossless": {
-        "vmaf": (95.0, 93.0),
-        "ssim": (0.990, 0.985),
-        "crf_range": (16, 32),
+        "vmaf": (96.0, 94.0),
+        "ssim": (0.992, 0.990),
+        "crf_range": (16, 24),
     },
     "general": {
-        "vmaf": (93.0, 91.0),
-        "ssim": (0.985, 0.980),
-        "crf_range": (18, 34),
+        "vmaf": (95.0, 93.0),
+        "ssim": (0.988, 0.985),
+        "crf_range": (18, 28),
     },
 }
 #: 目标模式（预设）中启用预览试编码选择的集合；low_quality / custom 固定基线。
@@ -649,7 +651,7 @@ def compute_effective_video(
         tier_bound=None,
         reason=(
             f"CRF stays at preset baseline {baseline_crf} ({tier_name(tier)} tier); "
-            "quality-policy-v10 removed video tier CRF caps; "
+            "quality-policy-v11 keeps video tier CRF caps removed; "
             "lossless/general adaptive selection is performed by encoder preview in preflight"
         ),
     )
@@ -738,15 +740,20 @@ def create_snapshot() -> QualityPolicySnapshot:
             "total bitrate is only an upper bound and can never prove tier=normal. "
             "Video x265 preset defaults to medium for lossless and fast for other presets; "
             "jobs may override it with any preset from veryslow to ultrafast. "
-            "quality-policy-v10: video tier CRF caps (very_low 18 / low 20) are retained only "
+            "quality-policy-v11: video tier CRF caps (very_low 18 / low 20) remain retained only "
             "as historical snapshot constants and are not applied; low_quality and custom keep "
             "their baseline CRF. Lossless/general with adaptive on select the highest CRF or "
-            "lowest hardware quality parameter that meets measured VMAF/SSIM thresholds via "
-            "preview encoding (lossless VMAF mean/min 95/93, SSIM 0.990/0.985, CRF 16-32; "
-            "general VMAF 93/91, SSIM 0.985/0.980, CRF 18-34), and fall back to the preset "
-            "baseline on preview/metric failure. Hardware preview and final encode use the same "
-            "backend and native parameters (NVENC cq / VideoToolbox q:v); community-hardware-v1 "
-            "mapping is retained for low_quality/custom/adaptive-off and legacy tasks. "
+            "lowest hardware quality parameter that meets the measured visual thresholds via "
+            "preview encoding; automatic metric mode requires both VMAF and SSIM when both "
+            "filters are available (lossless VMAF mean/min 96/94, SSIM 0.992/0.990, CRF 16-24; "
+            "general VMAF 95/93, SSIM 0.988/0.985, CRF 18-28), and fall back to the preset "
+            "baseline on preview/metric failure. VMAF/SSIM input order is distorted-first, "
+            "reference-second as required by the filters. Video encodes/reference clips keep explicit "
+            "full-range (scale=in_range=full:out_range=full) when the source is pc/yuvj so "
+            "levels/color range are not silently converted to limited. Hardware preview and "
+            "final encode use the same backend and native parameters (NVENC cq / VideoToolbox "
+            "q:v); community-hardware-v1 mapping is retained for "
+            "low_quality/custom/adaptive-off and legacy tasks. "
             "Lossless adaptive JPEG uses the conservative detail-p75 lookup table; "
             "estimated JPEG quality >= 90 is no longer skipped before encoding."
         ),

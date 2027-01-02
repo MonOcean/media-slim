@@ -99,7 +99,7 @@ python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
 
 “无损”定义为视觉无损：视频原档已是 HEVC/AV1/VP9 或码率充足（bppf ≥ 0.15）时继续转换收益较小，跳过并保留原档；JPEG 由内容细节查表确定目标 quality，再由最小节省门槛决定是否提交；PNG/BMP/TIFF 用 WebP 无损编码并逐字节校验像素；HDR/10-bit 色彩参数与音频流复制保留。选择非无损预设且清理策略会删除/移动原档时，界面与预检会显示风险提醒。
 
-源质量自适应默认开启：图片在源分辨率/体积/码率偏低时自动提高画质下限（quality 下限 90/93），`lossless` 预设的 JPEG 使用基于内容细节能量的保守质量查表，在保住视觉细节的前提下节省空间；视频在 `lossless` / `general` 预设下按视频流时长对当前源视频抽短片段做实际试编码与 VMAF/SSIM 测量，在视觉阈值内选择体积最小的最高 CRF / 最低硬件质量参数（`lossless`：VMAF 95/93、SSIM 0.990/0.985、CRF 16–32；`general`：VMAF 93/91、SSIM 0.985/0.980、CRF 18–34），预估整片节省明显低于 10% 门槛（预留 5 个百分点估算误差余量，默认门槛下即预估低于 5%）时在预检阶段提前跳过并保留源文件，接近门槛时继续整片编码并按真实体积判定；VMAF 不可用或运行期计算失败时自动切换 SSIM，试编码失败/超时/不支持指标时回退预设基线，不让任务失败。`low_quality` / `custom` 与关闭自适应时严格按基线固定，不做试编码选择。图片自适应关闭时保持基线 95，视频保持预设基线。最小节省比例默认 10%，可在高级选项中调整。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
+源质量自适应默认开启：图片在源分辨率/体积/码率偏低时自动提高画质下限（quality 下限 90/93），`lossless` 预设的 JPEG 使用基于内容细节能量的保守质量查表，在保住视觉细节的前提下节省空间；视频在 `lossless` / `general` 预设下按视频流时长对当前源视频抽短片段做实际试编码，自动指标模式同时用 VMAF 与 SSIM 校验（避免高运动/细纹理场景 VMAF 饱和漏检细节），在视觉阈值内选择体积最小的最高 CRF / 最低硬件质量参数（`lossless`：VMAF 96/94 且 SSIM 0.992/0.990、CRF 16–24；`general`：VMAF 95/93 且 SSIM 0.988/0.985、CRF 18–28），预估整片节省明显低于 10% 门槛（预留 5 个百分点估算误差余量，默认门槛下即预估低于 5%）时在预检阶段提前跳过并保留源文件，接近门槛时继续整片编码并按真实体积判定；VMAF 不可用或运行期计算失败时自动切换 SSIM，试编码失败/超时/不支持指标时回退预设基线，不让任务失败。编码、预览与参考片段对 full-range（`pc`/`yuvj`）源显式保持 full range 电平与 `color_range` 元数据一致，避免播放色阶偏移。`low_quality` / `custom` 与关闭自适应时严格按基线固定，不做试编码选择。图片自适应关闭时保持基线 95，视频保持预设基线。最小节省比例默认 10%，可在高级选项中调整。图片逐字段校验 EXIF/GPS/XMP/ICC 等元数据；视频校验轨道、旋转、HDR、章节和容器标签。
 
 高级选项还支持硬件编码（Windows NVIDIA RTX 30 系及以上 / macOS Apple M1 及以上），仅支持 8-bit H.264/HEVC 4:2:0 SDR 源；不支持的源会跳过并保留原文件。硬件编码的源质量自适应同样使用真实硬件后端与最终编码一致的原生参数（NVENC `cq` / VideoToolbox `q:v`）做抽段试编码，选中参数直接用于最终整片编码。
 
@@ -136,10 +136,10 @@ python3 -m mediaslim --data-dir /tmp/ms-demo-data convert /tmp/ms-demo-src \
 
 ## 下载
 
-[v1.0.0 Release](https://github.com/MonOcean/media-slim/releases/tag/v1.0.0)：
+[v1.0.1 Release](https://github.com/MonOcean/media-slim/releases/tag/v1.0.1)：
 
-- `MediaSlim-1.0.0-windows-x64.zip`：Windows x64 便携包，内含 ffmpeg / ffprobe / no-WIC cwebp / ExifTool
-- `MediaSlim-1.0.0-macos-arm64.zip`：macOS arm64 `.app`
+- `MediaSlim-1.0.1-windows-x64.zip`：Windows x64 便携包，内含 ffmpeg / ffprobe / no-WIC cwebp / ExifTool
+- `MediaSlim-1.0.1-macos-arm64.zip`：macOS arm64 `.app`
 - `SHA256SUMS`：以上资产的 SHA-256
 
 Windows 包已内置所需外部工具；macOS 还需在系统中提供 `ffmpeg` / `ffprobe` / `cwebp` / `ExifTool`。

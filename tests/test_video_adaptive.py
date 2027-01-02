@@ -1,4 +1,4 @@
-"""quality-policy-v10：视频源质量自适应预检集成、参数传递与最终编码测试。"""
+"""quality-policy-v11：视频源质量自适应预检集成、参数传递与最终编码测试。"""
 from __future__ import annotations
 
 import dataclasses
@@ -107,8 +107,8 @@ def _make_root(tmp_path) -> str:
 @pytest.mark.parametrize(
     "preset, expected_baseline, expected_preset, expected_range",
     [
-        ("lossless", 18, "medium", (16, 32)),
-        ("general", 24, "fast", (18, 34)),
+        ("lossless", 18, "medium", (16, 24)),
+        ("general", 24, "fast", (18, 28)),
     ],
 )
 def test_preflight_adaptive_selection_params_and_effective_persistence(
@@ -127,7 +127,7 @@ def test_preflight_adaptive_selection_params_and_effective_persistence(
         if preset == "general":
             decision = dataclasses.replace(
                 decision,
-                mean_threshold=93.0, min_window_threshold=91.0,
+                mean_threshold=95.0, min_window_threshold=93.0,
             )
         return decision
 
@@ -198,6 +198,25 @@ def test_preflight_adaptive_selection_params_and_effective_persistence(
     assert selection["fallback"] is False
     assert "估算值" in selection["estimate_note"]
     assert any("视频源质量自适应" in w and "估算值" in w for w in pf["warnings"])
+
+
+def test_video_selection_params_persists_secondary_metric_fields():
+    decision = _selected_decision(
+        target_mode="general",
+        secondary_metric="ssim",
+        secondary_mean_threshold=0.988,
+        secondary_min_window_threshold=0.985,
+        secondary_metrics=vq.PreviewMetrics(
+            metric="ssim", mean=0.991, min_window=0.989, frames=60, fps=30.0,
+        ),
+    )
+    params = eng._video_selection_params(decision, target_mode="general")
+    assert params["video_secondary_metric"] == "ssim"
+    assert params["video_secondary_metric_mean"] == pytest.approx(0.991)
+    assert params["video_secondary_metric_min_window"] == pytest.approx(0.989)
+    assert params["video_secondary_metric_frames"] == 60
+    assert params["video_secondary_mean_threshold"] == pytest.approx(0.988)
+    assert params["video_secondary_min_window_threshold"] == pytest.approx(0.985)
 
 
 @pytest.mark.parametrize(
@@ -484,6 +503,84 @@ def test_video_encode_args_uses_explicit_hardware_native_values():
     assert sw[sw.index("-preset") + 1] == "medium"
 
 
+def test_video_encode_args_preserves_full_range_source():
+    probe = VideoProbe(video_streams=[VideoStreamInfo(
+        codec_name="h264", width=640, height=360, pixel_format="yuvj420p",
+        bit_depth=8, color_primaries="bt709", color_transfer="bt709",
+        color_space="bt709", color_range="pc",
+    )])
+    sw = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 18, "lossless",
+        x265_preset="medium",
+    )
+    assert sw[sw.index("-vf") + 1] == "scale=in_range=full:out_range=full"
+    assert sw[sw.index("-color_range") + 1] == "pc"
+    vt = _video_encode_args(
+        ToolSet(ffmpeg="ffmpeg"), "in.mp4", "out.mp4", probe, 24, "general",
+        hardware_backend="videotoolbox",
+        hardware_native_mode="q:v", hardware_native_value=60,
+    )
+    assert vt[vt.index("-vf") + 1] == "scale=in_range=full:out_range=full"
+    assert vt[vt.index("-color_range") + 1] == "pc"
+
+
+def test_real_full_range_video_encode_keeps_levels_and_metadata(tmp_path):
+    from PIL import Image, ImageChops, ImageStat
+
+    import mediaslim.mediaprobe as mediaprobe
+
+    tools = discover_tools()
+    if not (tools.ffmpeg and tools.ffprobe):
+        pytest.skip("ffmpeg/ffprobe not available")
+    if "libx265" not in (subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True
+    ).stdout or ""):
+        pytest.skip("ffmpeg has no libx265")
+    source = tmp_path / "full_range.mp4"
+    r = subprocess.run(
+        [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi",
+         "-i", "testsrc2=size=320x180:rate=25:duration=1",
+         "-c:v", "libx264", "-preset", "fast", "-crf", "16", "-pix_fmt", "yuvj420p",
+         "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+         "-color_range", "pc", "-an", str(source)],
+        capture_output=True, text=True,
+    )
+    if r.returncode != 0 or not source.exists():
+        pytest.skip("cannot generate full-range source: " + (r.stderr or "")[:200])
+    probe = mediaprobe.probe_video(tools, str(source))
+    assert probe.primary_video is not None
+    assert probe.primary_video.color_range == "pc"
+    output = tmp_path / "full_range_out.mp4"
+    args = _video_encode_args(
+        tools, str(source), str(output), probe, 24, "lossless",
+        x265_preset="medium",
+    )
+    r = subprocess.run(args, capture_output=True, text=True)
+    assert r.returncode == 0 and output.exists(), r.stderr[-300:]
+    out_probe = mediaprobe.probe_video(tools, str(output))
+    assert out_probe.primary_video is not None
+    assert out_probe.primary_video.color_range == "pc"
+    assert out_probe.primary_video.color_primaries == "bt709"
+    assert out_probe.primary_video.color_transfer == "bt709"
+    assert out_probe.primary_video.color_space == "bt709"
+
+    def frame(path, name):
+        dest = tmp_path / name
+        rr = subprocess.run(
+            [tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(path),
+             "-vf", "select=eq(n\\,10)", "-fps_mode", "passthrough",
+             "-frames:v", "1", str(dest)],
+            capture_output=True, text=True,
+        )
+        assert rr.returncode == 0 and dest.exists(), rr.stderr[-200:]
+        return Image.open(dest).convert("RGB")
+
+    diff = ImageChops.difference(frame(source, "src.png"), frame(output, "out.png"))
+    mean_abs = sum(ImageStat.Stat(diff).mean) / 3.0
+    # 旧实现隐式 full→limited 转换后仍标 pc，解码 RGB 平均绝对误差约 9+。
+    assert mean_abs < 3.0, mean_abs
+
+
 def test_convert_video_uses_persisted_hardware_native_params(tmp_path, monkeypatch):
     tools = discover_tools()
     if not tools.is_complete:
@@ -603,7 +700,7 @@ def test_real_software_preflight_selection_flows_into_final_encode(tmp_path):
     job = create_and_prepare(
         store, fs, tools, str(source), mode="video", cleanup="keep", preset="general",
         adaptive=True, extract=False, concurrency=1, min_saving_ratio=0.0,
-        x265_preset="ultrafast",
+        x265_preset="fast",
     )
     pf = json.loads(job["preflight_json"])
     assert pf["passed"] is True, pf["reasons"]
@@ -614,14 +711,21 @@ def test_real_software_preflight_selection_flows_into_final_encode(tmp_path):
     assert ep["video_target_mode"] == "general"
     assert ep["video_backend"] == "x265"
     assert ep["video_native_mode"] == "crf"
-    assert ep["video_x265_preset"] == "ultrafast"
+    assert ep["video_x265_preset"] == "fast"
     selected = ep["video_canonical_crf"]
-    assert isinstance(selected, int) and 18 <= selected <= 34
+    assert isinstance(selected, int) and 18 <= selected <= 28
     assert ep["effective"] == selected
     assert ep["video_native_value"] == selected
     assert ep["video_metric"] in ("vmaf", "ssim")
     assert ep["video_metric_mean"] >= ep["video_mean_threshold"]
     assert ep["video_metric_min_window"] >= ep["video_min_window_threshold"]
+    if ep["video_metric"] == "vmaf":
+        assert ep["video_secondary_metric"] == "ssim"
+        assert ep["video_secondary_metric_mean"] >= ep["video_secondary_mean_threshold"]
+        assert (
+            ep["video_secondary_metric_min_window"]
+            >= ep["video_secondary_min_window_threshold"]
+        )
     assert ep["video_predicted_output_bytes"] > 0
     assert ep["video_predicted_saving_ratio"] is not None
     assert "估算值" in ep["reason"]
@@ -641,7 +745,7 @@ def test_real_software_preflight_selection_flows_into_final_encode(tmp_path):
     assert row is not None and row["encoder"] == "libx265"
     actual_args = json.loads(row["actual_args_json"])
     assert actual_args[actual_args.index("-crf") + 1] == str(selected)
-    assert actual_args[actual_args.index("-preset") + 1] == "ultrafast"
+    assert actual_args[actual_args.index("-preset") + 1] == "fast"
     assert clip.exists() and (source / "clip.mp4").exists()
 
 

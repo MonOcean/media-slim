@@ -313,6 +313,8 @@ def _video_selection_params(
 ) -> dict[str, Any]:
     """把视频源质量自适应决策展开为 EffectiveQuality 可持久化字段。"""
     metrics = decision.metrics
+    secondary = decision.secondary_metrics
+    secondary_metric = str(decision.secondary_metric or "").strip().lower()
     selected = decision.selected
     metric = str(decision.used_metric or "").strip().lower()
     return {
@@ -329,6 +331,22 @@ def _video_selection_params(
         "video_metric_frames": int(metrics.frames) if metrics is not None else None,
         "video_mean_threshold": decision.mean_threshold,
         "video_min_window_threshold": decision.min_window_threshold,
+        "video_secondary_metric": (
+            secondary_metric
+            if secondary_metric and secondary_metric != video_quality.METRIC_NONE
+            else None
+        ),
+        "video_secondary_metric_mean": (
+            float(secondary.mean) if secondary is not None else None
+        ),
+        "video_secondary_metric_min_window": (
+            float(secondary.min_window) if secondary is not None else None
+        ),
+        "video_secondary_metric_frames": (
+            int(secondary.frames) if secondary is not None else None
+        ),
+        "video_secondary_mean_threshold": decision.secondary_mean_threshold,
+        "video_secondary_min_window_threshold": decision.secondary_min_window_threshold,
         "video_predicted_output_bytes": (
             decision.predicted_output_bytes if selected else None
         ),
@@ -426,9 +444,18 @@ def _video_low_gain_message(
     saving_text = f"{saving * 100:.1f}%" if saving is not None else "未知"
     details: list[str] = []
     if decision.metrics is not None:
+        fmt = ".4f" if str(decision.used_metric).lower() == "ssim" else ".3f"
         details.append(
-            f"{str(decision.used_metric).upper()} 均值 {decision.metrics.mean:.3f} / "
-            f"1s 窗最低 {decision.metrics.min_window:.3f}"
+            f"{str(decision.used_metric).upper()} 均值 "
+            f"{decision.metrics.mean:{fmt}} / 1s 窗最低 "
+            f"{decision.metrics.min_window:{fmt}}"
+        )
+    if decision.secondary_metric and decision.secondary_metrics is not None:
+        fmt = ".4f" if str(decision.secondary_metric).lower() == "ssim" else ".3f"
+        details.append(
+            f"{str(decision.secondary_metric).upper()} 均值 "
+            f"{decision.secondary_metrics.mean:{fmt}} / 1s 窗最低 "
+            f"{decision.secondary_metrics.min_window:{fmt}}"
         )
     if decision.selected and decision.mode and decision.value is not None:
         details.append(
@@ -478,6 +505,14 @@ def _collect_video_quality_selections(items: Sequence[dict]) -> list[dict]:
             "frames": params.get("video_metric_frames"),
             "mean_threshold": params.get("video_mean_threshold"),
             "min_window_threshold": params.get("video_min_window_threshold"),
+            "secondary_metric": params.get("video_secondary_metric"),
+            "secondary_mean": params.get("video_secondary_metric_mean"),
+            "secondary_min_window": params.get("video_secondary_metric_min_window"),
+            "secondary_frames": params.get("video_secondary_metric_frames"),
+            "secondary_mean_threshold": params.get("video_secondary_mean_threshold"),
+            "secondary_min_window_threshold": params.get(
+                "video_secondary_min_window_threshold"
+            ),
             "predicted_output_bytes": params.get("video_predicted_output_bytes"),
             "predicted_saving_ratio": params.get("video_predicted_saving_ratio"),
             "estimate_is_estimate": params.get("video_estimate_is_estimate"),
@@ -1976,6 +2011,7 @@ def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe
         args += ["-hwaccel", hardware_decode]
     args += ["-noautorotate", "-i", source, "-map", "0", "-map_metadata", "0", "-map_chapters", "0"]
     args += _stream_name_metadata_args(probe)
+    args += video_quality._range_filter_args(v)
     if hardware_backend:
         quality_value = _resolve_hardware_quality_value(
             hardware_backend, effective, hardware_native_mode, hardware_native_value
@@ -1997,10 +2033,7 @@ def _video_encode_args(tools: ToolSet, source: str, temp: str, probe: VideoProbe
     args += ["-tag:v", "hvc1", "-movflags", "+faststart",
              "-c:a", "copy", "-c:s", "copy", "-max_muxing_queue_size", "4096",
              "-fps_mode", "passthrough"]
-    for flag, value in (("-color_primaries", v.color_primaries), ("-color_trc", v.color_transfer),
-                        ("-colorspace", v.color_space), ("-color_range", v.color_range)):
-        if value and value != "unknown":
-            args += [flag, value]
+    args += video_quality._color_args(v)
     if not hardware_backend:
         args += ["-x265-params", "hdr10=1:repeat-headers=1:log-level=error" if hdr else "log-level=error"]
     args += ["-f", "mp4", temp]

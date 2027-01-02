@@ -14,7 +14,7 @@ from enum import Enum
 
 #: Value of ``QualityPolicy.Version``.  Kept here so model defaults do not need
 #: a circular import of ``quality.py``.
-QUALITY_POLICY_VERSION = "quality-policy-v10"
+QUALITY_POLICY_VERSION = "quality-policy-v11"
 
 
 class _StrEnum(str, Enum):
@@ -373,6 +373,12 @@ class EffectiveQuality:
     video_metric_frames: int | None = None
     video_mean_threshold: float | None = None
     video_min_window_threshold: float | None = None
+    video_secondary_metric: str | None = None
+    video_secondary_metric_mean: float | None = None
+    video_secondary_metric_min_window: float | None = None
+    video_secondary_metric_frames: int | None = None
+    video_secondary_mean_threshold: float | None = None
+    video_secondary_min_window_threshold: float | None = None
     video_predicted_output_bytes: int | None = None
     video_predicted_saving_ratio: float | None = None
     video_estimate_is_estimate: bool | None = None

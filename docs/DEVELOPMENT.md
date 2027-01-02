@@ -2,7 +2,7 @@
 
 面向使用者的说明见 [README](../README.md)。安全不变量见 [AGENTS](../AGENTS.md) 与 [ARCHITECTURE](ARCHITECTURE.md)。
 
-当前实现：**MediaSlim 1.0.0**（Python 3.11+）。测试在仓库根目录 `tests/`，包在 `mediaslim/`。
+当前实现：**MediaSlim 1.0.1**（Python 3.11+）。测试在仓库根目录 `tests/`，包在 `mediaslim/`。
 
 ## 代码地图
 
@@ -88,4 +88,4 @@ Python 任务库：`jobs-python.db`。报告：`reports/<job>/manifest.{json,csv
 - Windows 真机长路径、SMB 断线、文件占用、托盘/通知未验收；当前没有托盘或系统通知。
 - 视频硬件编码已启用（Windows NVIDIA NVENC / macOS Apple VideoToolbox，仅 8-bit H.264/HEVC 4:2:0 SDR）；`community-hardware-v1` 质量映射与视频自适应阈值尚未完成跨设备矩阵标定，Windows NVIDIA 实机尚未验收；VFR、多视频流、附件/数据流、非 `mov_text` 字幕等安全跳过。
 - 子目录特征提取会复用父目录 `file-fp.db` 的已通过特征；仍未与转换 lineage 回填联动。
-- `quality-policy-v10` 阈值（含视频自适应 VMAF/SSIM 阈值与 CRF 候选范围）尚未用大量真实相机/业务视频样本校准。
+- `quality-policy-v11` 视频自适应阈值/CRF 范围已在 720p 公开照片（高运动）、细文字/彩线、合成皮肤+痣、渐变+噪点与 testsrc2 语料上重新标定（见 `docs/QUALITY_POLICY_V11.md`），但仍未用大量真实相机/业务视频样本校准；自动指标模式要求 VMAF 与 SSIM 同时达标，更严格阈值会使部分高细节视频回退基线或低收益跳过。
